@@ -286,7 +286,7 @@ NewTemplateDefs indexes the member and parameter names of the definitions it ret
 func NewTemplateDefs(nbirth []*pb.Payload_Metric) (TemplateDefs, error)
 ```
 
-NewTemplateDefs returns the template definitions of the metrics of an NBIRTH, and checks them and the template instances of the NBIRTH against Sparkplug 3.0.0. The definitions are returned even when the error is not nil, so that a receiver can go on checking the messages that follow: every definition with a metric name is, the first of a name given twice, also one that breaks a rule. The SparkplugNet edge node, for one, sends an empty template\_ref with its definitions, which Sparkplug requires to be omitted: its instances still refer to them. The error wraps ErrInvalidTemplate or ErrUnknownTemplate, and is the first one found.
+NewTemplateDefs returns the template definitions of the metrics of an NBIRTH, and checks them and the template instances of the NBIRTH against Sparkplug 3.0.0. The definitions are returned even when the error is not nil, so that a receiver can go on checking the messages that follow: every definition with a metric name is, the first of a name given twice, also one that breaks a rule. SparkplugNet 1.4.1 and earlier, for one, send an empty template\_ref with its definitions, which Sparkplug requires to be omitted: its instances still refer to them. The error wraps ErrInvalidTemplate or ErrUnknownTemplate, and is the first one found.
 
 #### func (TemplateDefs) Check
 

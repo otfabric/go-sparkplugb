@@ -326,9 +326,9 @@ func newValue(datatype string, v any) any {
 }
 
 // widthSizedEdges are the references that encode a negative Int8 or Int16 in
-// its width; the others sign-extend it to 32 bits. Sparkplug leaves it open,
-// and the library decodes both.
-var widthSizedEdges = map[string]bool{"pysparkplug": true, "srad": true}
+// its width; the others sign-extend it to 32 bits (srad does since 0.6.0).
+// Sparkplug leaves it open, and the library decodes both.
+var widthSizedEdges = map[string]bool{"pysparkplug": true}
 
 // checkIntForm checks that the Int8 and Int16 of a birth came in the form the
 // reference is known for, so that the suite does exercise both.
