@@ -145,10 +145,7 @@ type templateCheck struct {
 // breaks: go-sparkplugb reports them, and the test logs them instead of failing.
 var knownTemplateDeviations = []struct {
 	adapter, version, report, why string
-}{
-	{"sparkplugnet", "1.4.1", "has a template_ref",
-		"PayloadConverter writes Template.TemplateRef, an empty string by default, into every template: a definition carries template_ref \"\", which Sparkplug requires to be omitted (tck-id-payloads-template-definition-ref)"},
-}
+}{}
 
 // newTemplateCheck returns the templateCheck of edgeNode, whose name ends in
 // "-" and the name of its adapter.

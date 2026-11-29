@@ -22,7 +22,7 @@ evidence in [INTEROPERABILITY.md](INTEROPERABILITY.md).
 
 - Run against six independent implementations (Eclipse Tahu Java and JavaScript,
   pysparkplug, SparkplugNet, srad, sparkplughost) through
-  [sparkplugb-interop](https://github.com/otfabric/sparkplugb-interop) v0.4.0,
+  [sparkplugb-interop](https://github.com/otfabric/sparkplugb-interop) v0.4.3,
   on Mosquitto, HiveMQ CE, EMQX and NanoMQ. Roles, exclusions and upstream
   defects are in [INTEROPERABILITY.md](INTEROPERABILITY.md#verification-status).
 - Arrays are covered by this repository's codec tests only: no fixture of the
@@ -55,9 +55,10 @@ stacks, are in [INTEROPERABILITY.md](INTEROPERABILITY.md#on-the-wire).
 - `host` and `app` report a template that breaks Sparkplug on the `Logger` and
   apply the message: an edge node's error is not a reason to lose its data, and a
   rebirth would bring the same NBIRTH.
-- The SparkplugNet 1.4.1 edge node sends an empty `template_ref` with its
-  template definitions: `host` and `app` log a warning for every NBIRTH of such a
-  node ([INTEROPERABILITY.md](INTEROPERABILITY.md#verification-status)).
+- An edge node that sends an empty `template_ref` with its template
+  definitions, as SparkplugNet 1.4.1 and earlier do, makes `host` and `app` log a
+  warning for every NBIRTH of that node
+  ([INTEROPERABILITY.md](INTEROPERABILITY.md#verification-status)).
 - The member of a template instance without a datatype, which data messages may
   have, is `ErrUnknownType` from `GetValue`: the caller has the definition, the
   `payload` package does not. Set its datatype from the definition first.
