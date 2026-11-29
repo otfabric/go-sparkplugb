@@ -163,7 +163,7 @@ func TestNewTemplateDefsMalformed(t *testing.T) {
 }
 
 // An invalid definition is reported, and kept: its instances still refer to
-// it. The SparkplugNet edge node sends an empty template_ref with its
+// it. SparkplugNet 1.4.1 and earlier send an empty template_ref with their
 // definitions.
 func TestNewTemplateDefsKeepsInvalid(t *testing.T) {
 	def, inst := templateFixture(t)

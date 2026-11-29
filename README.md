@@ -65,10 +65,10 @@ Tahu's JavaScript client is left out).
 | TLS, WebSocket | ✅ ✅ | by URL scheme, no TLS settings | ✅ ✅ | ✅ ✅ | not documented | ✅ TLS |
 | Edge: devices | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Edge: metric aliases | ✅ caller-assigned | ✅ generated | ✅ caller-assigned | ✅ caller-assigned | ✅ | — |
-| Edge: births wait for the primary host's STATE | ✅ | ✅ | — | — ² | — ³ | — |
-| Edge: server walking when the primary host goes offline | ✅ | ✅ | — | — | — ³ | — |
-| Host: `seq` check with rebirth request | ✅ | ✅ | — | — | ✅ | ✅ |
-| Host: out-of-order messages held and resequenced | ✅ across the NBIRTH too, configurable timeout | ✅ fixed 5 s | — | — | ✅ default 3 s | ✅ default 5 s |
+| Edge: births wait for the primary host's STATE | ✅ | ✅ | — | ✅ ² | ✅ | — |
+| Edge: server walking when the primary host goes offline | ✅ | ✅ | — | ✅ ² | — ³ | — |
+| Host: `seq` check with rebirth request | ✅ | ✅ | — | ✅ | ✅ | ✅ |
+| Host: out-of-order messages held and resequenced | ✅ across the NBIRTH too, configurable timeout | ✅ fixed 5 s | — | ✅ `MessageReorderTimeout` | ✅ default 3 s | ✅ default 5 s |
 | Host: NDEATH of an earlier session (`bdSeq`) ignored | ✅ | ✅ | — | — | ✅ | ✅ |
 | Typed scalars and arrays | ✅ | ✅ | ✅ | ✅ | ✅ | — raw protobuf |
 | DataSet | ✅ | ✅ | — | ✅ | raw protobuf only | — raw protobuf |
@@ -79,15 +79,17 @@ Tahu's JavaScript client is left out).
 
 ¹ pysparkplug decodes STATE but has no host application; the application
 publishes STATE itself.
-² SparkplugNet's edge subscribes to the primary host's STATE but publishes
-its births at once.
-³ srad's edge ignores STATE; waiting for the primary host and several
-brokers are on its to-do list.
+² SparkplugNet's edge with `WaitForPrimaryHost` (1.6.0), and with
+`AdditionalBrokers` moves to the next broker when the primary host does not
+come online within `PrimaryHostOnlineTimeout`.
+³ srad's edge (0.6.0 and later, `with_primary_host_id`) waits for the primary
+host and reconnects when it goes offline, but to the same broker: it has one
+MQTT client.
 
 ✅ = available · — = not available. For Eclipse Tahu 1.0.21, pysparkplug
-0.6.1, SparkplugNet 1.4.1, srad 0.5.0 and EvergenEnergy/sparkplughost
+0.6.1, SparkplugNet 1.6.0, srad 0.7.0 and EvergenEnergy/sparkplughost
 v0.4.0, the versions go-sparkplugb is tested against, from their source at
-those tags as of October 2026. If you spot an inaccuracy, please
+those tags as of November 2026. If you spot an inaccuracy, please
 [open an issue](https://github.com/otfabric/go-sparkplugb/issues) and we will
 correct it.
 
@@ -106,24 +108,24 @@ with the raw protobuf types.
 
 Every role of go-sparkplugb runs on every pull request against the six reference
 stacks of
-[sparkplugb-interop v0.4.0](https://github.com/otfabric/sparkplugb-interop/releases/tag/v0.4.0),
+[sparkplugb-interop v0.4.3](https://github.com/otfabric/sparkplugb-interop/releases/tag/v0.4.3),
 on four MQTT brokers, with the images pinned by digest in
 [interop/images.go](interop/images.go).
 
 | Reference | Version | go-sparkplugb host and application ← reference edge | go-sparkplugb edge → reference host |
 |-----------|---------|:---:|:---:|
 | Eclipse Tahu (Java) | 1.0.21 | ✅ | ✅ |
-| pysparkplug | 0.6.1 | ✅ ¹ | ✅ ² ⁵ |
-| SparkplugNet | 1.4.1 | ✅ ³ | ✅ ⁴ |
-| srad | 0.5.0 | ✅ | ✅ ⁵ |
+| pysparkplug | 0.6.1 | ✅ ¹ | ✅ ² ³ |
+| SparkplugNet | 1.6.0 | ✅ | ✅ |
+| srad | 0.7.0 | ✅ | ✅ ³ |
 | Eclipse Tahu sparkplug-client (JavaScript) | 3.2.4 | ✅ | (edge only) |
-| EvergenEnergy/sparkplughost | v0.4.0 | (host only) | ✅ ⁵ |
+| EvergenEnergy/sparkplughost | v0.4.0 | (host only) | ✅ ³ |
 
 | Broker | Version | Result |
 |--------|---------|:---:|
-| Eclipse Mosquitto | 2.1.2 | ✅ |
+| Eclipse Mosquitto | 2.1.4 | ✅ |
 | HiveMQ CE | 2026.5 | ✅ |
-| EMQX | 6.3.2 | ✅ |
+| EMQX | 6.3.3 | ✅ |
 | NanoMQ | 0.25.7 | ✅ |
 
 ✅ = every step passes, except the steps that need a capability the
@@ -133,10 +135,7 @@ checked instead.
 ² pysparkplug's host cannot decode a negative Int8 or Int16 sign-extended to
 32 bits, a [specification ambiguity](INTEROPERABILITY.md#negative-int8-and-int16):
 the scalars fixture is skipped.
-³ without device writes: SparkplugNet's edge drops a DCMD for a device.
-⁴ without the steps after a death: SparkplugNet's host keeps dead nodes
-online.
-⁵ not on NanoMQ and HiveMQ CE: these brokers reorder a node's messages
+³ not on NanoMQ and HiveMQ CE: these brokers reorder a node's messages
 across topics, which these hosts do not resequence across the NBIRTH.
 
 Each step (births, aliases, updates of all fourteen scalar datatypes, NCMD

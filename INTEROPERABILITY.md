@@ -94,34 +94,32 @@ or `uint64`: it is checked by the table above and written in the form above.
 Besides its own tests, the library is run on every pull request against six
 independent implementations, in every role they have, on four MQTT brokers.
 The reference builds are the images of
-[otfabric/sparkplugb-interop v0.4.0](https://github.com/otfabric/sparkplugb-interop/releases/tag/v0.4.0),
+[otfabric/sparkplugb-interop v0.4.3](https://github.com/otfabric/sparkplugb-interop/releases/tag/v0.4.3),
 pinned in [interop/images.go](interop/images.go):
 
 | Reference | Version | go-sparkplugb host and application ← reference edge | go-sparkplugb edge → reference host |
 |-----------|---------|------------------------------------------------------|-------------------------------------|
 | Eclipse Tahu (Java) | 1.0.21 | pass | pass |
-| pysparkplug | 0.6.1 | pass ¹ | pass ² ⁵ |
-| SparkplugNet | 1.4.1 | pass ³ | pass ⁴ |
-| srad | 0.5.0 | pass | pass ⁵ |
+| pysparkplug | 0.6.1 | pass ¹ | pass ² ³ |
+| SparkplugNet | 1.6.0 | pass | pass |
+| srad | 0.7.0 | pass | pass ³ |
 | Eclipse Tahu sparkplug-client (JavaScript) | 3.2.4 | pass | (edge only) |
-| EvergenEnergy/sparkplughost | v0.4.0 | (host only) | pass ⁵ |
+| EvergenEnergy/sparkplughost | v0.4.0 | (host only) | pass ³ |
 
-on Eclipse Mosquitto 2.1.2, HiveMQ CE 2026.5, EMQX 6.3.2 and NanoMQ 0.25.7.
+on Eclipse Mosquitto 2.1.4, HiveMQ CE 2026.5, EMQX 6.3.3 and NanoMQ 0.25.7.
 
 The `composite` fixture runs DataSets, templates and properties with integers at
 each type's limits. Tahu, tahu-js and SparkplugNet run it as edges against the
 library's host and application, Tahu, SparkplugNet and sparkplughost as hosts
 against its edge. The suite checks the form of each Int8 and Int16 on the wire, in
-each of those places. On the SparkplugNet host, properties are not compared, and
-UInt32 DataSet cells neither: it drops the first and reads the second from
-`long_value` only, where the library writes `int_value` as the specification says.
-The host and application fail the test on any template the library reports as
-breaking Sparkplug (`templateCheck` in `interop/host_test.go`), except one known
-deviation: SparkplugNet's edge sends its template definitions with an empty
-`template_ref`, which Sparkplug requires to be omitted
-(tck-id-payloads-template-definition-ref). The library warns about it and keeps
-the definition, so the instances that refer to it are accepted. The Tahu and
-tahu-js edges send their templates as Sparkplug requires, and the library's edge
+each of those places, and on every host its properties and UInt32 DataSet cells
+(SparkplugNet 1.4.1 dropped the first and read the second from `long_value`
+only; 1.5.0 fixed both). The host and application fail the test on any template
+the library reports as breaking Sparkplug (`templateCheck` in
+`interop/host_test.go`). SparkplugNet 1.4.1's edge sent its template definitions
+with an empty `template_ref`, which Sparkplug requires to be omitted
+(tck-id-payloads-template-definition-ref); 1.5.0 omits it. The Tahu, tahu-js and
+SparkplugNet edges send their templates as Sparkplug requires, and the library's edge
 passes its template checks on every fixture it serves to the Tahu, SparkplugNet
 and sparkplughost hosts.
 
@@ -131,10 +129,7 @@ node does not go offline on it; the will after a crash is checked instead.
 32 bits, as go-sparkplugb (and Tahu) encode it: the scalars fixture is
 skipped. This is a [specification ambiguity](#negative-int8-and-int16), not
 a defect of either side.
-³ without device writes: SparkplugNet's edge drops a DCMD for a device.
-⁴ without the steps after a death: SparkplugNet's host keeps dead nodes and
-devices online.
-⁵ not on NanoMQ and HiveMQ CE: these hosts apply messages in arrival order,
+³ not on NanoMQ and HiveMQ CE: these hosts apply messages in arrival order,
 and the brokers reorder messages across topics in some runs.
 
 A reference that lacks a capability (a datatype, a call, a feature) skips

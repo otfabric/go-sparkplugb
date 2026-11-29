@@ -145,10 +145,7 @@ type templateCheck struct {
 // breaks: go-sparkplugb reports them, and the test logs them instead of failing.
 var knownTemplateDeviations = []struct {
 	adapter, version, report, why string
-}{
-	{"sparkplugnet", "1.4.1", "has a template_ref",
-		"PayloadConverter writes Template.TemplateRef, an empty string by default, into every template: a definition carries template_ref \"\", which Sparkplug requires to be omitted (tck-id-payloads-template-definition-ref)"},
-}
+}{}
 
 // newTemplateCheck returns the templateCheck of edgeNode, whose name ends in
 // "-" and the name of its adapter.
@@ -329,9 +326,9 @@ func newValue(datatype string, v any) any {
 }
 
 // widthSizedEdges are the references that encode a negative Int8 or Int16 in
-// its width; the others sign-extend it to 32 bits. Sparkplug leaves it open,
-// and the library decodes both.
-var widthSizedEdges = map[string]bool{"pysparkplug": true, "srad": true}
+// its width; the others sign-extend it to 32 bits (srad does since 0.6.0).
+// Sparkplug leaves it open, and the library decodes both.
+var widthSizedEdges = map[string]bool{"pysparkplug": true}
 
 // checkIntForm checks that the Int8 and Int16 of a birth came in the form the
 // reference is known for, so that the suite does exercise both.
