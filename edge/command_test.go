@@ -726,3 +726,52 @@ const (
 	allocsNCMD    = 10
 	allocsPublish = 11
 )
+
+// TestWalkOnStateGoexit: an OnState that calls runtime.Goexit while the walk
+// connects to the next server leaves the node Disconnected, its connection
+// ended, rather than between states with no goroutine to go on.
+func TestWalkOnStateGoexit(t *testing.T) {
+	for _, at := range []State{Connecting, Subscribing, WaitingForPrimaryHost} {
+		t.Run(at.String(), func(t *testing.T) {
+			tr := newMockTransport()
+			cfg := testConfig()
+			cfg.BrokerURL = ""
+			cfg.ServerURLs = []string{"tcp://a:1883", "tcp://b:1883"}
+			cfg.PrimaryHostID = "h"
+			cfg.RetryPolicy = sparkplugb.NoRetry()
+			var armed atomic.Bool
+			cfg.OnState = func(_, s State) {
+				if s == at && armed.CompareAndSwap(true, false) {
+					runtime.Goexit()
+				}
+			}
+			n, err := New(tr, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Close(context.Background())
+			if err := n.Connect(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			st := topic.ForState("h")
+			on, _ := json.Marshal(statePayload{Online: true, Timestamp: 1})
+			off, _ := json.Marshal(statePayload{Online: false, Timestamp: 2})
+			tr.deliver(st, on)
+			armed.Store(true)
+			tr.deliver(st, off)
+			eventually(t, "the walk", func() bool { return n.owned.Len() == 0 })
+			if s := n.State(); s != Disconnected {
+				t.Fatalf("state %s, want disconnected", s)
+			}
+			tr.mu.Lock()
+			connected := tr.connected
+			tr.mu.Unlock()
+			if connected {
+				t.Error("the connection of the walk is still up")
+			}
+			if err := n.Connect(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -1,5 +1,42 @@
 # go-sparkplugb Releases
 
+## v0.9.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.8.0
+
+Decision points and security-relevant facts, as otfabric/engineering policy 1.7 asks (SEC-R02, OBS-R02): the edge node asks the application before it acts on an NCMD or DCMD, host applications and applications ask before they admit an edge node, and all three report what they decided and observed as typed facts. A callback that calls `runtime.Goexit` on the transport's goroutine now ends the connection instead of leaving it connected without delivery. Everything in the API is added; nothing is removed or changed.
+
+### Breaking
+
+- **`edge`: an NCMD or DCMD that arrives once the node is `Disconnected` or `Closed` is ignored:** no handler is called, no rebirth started, and `Config.OnCommand` reports `CommandIgnored`. Before, a command the transport delivered after `Disconnect` or `Close` (a message in flight on the transport's goroutine) reached `OnNodeCmd`, `OnDeviceCmd` and the rebirth of Node Control/Rebirth. Who notices: a program whose command handlers acted on a node it had disconnected; Sparkplug has no session in which such a command belongs. There is no option for the old behaviour.
+- **`edge`, `host`, `app`: a callback that calls `runtime.Goexit` on the transport's goroutine ends the connection,** as if `Disconnect` had been called on a goroutine of the runtime: the edge node publishes its NDEATH, a host application its STATE death, and the state becomes `Disconnected`. This covers the handlers, the decision points, the observations and the `Metrics` methods called while a message is handled. `PahoTransport` delivers the messages of a connection on one goroutine, which Goexit ends: before, the runtime stayed online and received nothing more from that connection. Who notices: a program that calls `runtime.Goexit` (or `t.FailNow` in a test) in such a callback; it sees the state change. A `RetryPolicy`, `OnState` or `Metrics.OnConnect` that calls Goexit while a walk connects to another server now leaves the edge node `Disconnected`, not between states. There is no option for the old behaviour: return from the callback instead.
+- **`edge.Config`, `host.Config`, `app.Config` and `mqtt.ConnectOpts` print the `Password`, when set, as `[redacted]`** with every verb of package fmt (`Format`). Who notices: code that printed a configuration to read the password back; read the field instead.
+
+### Added
+
+- **Root package:** `NodeAuthorizer` and `NodeRequest`, the decision of a host application or application on an edge node; `NodeEvent`, `NodeEventKind` (`EventNodeAllowed` to `EventRebirthNotRequested`) and `RebirthReason`, the facts it reports; `ErrDecisionEnded` (an allow after `Close` or the end of the connection, which refuses) and `ErrCallbackExited` (a callback that called `runtime.Goexit`).
+- **`edge`:** `Config.AuthorizeCommand` (`CommandAuthorizer`, with `Command` and `CommandMetric`: the command type, the device, whether the node or device was born, every metric with its alias resolved and whether it was in the birth, and whether it asks for a rebirth). It is asked for every NCMD and DCMD before any handler or the rebirth of Node Control/Rebirth; a refusal, a panic, a Goexit or an allow after the connection ended does nothing. `Config.OnCommand` (`CommandReport`, `CommandOutcome`) reports every command and what became of it; `Config.OnHostState` (`HostStateReport`, `HostStateOutcome`) every STATE message of the primary host and what the node did.
+- **`host`, `app`:** `Config.AuthorizeNode` (`sparkplugb.NodeAuthorizer`), asked for every NBIRTH and for the messages of edge nodes the runtime does not track, before it keeps anything of them or requests a rebirth. Refused, the message is discarded, an NBIRTH makes the runtime forget the edge node, and no NCMD is sent. `Config.OnNodeEvent` reports the decisions, malformed messages, invalid templates, `seq` gaps, `bdSeq` mismatches, late births, dropped messages and rebirth requests made and not made, keyed by the edge node and the `bdSeq` of its session.
+- **`examples/security-hooks`:** an allow-list of groups on a host application, an edge node that accepts only the rebirth and one writable metric once born, and a `Metrics` wrapper that keeps the optional interfaces.
+
+### Fixed
+
+- **`edge`: a `runtime.Goexit` in `Metrics.OnPublish` during the rebirth of an NCMD no longer leaves a rebirth pending for ever,** after which the node ignored every further Node Control/Rebirth.
+- **`edge`, `host`, `app`: a `runtime.Goexit` in `Config.OnState` or `Metrics.OnStateChange` no longer stops the delivery of later state changes,** to both.
+
+### Documentation
+
+- SECURITY.md: "Decision points" (what each decides, where it runs, its context and input, what failure and `Close` do, the identity of each field, what has no decision point and why), `Format` and TLS in the secure defaults, the state kept of untracked edge nodes. OBSERVABILITY.md: "Facts" and the optional interfaces a `Metrics` wrapper must forward. LIMITATIONS.md: "Decisions and facts". API.md: "Decision points", the `runtime.Goexit` section, commands after the session. ERRORS.md: the root package. README.md: the new `Config` fields. TESTING.md: "Decision points and facts". docs/FEATURE-STATUS.md, docs/CONFORMANCE.md (rebirth action and seq-gap rows); docs/api regenerated. Policy pin 1.7.
+
+### Tests
+
+- `edge`: sweeps that refuse every command type and every Node Control metric of Sparkplug 3.0.0, by name and by alias, with no handler and no rebirth; what `AuthorizeCommand` is told, before and after a birth; a panic and a Goexit in the decision; an allow after `Disconnect`, `Close` and a lost connection; commands after the session; the reports of commands and STATE messages; Goexit in each handler, in `Metrics.OnMessage`, `Metrics.OnPublish`, `OnState` and during a walk; `Config.Format`; the allocations of an NCMD and a publish with nothing set (10 and 11, as v0.8.0).
+- `host`, `app`: sweeps that refuse every message type of an edge node, in order and reversed, with nothing kept and no NCMD; what `AuthorizeNode` is told; a refused NBIRTH forgetting the node and its timers; a panic, a Goexit and a late allow; every `NodeEvent` kind from real exchanges; a panicking `OnNodeEvent` that changes nothing; Goexit in a handler ending the connection; rebirth requests not made at the limit; the allocations of an NDATA with nothing set (30, as v0.8.0).
+- `mqtt`: over Paho with a broker on loopback, a refused command, a refused edge node and a Goexit in a handler that ends the edge node's connection; `ConnectOpts.Format`. `internal/callback`: a Goexit during `Queue.Deliver`, `Exits`.
+
+---
+
 ## v0.8.0
 
 **Date:** 2026-11-16

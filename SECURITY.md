@@ -28,6 +28,88 @@ have fuzz targets (`make fuzz`, [TESTING.md](TESTING.md#fuzz-targets-and-budgets
 Application code that the runtimes call and that does not return normally is
 logged and does not stop them ([API.md](API.md#callbacks)).
 
+## Decision points
+
+The broker decides first. It authenticates every client (`Username` and
+`Password`, a TLS client certificate through `mqtt.PahoTransport.TLSConfig`),
+and its access control decides which client may publish to and subscribe to
+which topic: who may command an edge node (`spBv1.0/<group>/NCMD/<node>`,
+`.../DCMD/<node>/+`), publish the births and data of an edge node, or the
+STATE of a host (`spBv1.0/STATE/<host_id>`). It cannot see a payload: which
+metrics a command writes, which bdSeq a birth carries. The decision points of
+this library are supplemental to the broker's: they run after the checks the
+runtime makes, on what the broker let through, and can only refuse. None is
+set by default; unset, the runtimes behave as Sparkplug B 3.0 and the rest of
+this documentation say.
+
+| Decision point | Asked for | Grants | A refusal |
+|---|---|---|---|
+| `edge.Config.AuthorizeCommand` (`edge.CommandAuthorizer`) | Every NCMD and DCMD that arrives on the connection of the node's session, before the node's own effect (the rebirth of `Node Control/Rebirth`) and before `OnNodeCmd` or `OnDeviceCmd` | One command: the rebirth it asks for and the handler call | Sparkplug has no negative acknowledgement of a command: the command is discarded, nothing is sent, and `OnCommand` reports `CommandRefused`. A refused `Node Control/Rebirth` is a deviation from tck-id-message-flow-edge-node-rebirth-action that the application chose |
+| `host.Config.AuthorizeNode`, `app.Config.AuthorizeNode` (`sparkplugb.NodeAuthorizer`) | Every NBIRTH, before it is applied; every message of an edge node the runtime does not track, before it keeps anything of it, calls a handler or requests a rebirth from it | The session of the edge node, from its NBIRTH to its NDEATH or next NBIRTH, which is asked again; the messages of that session are not asked | Sparkplug has no message that refuses an edge node: the message is discarded, `OnNodeEvent` reports `EventNodeRefused`, and the edge node goes on publishing. A refused NBIRTH of a tracked edge node makes the runtime forget it: its state, held messages, session and timers, without `OnNodeDeath`. No rebirth is requested from a refused edge node |
+
+For both:
+
+- **Where it runs and what it holds.** On the transport's goroutine, with none
+  of the runtime's locks held. `PahoTransport` delivers the messages of a
+  connection on one goroutine, so every message of the connection waits for
+  the decision: for an edge node its other commands and its primary host's
+  STATE, for a host or an application every edge node. It must return
+  quickly. It holds the payload of the message it decides, nothing else of
+  the runtime.
+- **Its context.** It ends when `Close` is called or the connection the
+  message arrived on ends (`Disconnect`, a lost connection, an edge node's
+  walk to another server); it has no deadline. A decision that returns nil
+  after that has refused, with `sparkplugb.ErrDecisionEnded`. A decision that
+  blocks grants nothing, and holds the transport's goroutine until it returns:
+  the runtime cannot end it.
+- **Its input** is a description: copies of the metrics (an NBIRTH's, a
+  command's, with the values to be written), and the IDs of the topic.
+  Changing it changes nothing the runtime does. `edge.Command` says whether the
+  node and the device are born on this connection and whether each metric is
+  in their birth; `sparkplugb.NodeRequest` says whether the runtime tracks the
+  edge node.
+- **A failure never grants.** An error refuses; so does a panic
+  (`CommandDecisionFailed`, `EventNodeDecisionFailed`) and `runtime.Goexit`,
+  which also ends the connection ([API.md](API.md#callbacks)).
+- **`Close` during a decision.** The decision's context ends; whatever it
+  returns, the operation does not start. A command or message allowed before
+  `Close` whose handler is running finishes after `Close` returned, as any
+  callback the transport is running.
+
+### Identity
+
+- An edge node learns nothing about who published a command: MQTT 3.1.1 does
+  not tell a subscriber, and `edge.Command` has no sender. The device ID of a
+  DCMD topic is as the publisher wrote it, also one the node never published
+  a DBIRTH for.
+- The group, edge node and device IDs a host or an application receives are
+  those of the topic: claimed by whoever published the message, authenticated
+  by nothing in Sparkplug or this library. The username the broker
+  authenticated the publisher with is not known to a subscriber. Admit by ID
+  only what the broker's access control already ties to a client.
+- Toward the broker, each runtime is its `ClientID` (claimed; a broker may tie
+  it to the login) and its login: `Username` and `Password`, or a TLS client
+  certificate, which the broker validates.
+
+### What has no decision point
+
+- The STATE of the primary host. Sparkplug requires an edge node to leave its
+  server when its primary host goes offline
+  (tck-id-message-flow-edge-node-birth-primary-host-offline) and to wait for
+  it online: anyone the broker lets publish to `spBv1.0/STATE/<host_id>` can
+  make an edge node disconnect and walk to its next server, or come online
+  while the host is not. Restrict that topic to the host's login.
+  `edge.Config.OnHostState` reports each STATE and what the node did.
+- NDATA, DDATA, DBIRTH and DDEATH of an admitted edge node: the session was
+  decided at its NBIRTH, and per message the runtime applies what Sparkplug
+  defines (seq, bdSeq, aliases, templates) and reports what breaks it
+  (`OnNodeEvent`). A decision per data message would put the application on
+  the path of every value.
+- The commands the application sends itself (`SendNodeCommand`,
+  `SendDeviceCommand`, `RequestRebirth`): the application calls them. The
+  rebirth requests a host or an application makes on its own go only to
+  admitted edge nodes when `AuthorizeNode` is set.
+
 ## Secure defaults
 
 - The transport is chosen by the scheme of the broker URL. `tcp://` is plaintext:
@@ -36,9 +118,13 @@ logged and does not stop them ([API.md](API.md#callbacks)).
   sets `InsecureSkipVerify`.
 - The runtimes log nothing unless a `Logger` is set.
 - `Config.Username` and `Config.Password` of `edge`, `host` and `app` reach the
-  transport only. They are never logged, and a `Config` printed by the application
-  shows them, so do not print it. MQTT carries them in clear: use `ssl://`. Do not
-  put them in a broker URL, which does get logged.
+  transport only. They are never logged. A `Config`, or an `mqtt.ConnectOpts`,
+  printed with package `fmt` shows the password as `[redacted]` (since v0.9.0);
+  another encoder of the struct shows it. MQTT carries them in clear: use
+  `ssl://`. Do not put them in a broker URL, which does get logged.
+- TLS is Paho's with the `tls.Config` given: certificate verification on, and
+  Go's minimum of TLS 1.2 for a client, unless that `tls.Config` says
+  otherwise. Without one, an `ssl://` URL uses Go's defaults.
 
 ## Resource limits
 
@@ -49,6 +135,7 @@ logged and does not stop them ([API.md](API.md#callbacks)).
 | Template nesting (`payload.NewTemplateDefs`, `TemplateDefs.Check`, and so `host` and `app` on receipt) | 32 levels: deeper is `ErrInvalidTemplate` | none |
 | Messages held for reordering (`host`, `app`) | 256 per edge node; 4096, and 8 MiB of payload, over all edge nodes, the oldest dropped first (each drop reported to a `Metrics` that implements `sparkplugb.HeldDropMetrics`); a message above 8 MiB is not held; every held message at most 30 seconds (30 s + 1 s), of every edge node, also when no further message arrives. The last 32 applied messages of each edge node, each at most 8 MiB, are kept for its next NBIRTH, held again within the bounds above, and cleared on NDEATH | none |
 | Pending rebirth requests (`host`, `app`) | one per node, for the next NBIRTH or 2 seconds; 16 on their way over all nodes | none |
+| What `host` and `app` keep of an edge node they do not track (its last NDEATH, its last rebirth request) | forgotten after 250 ms and 2 s, at the next sweep (at most once a second, with a message); nothing with `AuthorizeNode` refusing it | none |
 | Connect timeout (`PahoTransport`) | 10 s | `ConnectTimeout` |
 | Publish and subscribe timeout (`PahoTransport`) | 5 s | `PublishTimeout` |
 

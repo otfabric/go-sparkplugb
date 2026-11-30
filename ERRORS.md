@@ -5,6 +5,16 @@ with `errors.Is`. Error text is for people and may change. Each package has its
 own sentinels; `ErrClosed` and `ErrNotConnected` of `edge`, `host` and `app` are
 distinct values.
 
+## sparkplugb (root)
+
+| Error | Returned when |
+|---|---|
+| `ErrDecisionEnded` | Not returned by a call: the `Err` of an `edge.CommandReport` (`CommandDecisionEnded`) or a `sparkplugb.NodeEvent` (`EventNodeDecisionEnded`) whose decision allowed after `Close` or the end of the connection it was asked on. It has refused |
+| `ErrCallbackExited` | Not returned by a call: wrapped by the `Err` of a report whose decision or handler called `runtime.Goexit` (`CommandDecisionFailed`, `CommandHandlerFailed`, `EventNodeDecisionFailed`). The runtime ended that connection |
+
+The error a decision returns is its own: it is the `Err` of the report, and
+goes nowhere else; Sparkplug sends no refusal.
+
 ## edge
 
 | Error | Returned when |

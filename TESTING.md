@@ -48,6 +48,19 @@ New tests wait for events, not for time: a gate in a test transport that reports
 
 Allocation budgets: `TestDecodeLimitsAllocationBudget` (`MaxArrayElements`, `MaxStringBytes`, fixed-width arrays), `TestDecodeLimits` (every array datatype at and past `MaxArrayElements`) and `TestDecodeLimitsPropertyAndParameterStrings` (`MaxStringBytes` in `GetPropertyValue` and `GetTemplateParameterValue`), `TestTemplateChecksAllocationBudget` and `TestTemplateNestingDepth` (the nesting depth of 32), `TestTemplateBirthCheckFollowsInstance` (a birth check costs the instance's members, also against a definition that repeats a member name), `TestTemplateCheckAllocsIndependentOfDefinition` (`Check` allocates the same against a definition of 1 or 10000 members), `TestTemplateCheckDefinitionChanged` (a definition changed after `NewTemplateDefs`), `TestTemplateDeeperCopiesPath` (sibling error paths), `TestHostNBIRTHWithDeepTemplates` and its `app` twin (a received NBIRTH nested 1000 deep), `TestHostHeldMessagesBoundedOverAllNodes` and its `app` twin (the held messages: 256 per node, 4096 and 8 MiB over all nodes).
 
+## Decision points and facts
+
+| What | Tests |
+|---|---|
+| A sweep that refuses everything | `TestAuthorizeCommandRefuseAllSweep` (every Node Control metric of Sparkplug 3.0.0, by name and by alias, node and device metrics, a device never born: no handler, no rebirth); `TestAuthorizeNodeRefuseAllSweep` in `host` and `app` (every message type of an edge node, in order and reversed: nothing tracked or held, no rebirth request); `TestE2E_edgeAuthorizeCommand`, `TestE2E_hostAuthorizeNode` over Paho |
+| What a decision is told | `TestAuthorizeCommandDescription`, `TestAuthorizeCommandBeforeBirth`, `TestAuthorizeNodeRequests`, `TestAuthorizeNodeNotAsked` |
+| Panic and `runtime.Goexit` in a decision | `TestAuthorizeCommandFailures`, `TestAuthorizeNodeFailures`: refused, no effect; Goexit ends the connection |
+| An allow after `Disconnect`, `Close` or a lost connection | `TestAuthorizeCommandLate`, `TestAuthorizeNodeLate`: refused (`ErrDecisionEnded`), the context ended, nothing granted while it blocked |
+| `runtime.Goexit` in a handler, a `Metrics` method or an observation | `TestHandlerGoexit` (edge), `TestHandlerGoexitEndsConnection` (host, app), `TestE2E_edgeGoexitEndsConnection` (over Paho, which delivers nothing more after it), `TestRebirthAfterGoexitInOnPublish`, `TestOnStateGoexit`, `TestWalkOnStateGoexit`, `TestQueueGoexit` |
+| Facts from real exchanges, with key and stage | `TestCommandReports`, `TestCommandAfterSessionEnd`, `TestHostStateReports`, `TestNodeEvents`, `TestNodeEventsLateBirthAndTemplates`, `TestNodeEventsDrops`, `TestRebirthNotRequestedAtLimit` |
+| An observation that panics changes nothing | `TestNodeEventPanicChangesNothing`; the edge's reports through `callback.Run` |
+| Nothing more allocated unset | `TestCommandPathAllocsUnset` (NCMD 10, `PublishNodeData` 11), `TestDataPathAllocsUnset` in `host` and `app` (NDATA 30): the counts of v0.8.0, go1.27.4 |
+
 ## Lifecycle matrix
 
 The long-lived types: `edge.Node`, `host.App`, `app.Application` and `mqtt.PahoTransport`. A row is covered by the tests named, n/a with the reason, or a gap.

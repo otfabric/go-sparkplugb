@@ -1301,7 +1301,7 @@ func (n *Node) walkServers() {
 
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(n.life, 30*time.Second)
-		err := n.Connect(ctx)
+		err := n.walkConnect(ctx)
 		cancel()
 		if errors.Is(err, ErrAlreadyConnected) {
 			return // the StateHandler connected meanwhile
@@ -1327,4 +1327,28 @@ func (n *Node) walkServers() {
 			return
 		}
 	}
+}
+
+// walkConnect is the Connect of a walk. A callback that ends the walk's
+// goroutine with runtime.Goexit during it (OnState, Metrics.OnStateChange)
+// would leave the node between Disconnected and Online, with a connection
+// up or not, and no goroutine to go on: the node ends that connection, and
+// is Disconnected.
+func (n *Node) walkConnect(ctx context.Context) (err error) {
+	callback.Exits(func() { err = n.Connect(ctx) }, n.abandonConnect)
+	return err
+}
+
+// abandonConnect ends a Connect that a callback ended with runtime.Goexit.
+func (n *Node) abandonConnect() {
+	n.mu.Lock()
+	pending := n.state == Connecting || n.state == Subscribing || n.state == WaitingForPrimaryHost
+	if pending {
+		n.setState(Disconnected)
+	}
+	n.mu.Unlock()
+	if pending {
+		_ = n.transport.Disconnect(context.Background())
+	}
+	n.notify()
 }
