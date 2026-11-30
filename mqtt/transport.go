@@ -53,7 +53,7 @@ func (o ConnectOpts) Format(f fmt.State, verb rune) {
 	if oo.Password != "" {
 		oo.Password = "[redacted]"
 	}
-	fmt.Fprintf(f, fmt.FormatString(f, verb), oo)
+	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), oo)
 }
 
 // MessageHandler is called by a transport with each message received on a

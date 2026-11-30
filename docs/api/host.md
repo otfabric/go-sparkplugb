@@ -60,6 +60,11 @@ type App struct {
 	// while it publishes the STATE death, so that no birth follows the death.
 	// Taken before mu.
 
+	// gen numbers the connections; connCtx ends with the connection of gen
+	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
+
+	// facts not yet delivered (deliverEvents)
+
 }
 ```
 
@@ -183,8 +188,32 @@ type Config struct {
 	OnDeviceData  DeviceHandler
 	OnNodeDeath   NodeEventHandler
 	OnDeviceDeath DeviceEventHandler
+
+	// AuthorizeNode, if set, decides which edge nodes the host admits: every
+	// NBIRTH, and every message of an edge node the host does not track,
+	// before the host keeps anything of it, calls a handler or requests a
+	// rebirth from it. See sparkplugb.NodeAuthorizer and
+	// sparkplugb.NodeRequest.
+	AuthorizeNode sparkplugb.NodeAuthorizer
+	// OnNodeEvent, if set, is called with each sparkplugb.NodeEvent: the
+	// decisions of AuthorizeNode, messages that do not decode, breaks of
+	// sequence, bdSeq and templates, dropped messages and the rebirth requests
+	// the host makes. It is called on the goroutine that found the fact, or
+	// on one delivering earlier facts, with none of the host's locks held:
+	// the transport's for a message, a timer's or the host's own for a
+	// rebirth request. It must return quickly, and may call the host; what it
+	// does changes nothing the host does.
+	OnNodeEvent func(sparkplugb.NodeEvent)
 }
 ```
+
+#### func (Config) Format
+
+```go
+func (c Config) Format(f fmt.State, verb rune)
+```
+
+Format prints the Config with the Password, when set, as "\[redacted]", for every verb of package fmt.
 
 ### type DeviceEventHandler
 

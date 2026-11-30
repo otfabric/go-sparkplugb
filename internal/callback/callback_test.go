@@ -4,6 +4,7 @@ package callback
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -187,5 +188,49 @@ func TestQueueConcurrent(t *testing.T) {
 		if n != 1 {
 			t.Errorf("value %d delivered %d times", v, n)
 		}
+	}
+}
+
+// TestQueueGoexit: a function that ends its goroutine with runtime.Goexit
+// does not stop the queue: the values after it are delivered on the way out,
+// and the next Deliver finds the queue free.
+func TestQueueGoexit(t *testing.T) {
+	var q Queue[int]
+	var got []int
+	for i := 1; i <= 4; i++ {
+		q.Push(i)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		q.Deliver(func(v int) {
+			got = append(got, v)
+			if v == 2 || v == 3 {
+				runtime.Goexit()
+			}
+		})
+	}()
+	<-done
+	q.Push(5)
+	q.Deliver(func(v int) { got = append(got, v) })
+	if fmt.Sprint(got) != "[1 2 3 4 5]" {
+		t.Errorf("delivered %v, want [1 2 3 4 5]", got)
+	}
+}
+
+func TestExits(t *testing.T) {
+	exited := false
+	Exits(func() {}, func() { exited = true })
+	if exited {
+		t.Error("onExit after f returned")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Exits(runtime.Goexit, func() { exited = true })
+	}()
+	<-done
+	if !exited {
+		t.Error("onExit not called after Goexit")
 	}
 }

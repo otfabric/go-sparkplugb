@@ -22,8 +22,10 @@ import (
 // and the application sees it Disconnected.
 func (a *Application) makeHandler(gen uint64) mqtt.MessageHandler {
 	return func(topicStr string, data []byte) {
-		callback.Exits(func() { a.handleMessage(gen, topicStr, data) }, func() { a.callbackExited(gen) })
-		a.deliverEvents()
+		callback.Exits(func() {
+			a.handleMessage(gen, topicStr, data)
+			a.deliverEvents()
+		}, func() { a.callbackExited(gen) })
 	}
 }
 

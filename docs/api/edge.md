@@ -46,6 +46,53 @@ type BdSeqStore interface {
 
 BdSeqStore keeps the bdSeq of the node between runs. Connect calls it with the node's lock held, so it must not call the node. A Load or Store that panics fails Connect; one that ends its goroutine with runtime.Goexit (testing.T.FailNow, for example) ends the Connect with it, and leaves the node Disconnected.
 
+### type Command
+
+```go
+type Command struct {
+	// ID numbers the commands the node received, from 1; the CommandReport of
+	// this command has it.
+	ID uint64
+	// Connection numbers the connections of the node, from 1 for the first
+	// Connect; a walk to another server is a new one.
+	Connection uint64
+	// Type is topic.NCMD or topic.DCMD.
+	Type topic.MessageType
+	// DeviceID is the device of a DCMD topic, as it is: also one the node
+	// published no DBIRTH for.
+	DeviceID string
+	// Born reports, for an NCMD, that the program published the NBIRTH of
+	// this connection; for a DCMD, that the device has a DBIRTH on this
+	// connection and no DDEATH since. A command can arrive before either,
+	// since the node subscribes before its birth.
+	Born bool
+	// Rebirth reports that the command sets "Node Control/Rebirth" to true:
+	// allowed, the node publishes its births again (see Node.Rebirth).
+	Rebirth bool
+	// Metrics are the metrics of the command, in order, the Rebirth one
+	// included.
+	Metrics []CommandMetric
+}
+```
+
+Command describes an NCMD or DCMD for a CommandAuthorizer. It is a copy: changing it changes nothing the node does.
+
+### type CommandAuthorizer
+
+```go
+type CommandAuthorizer func(ctx context.Context, cmd Command) error
+```
+
+CommandAuthorizer decides an NCMD or DCMD before the node acts on it: nil allows, any error refuses. It is set as Config.AuthorizeCommand.
+
+It is asked for every command that arrives on the connection of the current session, before the node's own effect, a rebirth for "Node Control/Rebirth", and before OnNodeCmd or OnDeviceCmd: a refused command has neither. Sparkplug has no negative acknowledgement of a command, so a refusal is not sent: the command is discarded, and reported to Config.OnCommand. To tell a host that a value was not written, publish the metric's current value as data.
+
+It is supplemental: it comes after what the node checks itself, and the broker's access control comes before both. The broker authenticates the clients and decides who may publish to the node's NCMD and DCMD topics; it cannot see the metrics of a payload, which this decision can. MQTT 3.1.1 tells a subscriber nothing about who published a message, so a Command carries no identity of its sender.
+
+It grants one command: what the handler does with it, and the rebirth.
+
+It is called on the transport's goroutine, with none of the node's locks held, and every message of the connection waits for it: it must return quickly, and may call the node. ctx ends when Close is called or the connection ends (Disconnect, a lost connection, a walk to another server); it has no deadline. A decision that returns nil after that has refused (sparkplugb.ErrDecisionEnded), and so has one that panics or calls runtime.Goexit; Goexit also ends the connection (see Config).
+
 ### type CommandHandler
 
 ```go
@@ -55,6 +102,98 @@ type CommandHandler func(deviceID string, metrics []*pb.Payload_Metric)
 CommandHandler is called with the metrics of an NCMD (deviceID "") or a DCMD, on the transport's goroutine and without a lock of the node held, so it may call the node; the next message waits until it returns, so it should not block. The metrics are the handler's. A handler that does not return normally is logged with its stack, and the node goes on.
 
 An NCMD that sets "Node Control/Rebirth" to true, by name or by the alias the node's birth gave it, starts a rebirth (see Rebirth); its other metrics, if any, go to OnNodeCmd without that one. A DCMD is passed on with the device ID of its topic as it is, whether or not the node published a DBIRTH for that device: the handler checks the ID.
+
+### type CommandMetric
+
+```go
+type CommandMetric struct {
+	// Name is the metric's name, or, for a metric sent by alias only, the
+	// name that the birth of the node (NCMD) or of the device (DCMD) gave the
+	// alias; "" when it has neither.
+	Name string
+	// Alias is the metric's alias, when HasAlias.
+	Alias    uint64
+	HasAlias bool
+	// InBirth reports that a metric of this name is in the birth of the node
+	// (NCMD; "Node Control/Rebirth" and "bdSeq" included) or of the device
+	// (DCMD) on this connection.
+	InBirth bool
+	// Metric is a copy of the metric as received, with the value to be
+	// written.
+	Metric *pb.Payload_Metric
+}
+```
+
+CommandMetric is a metric of a Command.
+
+### type CommandOutcome
+
+```go
+type CommandOutcome uint8
+```
+
+CommandOutcome is what the node did with a command, for a CommandReport.
+
+```go
+const (
+	// CommandHandled: the command was handed to OnNodeCmd or OnDeviceCmd,
+	// which returned. It does not say that a device acted on it.
+	CommandHandled CommandOutcome = iota + 1
+	// CommandNoHandler: no handler was called: none is set for the command,
+	// or nothing was left for it once "Node Control/Rebirth" was taken out.
+	CommandNoHandler
+	// CommandHandlerFailed: the handler panicked or called runtime.Goexit
+	// (Err wraps sparkplugb.ErrCallbackExited); what it did before is
+	// unknown.
+	CommandHandlerFailed
+	// CommandRefused: Config.AuthorizeCommand returned Err. Neither the
+	// rebirth nor the handler ran.
+	CommandRefused
+	// CommandDecisionFailed: Config.AuthorizeCommand panicked or called
+	// runtime.Goexit (Err). Neither the rebirth nor the handler ran.
+	CommandDecisionFailed
+	// CommandDecisionEnded: Config.AuthorizeCommand allowed after Close or the
+	// end of the connection (Err is sparkplugb.ErrDecisionEnded). Neither the
+	// rebirth nor the handler ran.
+	CommandDecisionEnded
+	// CommandIgnored: the command arrived after the session of its
+	// connection ended (Disconnect, Close, a lost connection), and was
+	// dropped.
+	CommandIgnored
+	// CommandMalformed: the payload did not decode (Err); the command was
+	// dropped.
+	CommandMalformed
+)
+```
+
+#### func (CommandOutcome) String
+
+```go
+func (o CommandOutcome) String() string
+```
+
+### type CommandReport
+
+```go
+type CommandReport struct {
+	ID         uint64
+	Connection uint64
+	Type       topic.MessageType
+	DeviceID   string
+	// Metrics is the number of metrics of the command.
+	Metrics int
+	// Rebirth reports that the command asked for a rebirth; RebirthStarted
+	// that the node started one for it, or that one already on its way
+	// serves it. That is not an NBIRTH published: Metrics.OnPublish reports
+	// those.
+	Rebirth        bool
+	RebirthStarted bool
+	Outcome        CommandOutcome
+	Err            error
+}
+```
+
+CommandReport is the fact of one NCMD or DCMD the node received, for Config.OnCommand. It is keyed by Connection and ID, as the Command of the decision is.
 
 ### type Config
 
@@ -81,9 +220,34 @@ type Config struct {
 	OnNodeCmd   CommandHandler
 	OnDeviceCmd CommandHandler
 
+	// AuthorizeCommand, if set, decides every NCMD and DCMD before the node
+	// acts on it: a refused command neither rebirths the node nor reaches
+	// OnNodeCmd or OnDeviceCmd. See CommandAuthorizer.
+	AuthorizeCommand CommandAuthorizer
+	// OnCommand, if set, is called with the report of every NCMD and DCMD the
+	// node received on the connection of its session, once the node is done
+	// with it: on the transport's goroutine, with none of the node's locks
+	// held, after the handler returned. It must return quickly; it may call
+	// the node. What it does changes nothing the node does.
+	OnCommand func(CommandReport)
+	// OnHostState, if set, is called with the report of every STATE of the
+	// primary host the node received, after the node acted on it: on the
+	// transport's goroutine, with none of the node's locks held, after the
+	// transitions it made were delivered to OnState. It must return quickly;
+	// it may call the node.
+	OnHostState func(HostStateReport)
+
 	BdSeqStore BdSeqStore
 }
 ```
+
+#### func (Config) Format
+
+```go
+func (c Config) Format(f fmt.State, verb rune)
+```
+
+Format prints the Config with the Password, when set, as "\[redacted]", for every verb of package fmt.
 
 ### type Device
 
@@ -94,6 +258,52 @@ type Device struct {
 	Online  bool
 }
 ```
+
+### type HostStateOutcome
+
+```go
+type HostStateOutcome uint8
+```
+
+HostStateOutcome is what the node did with a STATE of its primary host, for a HostStateReport.
+
+```go
+const (
+	// HostOnline: an online STATE, recorded; a node that waited for it went
+	// Online.
+	HostOnline HostStateOutcome = iota + 1
+	// HostOffline: an offline STATE made the node leave its server, as
+	// Sparkplug requires: it publishes its NDEATH, disconnects and walks to
+	// the next server.
+	HostOffline
+	// HostStateIgnored: an offline STATE older than the last online one, or
+	// one that arrived while the node was not Online, was already walking or
+	// was closed.
+	HostStateIgnored
+	// HostStateMalformed: the payload is not the JSON of a STATE (Err).
+	HostStateMalformed
+)
+```
+
+#### func (HostStateOutcome) String
+
+```go
+func (o HostStateOutcome) String() string
+```
+
+### type HostStateReport
+
+```go
+type HostStateReport struct {
+	Connection uint64
+	Online     bool
+	Timestamp  int64
+	Outcome    HostStateOutcome
+	Err        error
+}
+```
+
+HostStateReport is the fact of a STATE of the primary host that the node received, for Config.OnHostState. Anyone the broker lets publish to the STATE topic of the primary host can make the node leave its server.
 
 ### type Metrics
 
@@ -126,6 +336,11 @@ type Node struct {
 	// alias -> device ID, "" for the node
 
 	// connection generation; prevents stale callbacks
+
+	// connCtx ends with the connection of gen (connEnd), and with Close: the
+	// context of the decisions on its commands.
+
+	// commands received, for Command.ID
 
 	// life ends when Close is called (stop): the goroutines of the node wait
 	// on it, so that Close ends what they wait for, and owned has them, so

@@ -648,8 +648,8 @@ func TestOnStateGoexit(t *testing.T) {
 	_ = n.Close(context.Background())
 	mu.Lock()
 	defer mu.Unlock()
-	if got := fmt.Sprint(seen); !strings.Contains(got, "closed") {
-		t.Errorf("transitions %s, want them delivered up to closed", got)
+	if len(seen) == 0 || seen[len(seen)-1] != Closed {
+		t.Errorf("transitions %v, want them delivered up to closed", seen)
 	}
 }
 

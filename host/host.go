@@ -144,7 +144,7 @@ func (c Config) Format(f fmt.State, verb rune) {
 	if cc.Password != "" {
 		cc.Password = "[redacted]"
 	}
-	fmt.Fprintf(f, fmt.FormatString(f, verb), cc)
+	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), cc)
 }
 
 type EdgeNodeState struct {
