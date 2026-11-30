@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+
+package app
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	sparkplugb "github.com/otfabric/go-sparkplugb"
+	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/mqtt"
+	"github.com/otfabric/go-sparkplugb/payload"
+	"github.com/otfabric/go-sparkplugb/topic"
+)
+
+// makeHandler returns the handler of the subscriptions of connection gen.
+// When a callback ends the transport's goroutine with runtime.Goexit, the
+// transport's delivery ends with it, as far as the runtime can tell (Paho
+// delivers the messages of a connection on one goroutine), and the runtime
+// would stay connected without receiving: it ends that connection instead,
+// and the application sees it Disconnected.
+func (a *Application) makeHandler(gen uint64) mqtt.MessageHandler {
+	return func(topicStr string, data []byte) {
+		callback.Exits(func() { a.handleMessage(gen, topicStr, data) }, func() { a.callbackExited(gen) })
+		a.deliverEvents()
+	}
+}
+
+// callbackExited ends connection gen, once a callback called runtime.Goexit
+// on the transport's goroutine.
+func (a *Application) callbackExited(gen uint64) {
+	a.cfg.Logger.Errorf("callback did not return normally: it called runtime.Goexit on the transport's goroutine: ending connection %d", gen)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.gen != gen || a.state == Disconnected || a.state == Closed {
+		return
+	}
+	a.owned.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = a.disconnect(ctx, gen)
+		a.deliverEvents()
+	})
+}
+
+// event queues e for Config.OnNodeEvent, delivered by deliverEvents once the
+// caller holds none of the runtime's locks. It costs nothing without
+// OnNodeEvent.
+func (a *Application) event(e sparkplugb.NodeEvent) {
+	if a.cfg.OnNodeEvent != nil {
+		a.events.Push(e)
+	}
+}
+
+// deliverEvents delivers the queued events to Config.OnNodeEvent, in order.
+// Called with none of the runtime's locks held.
+func (a *Application) deliverEvents() {
+	if a.cfg.OnNodeEvent == nil {
+		return
+	}
+	a.events.Deliver(func(e sparkplugb.NodeEvent) {
+		callback.Run(a.cfg.Logger, "Config.OnNodeEvent", func() { a.cfg.OnNodeEvent(e) })
+	})
+}
+
+// nodeEvent returns an event of kind k about the message t, with the bdSeq
+// of the session tracked for its edge node. Called with a.mu held.
+func (a *Application) nodeEvent(k sparkplugb.NodeEventKind, t topic.Topic) sparkplugb.NodeEvent {
+	e := sparkplugb.NodeEvent{Kind: k, GroupID: t.GroupID, EdgeNodeID: t.EdgeNodeID, DeviceID: t.DeviceID, Type: t.Type}
+	if ns := a.nodes[nodeKey(t.GroupID, t.EdgeNodeID)]; ns != nil {
+		e.BdSeq, e.HasBdSeq = ns.BdSeq, true
+	}
+	return e
+}
+
+// eventErr queues an event of kind k about t with err.
+func (a *Application) eventErr(k sparkplugb.NodeEventKind, t topic.Topic, err error) {
+	if a.cfg.OnNodeEvent == nil {
+		return
+	}
+	a.mu.RLock()
+	e := a.nodeEvent(k, t)
+	a.mu.RUnlock()
+	e.Err = err
+	a.event(e)
+}
+
+// admits reports whether Config.AuthorizeNode admits the message t of
+// connection gen: an NBIRTH, or a message of an edge node the runtime does
+// not track (see sparkplugb.NodeRequest). The messages of a tracked edge
+// node, and those that are not of an edge node, are not asked about. A
+// refused NBIRTH of a tracked edge node makes the runtime forget it.
+func (a *Application) admits(gen uint64, t topic.Topic, data []byte) bool {
+	switch t.Type {
+	case topic.NBIRTH, topic.NDEATH, topic.DBIRTH, topic.DDEATH, topic.NDATA, topic.DDATA:
+	default:
+		return true
+	}
+	key := nodeKey(t.GroupID, t.EdgeNodeID)
+	a.mu.RLock()
+	tracked := a.nodes[key] != nil
+	ctx := a.connCtx
+	a.mu.RUnlock()
+	if tracked && t.Type != topic.NBIRTH {
+		return true
+	}
+	p, err := payload.Decode(data)
+	if err != nil {
+		return true // its handler reports it
+	}
+	req := sparkplugb.NodeRequest{
+		GroupID:    t.GroupID,
+		EdgeNodeID: t.EdgeNodeID,
+		DeviceID:   t.DeviceID,
+		Type:       t.Type,
+		Tracked:    tracked,
+		Seq:        p.GetSeq(),
+	}
+	if t.Type == topic.NBIRTH || t.Type == topic.NDEATH {
+		req.BdSeq, req.HasBdSeq = bdSeqOf(p)
+	}
+	if t.Type == topic.NBIRTH {
+		req.Metrics = cloneSlice(p.Metrics)
+	}
+	e := sparkplugb.NodeEvent{
+		GroupID: t.GroupID, EdgeNodeID: t.EdgeNodeID, DeviceID: t.DeviceID, Type: t.Type,
+		BdSeq: req.BdSeq, HasBdSeq: req.HasBdSeq, Seq: req.Seq,
+	}
+
+	returned := false
+	defer func() {
+		if !returned { // the decision called runtime.Goexit
+			e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fmt.Errorf("sparkplugb: Config.AuthorizeNode: %w", sparkplugb.ErrCallbackExited)
+			a.refused(t, tracked, e)
+		}
+	}()
+	var decided error
+	fail := callback.Try("Config.AuthorizeNode", func() { decided = a.cfg.AuthorizeNode(ctx, req) })
+	returned = true
+	callback.Report(a.cfg.Logger, fail)
+	switch {
+	case fail != nil:
+		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fail
+	case decided != nil:
+		e.Kind, e.Err = sparkplugb.EventNodeRefused, decided
+	default:
+		a.mu.RLock()
+		ended := a.gen != gen || a.state == Disconnected || a.state == Closed || ctx.Err() != nil
+		a.mu.RUnlock()
+		if !ended {
+			e.Kind = sparkplugb.EventNodeAllowed
+			a.event(e)
+			return true
+		}
+		e.Kind, e.Err = sparkplugb.EventNodeDecisionEnded, sparkplugb.ErrDecisionEnded
+	}
+	a.refused(t, tracked, e)
+	return false
+}
+
+// refused reports the refusal e of the message t, and forgets the edge node
+// of a refused NBIRTH that the runtime tracked.
+func (a *Application) refused(t topic.Topic, tracked bool, e sparkplugb.NodeEvent) {
+	a.cfg.Logger.Infof("%s from %s refused: %v", t.Type, logNode(t), e.Err)
+	if tracked && t.Type == topic.NBIRTH {
+		a.mu.Lock()
+		a.forget(nodeKey(t.GroupID, t.EdgeNodeID))
+		a.mu.Unlock()
+	}
+	a.event(e)
+}
+
+// forget drops everything the runtime keeps of the edge node key: its state,
+// the messages it holds of it, its session and templates, its pending
+// rebirth requests and timers. Called with a.mu held.
+func (a *Application) forget(key string) {
+	delete(a.nodes, key)
+	a.setHeld(key, nil)
+	delete(a.sessions, key)
+	delete(a.templates, key)
+	delete(a.deaths, key)
+	delete(a.rebirthAsked, key)
+	delete(a.rebirthMissed, key)
+	if t, ok := a.sessionTimers[key]; ok {
+		t.Stop()
+		delete(a.sessionTimers, key)
+	}
+}
