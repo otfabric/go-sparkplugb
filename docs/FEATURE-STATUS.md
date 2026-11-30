@@ -18,4 +18,5 @@ Levels: **implemented**, **tested** (this repository), **independently verified*
 | Decode limits (`MaxArrayElements`, `MaxStringBytes`) | tested | `TestDecodeLimits`, `TestDecodeLimitsAllocationBudget`, `TestDecodeLimitsPropertyAndParameterStrings` |
 | Decision points: `edge.Config.AuthorizeCommand`, `AuthorizeNode` of `host` and `app` | tested | [TESTING.md](../TESTING.md#decision-points-and-facts); SECURITY.md |
 | Facts: `edge.Config.OnCommand`, `OnHostState`, `OnNodeEvent` of `host` and `app` | tested | same; OBSERVABILITY.md |
-| MQTT 5 | not implemented | [LIMITATIONS.md](../LIMITATIONS.md) |
+| MQTT 5 transport (optional module `mqtt5`): edge, host and application on the baseline fixture | independently verified | `TestMQTT5` against every reference and broker ([INTEROPERABILITY.md](../INTEROPERABILITY.md#verification-status)); `mqtt5/e2e_test.go`; limits in [LIMITATIONS.md](../LIMITATIONS.md#mqtt-5) |
+| MQTT 5 message metadata, User Properties, identity trust (`Metadata`, `Claims`, `ResolveIdentity`) | independently verified | `TestUserPropertiesRoundTrip`, `TestSpoofedUserPropertyIsUnverified`, `TestResolveIdentity`, `TestClassify`, `FuzzMetadata` in `mqtt5/`; the User Properties as Mosquitto, HiveMQ CE, EMQX and NanoMQ forward them (`TestMQTT5`, `user-properties`) |

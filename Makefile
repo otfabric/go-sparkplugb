@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help all build fmt fmt-check lint lint-ci vet vuln test stress coverage coverage-pkg-check cover coverage-gate fuzz bench e2e generate generate-check cross check clean test-interop interop docs-check
+.PHONY: help all build fmt fmt-check lint lint-ci vet vuln test stress coverage coverage-pkg-check cover coverage-gate fuzz bench e2e generate generate-check cross check clean test-interop interop docs-check test-mqtt5
 
 help: ## This help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -95,7 +95,7 @@ cover: coverage ## Open coverage report in browser
 
 FUZZTIME ?= 30s
 
-fuzz: ## Run every fuzz target of the library packages (go test -list) for FUZZTIME each (default 30s)
+fuzz: ## Run every fuzz target of the library packages and of the mqtt5 module (go test -list) for FUZZTIME each (default 30s)
 	@echo "Fuzzing (FUZZTIME=$(FUZZTIME))"
 	@for pkg in $(TEST_PKGS); do \
 		names="$$(go test -list '^Fuzz' "$$pkg")" || exit 1; \
@@ -103,6 +103,11 @@ fuzz: ## Run every fuzz target of the library packages (go test -list) for FUZZT
 			echo "$$pkg $$name"; \
 			go test -run '^$$' -fuzz "^$$name$$" -fuzztime $(FUZZTIME) "$$pkg" || exit 1; \
 		done; \
+	done
+	@cd mqtt5 && names="$$(go test -list '^Fuzz' .)" || exit 1; \
+	for name in $$(echo "$$names" | grep '^Fuzz'); do \
+		echo "mqtt5 $$name"; \
+		go test -run '^$$' -fuzz "^$$name$$" -fuzztime $(FUZZTIME) . || exit 1; \
 	done
 
 bench: ## Run the benchmarks
@@ -125,18 +130,35 @@ test-interop: ## Run the edge/host/app against the sparkplugb-interop references
 
 interop: test-interop ## Alias for test-interop
 
-cross: ## Cross-compile for common platforms
+# The MQTT 5 transport is a module of its own (mqtt5/go.mod, docs/adr/0001):
+# ./... of this module does not reach it.
+MQTT5_COVER_MIN := 90
+
+test-mqtt5: ## Vet, lint, govulncheck and test the mqtt5 module with the race detector and its coverage gate
+	@echo "Testing the mqtt5 module"
+	@cd mqtt5 && go vet ./... && staticcheck ./... && golangci-lint run ./... && govulncheck ./... && \
+		go test -count=1 -race -coverprofile=coverage.out -covermode=atomic ./... && \
+		total=$$(go tool cover -func=coverage.out | awk '/^total:/ {sub("%", "", $$3); print $$3}') && \
+		if awk -v t="$$total" -v m="$(MQTT5_COVER_MIN)" 'BEGIN { exit !(t + 0 >= m + 0) }'; then \
+			echo "mqtt5 coverage $$total% meets the gate of $(MQTT5_COVER_MIN)%"; \
+		else \
+			echo "mqtt5 coverage $$total% is below the gate of $(MQTT5_COVER_MIN)%"; exit 1; \
+		fi
+
+cross: ## Cross-compile for common platforms, the mqtt5 module included
 	GOOS=linux   GOARCH=amd64 go build ./...
 	GOOS=linux   GOARCH=arm64 go build ./...
 	GOOS=darwin  GOARCH=amd64 go build ./...
 	GOOS=darwin  GOARCH=arm64 go build ./...
 	GOOS=windows GOARCH=amd64 go build ./...
+	cd mqtt5 && GOOS=linux GOARCH=386 go build ./... && GOOS=windows GOARCH=amd64 go build ./...
 
-check: fmt fmt-check lint lint-ci vet vuln test coverage-gate coverage-pkg-check docs-check ## Run format + lint + vet + vuln + test + coverage gate
+check: fmt fmt-check lint lint-ci vet vuln test coverage-gate coverage-pkg-check test-mqtt5 docs-check ## Run format + lint + vet + vuln + test + coverage gate, and the same for the mqtt5 module
 
 # The documents against the code (DOC-008): docsync, as docs.yml runs it.
-docs-check: ## Check that the documents agree with the code (docsync)
+docs-check: ## Check that the documents agree with the code (docsync), here and in the mqtt5 module
 	@go run github.com/otfabric/docsync@$(DOCSYNC_VERSION) check .
+	@cd mqtt5 && go run github.com/otfabric/docsync@$(DOCSYNC_VERSION) check .
 
 clean: ## Remove generated binaries and coverage artifacts
 	@echo "Cleaning up"

@@ -9,7 +9,7 @@ normative requirements clause by clause.
 
 | Item | go-sparkplugb |
 |------|---------------|
-| MQTT | 3.1.1, falling back to 3.1 if the broker refuses it (Eclipse Paho); no MQTT 5: TCP, TLS (`TLSConfig`) or WebSocket, by the scheme of the broker URL |
+| MQTT | 3.1.1, falling back to 3.1 if the broker refuses it (Eclipse Paho): TCP, TLS (`TLSConfig`) or WebSocket, by the scheme of the broker URL. MQTT 5 in the optional module `mqtt5` (paho.golang): TCP or TLS, Clean Start with Session Expiry Interval 0, DISCONNECT with reason code 0x00; topics and payloads as over MQTT 3.1.1 |
 | Namespace | `spBv1.0` |
 | STATE | Sparkplug 3.0 (`spBv1.0/STATE/<host id>`, JSON `{"online", "timestamp"}`, QoS 1, retained) |
 | Int8, Int16 encoded as | `int_value` sign-extended to 32 bits (as Eclipse Tahu and SparkplugNet) |
@@ -158,6 +158,16 @@ The suite (`make interop`, module `interop/`):
   aliases, alias-only data, the host's view of the node, commands, rebirth on
   request, device death and birth, NDEATH, the will, and the primary host's
   STATE going offline.
+- **TestMQTT5**, the same over MQTT 5 (module `mqtt5`) on every broker: the
+  host and application against each reference edge, and the edge against each
+  reference host, on the baseline fixture (the references stay on their own
+  MQTT version); and the User Properties of a message as the broker forwards
+  them, in order, each classified `TrustUnverifiedClaim`, also a property
+  that claims to be the broker's (`x-broker-user`), which a resolver cannot
+  raise to `TrustBrokerAttested` without a `BrokerContract`. On Mosquitto,
+  HiveMQ CE, EMQX and NanoMQ every step passes, except the hosts of footnote ³
+  on NanoMQ and HiveMQ CE. This shows that the transport carries Sparkplug; it
+  is not a conformance claim.
 
 The two fixtures cover a node with two devices and writable metrics, and all
 fourteen scalar datatypes at their limits. Templates, DataSets, arrays and

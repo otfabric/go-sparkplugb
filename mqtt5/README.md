@@ -1,0 +1,47 @@
+# go-sparkplugb/mqtt5
+
+An `mqtt.Transport` over MQTT 5.0 for the edge node, host application and
+application runtimes of [go-sparkplugb](../README.md), on the Eclipse Paho MQTT
+5 client ([github.com/eclipse/paho.golang](https://github.com/eclipse/paho.golang)).
+It is a module of its own: a program that does not import it does not depend on
+paho.golang ([ADR 0001](../docs/adr/0001-mqtt5-transport.md)).
+
+```sh
+go get github.com/otfabric/go-sparkplugb/mqtt5
+```
+
+```go
+tr := mqtt5.New()
+tr.OnMessage = func(m mqtt5.Message) {
+	for _, c := range m.Claims {
+		log.Printf("%s %s=%s (%s)", c.Source, c.Key, c.Value, c.Trust)
+	}
+}
+h, err := host.New(tr, host.Config{HostID: "scada", BrokerURL: "tcp://broker:1883"})
+```
+
+Sparkplug does not change with the MQTT version: same topics, same payloads,
+same runtime behaviour, and no conformance claim beyond go-sparkplugb's own
+([docs/CONFORMANCE.md](../docs/CONFORMANCE.md)). What MQTT 5 adds is the
+metadata of each message (`Metadata`): its properties, its User Properties in
+order, and the identity claims in it, each with a `Trust`:
+
+| Trust | What |
+|---|---|
+| `TrustClaimed` | the Group, Edge Node and Device IDs of the topic, or the host ID of a STATE topic |
+| `TrustUnverifiedClaim` | a User Property: the publisher's word, whatever its key. Brokers forward User Properties unchanged |
+| `TrustBrokerAttested` | a User Property whose key the application's `BrokerContract` names, present once: the broker sets it, by a configuration the application vouches for |
+| `TrustVerified` | needs a separately defined mechanism, such as a payload signature; none exists, and the transport never assigns it |
+
+MQTT 5 gives no end-to-end authentication of a publisher. `ResolveIdentity`
+lets the application decide who a message comes from; its answer cannot claim
+more trust than the message's claims support (`ErrUnsupportedTrust`).
+
+Brokers: `tcp://` and `mqtt://` (TCP), `ssl://`, `tls://` and `mqtts://`
+(TLS, `TLSConfig`). Not supported: WebSocket brokers, a session that outlives
+the connection, DISCONNECT with reason code 0x04, enhanced authentication,
+outbound topic aliases ([LIMITATIONS.md](../LIMITATIONS.md#mqtt-5)).
+
+API: [docs/api](docs/api/mqtt5.md). Errors: [ERRORS.md](ERRORS.md). Releases:
+[RELEASE.md](RELEASE.md), tags `mqtt5/vX.Y.Z`. Licence: MIT ([LICENSE](LICENSE));
+paho.golang is EPL-2.0 or BSD-3-Clause ([docs/LICENSING.md](../docs/LICENSING.md)).

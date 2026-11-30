@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/otfabric/go-sparkplugb/app"
-	"github.com/otfabric/go-sparkplugb/mqtt"
 	pb "github.com/otfabric/go-sparkplugb/proto"
 )
 
@@ -41,7 +40,7 @@ func runApplication(t *testing.T, w *world, a adapter, fxName string) {
 	edgeNode := "a-" + a.name
 	rec := &recorder{}
 	mine := func(n string) bool { return n == edgeNode }
-	ap, err := app.New(mqtt.NewPahoTransport(), app.Config{
+	ap, err := app.New(w.transport(), app.Config{
 		BrokerURL: w.url,
 		ClientID:  uniqueName("app"),
 		Logger:    newTemplateCheck(t, edgeNode),

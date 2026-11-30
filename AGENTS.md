@@ -2,7 +2,7 @@
 
 ## What this is
 
-Eclipse Sparkplug B 3.0.0 library for Go: Edge Node, Host Application and Application runtimes, topic namespace, Protobuf codecs and typed metrics, over MQTT 3.1.1 through Eclipse Paho or any `mqtt.Transport`. Profile: **protocol-library**. Nothing is certified, and the Sparkplug TCK has not been run.
+Eclipse Sparkplug B 3.0.0 library for Go: Edge Node, Host Application and Application runtimes, topic namespace, Protobuf codecs and typed metrics, over MQTT 3.1.1 through Eclipse Paho or any `mqtt.Transport`; an MQTT 5 transport in the nested module `mqtt5/` (paho.golang, tags `mqtt5/vX.Y.Z`). Profile: **protocol-library**. Nothing is certified, and the Sparkplug TCK has not been run.
 
 ## Organisation standards
 
@@ -17,7 +17,9 @@ This repository follows **otfabric/engineering policy 1.7**, profile **protocol-
 | Scope not implemented, what is not verified | LIMITATIONS.md |
 | Licensing of `proto/` (EPL-2.0) and of the rest (MIT) | docs/LICENSING.md |
 | Errors | ERRORS.md |
-| Release history | RELEASE.md (`## vX.Y.Z` … `---`) |
+| Release history | RELEASE.md (`## vX.Y.Z` … `---`); mqtt5/RELEASE.md for the `mqtt5` module |
+| Why the system is shaped this way (the `mqtt5` module, its dependency) | docs/adr/ |
+| MQTT 5 identity trust (`mqtt5.Trust`) | mqtt5/README.md, SECURITY.md (Identity), ADR 0001 |
 
 ## Hard rules
 
@@ -37,6 +39,7 @@ This repository follows **otfabric/engineering policy 1.7**, profile **protocol-
 | a decoder | `make fuzz` |
 | `proto/` | `make generate-check` |
 | interop-relevant behaviour | `make interop` (Docker; the `interop/` module) |
+| `mqtt5/` | `make test-mqtt5` (included in `make check`); `make interop` for `TestMQTT5`; `cd mqtt5 && docsync api .` for its docs/api |
 
 ## Definition of Done
 
@@ -44,4 +47,4 @@ This repository follows **otfabric/engineering policy 1.7**, profile **protocol-
 
 ## Git and releases
 
-Branches and PRs. Do not push to `main`, tag or run the Release workflow unless the maintainer asks in the session.
+Branches and PRs. Do not push to `main`, tag or run the Release workflow unless the maintainer asks in the session. The Release workflow's `module` input picks the root module (`.`) or `mqtt5`; each has its own RELEASE.md and tags.

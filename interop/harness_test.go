@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-sparkplugb/mqtt"
+	"github.com/otfabric/go-sparkplugb/mqtt5"
 )
 
 // ── Reference implementations ────────────────────────────────────────────────
@@ -310,6 +311,23 @@ type world struct {
 	name    string // broker container
 	refURL  string // the broker as the references reach it
 	url     string // the broker as go-sparkplugb reaches it
+	// mqtt5: go-sparkplugb's runtimes use the MQTT 5 transport (package
+	// mqtt5) instead of mqtt.PahoTransport.
+	mqtt5 bool
+}
+
+// libClient is the User Property the MQTT 5 transport of the go-sparkplugb
+// runtimes sends with every message.
+var libClient = mqtt5.UserProperty{Key: "x-otfabric-client", Value: "go-sparkplugb"}
+
+// transport returns a transport for a go-sparkplugb runtime in this world.
+func (w *world) transport() mqtt.Transport {
+	if w.mqtt5 {
+		tr := mqtt5.New()
+		tr.UserProperties = []mqtt5.UserProperty{libClient}
+		return tr
+	}
+	return mqtt.NewPahoTransport()
 }
 
 // worlds bounds how many worlds run at once (SPARKPLUGB_INTEROP_PARALLEL,

@@ -60,7 +60,7 @@ applicable (broker or server requirement).
 | Requirement | TCK ID | Status | Notes |
 |------------|--------|--------|-------|
 | Publish NDEATH on intentional disconnect | tck-id-message-flow-edge-node-termination-publish-ndeath | Y | |
-| MQTT 5.0: DISCONNECT with reason code 0x04 | tck-id-message-flow-edge-node-termination-mqtt5 | N | Needs MQTT 5.0 transport |
+| MQTT 5.0: DISCONNECT with reason code 0x04 | tck-id-message-flow-edge-node-termination-mqtt5 | N | The MQTT 5 transport (module `mqtt5`) sends reason code 0x00: `mqtt.Transport.Disconnect` has no reason code |
 | Increment bdSeq on next CONNECT | tck-id-message-flow-edge-node-termination-bdseq-increment | Y | |
 
 ### Edge Node Data Publication

@@ -14,8 +14,10 @@ Nodes, Host Applications and Applications: topic namespace, Protobuf codecs,
 typed metrics (including arrays, templates and datasets), sequence numbering,
 alias management, birth/death certificates, primary host awareness with server
 walking, and message reordering. It ships an MQTT transport over Eclipse Paho, which
-asks for MQTT 3.1.1 and falls back to 3.1 if the broker refuses it, and has no
-MQTT 5. Any other MQTT client plugs in through the `mqtt.Transport` interface.
+asks for MQTT 3.1.1 and falls back to 3.1 if the broker refuses it, and, in the
+optional module [`mqtt5`](mqtt5/README.md), an MQTT 5 transport that reports each
+message's properties and the trust of the identity claims in it. Any other MQTT
+client plugs in through the `mqtt.Transport` interface.
 
 **Quick links:**
 [Install](#installation) ·
@@ -44,7 +46,7 @@ MQTT 5. Any other MQTT client plugs in through the `mqtt.Transport` interface.
 | **Topic namespace** | Parser and builder for `spBv1.0/{group}/{type}/{node}/[{device}]` with validation |
 | **Observability** | Pluggable `Logger` (`log/slog`, standard `log`) and `Metrics` callbacks per role; `context.Context` on every blocking call, which ends its wait (`PahoTransport.Disconnect` waits at most 250 ms for its DISCONNECT) |
 | **Protobuf types** | Generated from the canonical Eclipse Tahu `sparkplug_b.proto` (pinned commit, SHA-256 verified) |
-| **MQTT transport** | `mqtt.Transport` interface; Eclipse Paho adapter included (MQTT 3.1.1, with fallback to 3.1, over TCP, TLS or WebSocket; no MQTT 5) |
+| **MQTT transport** | `mqtt.Transport` interface; Eclipse Paho adapter included (MQTT 3.1.1, with fallback to 3.1, over TCP, TLS or WebSocket); MQTT 5 over TCP or TLS in the optional module `github.com/otfabric/go-sparkplugb/mqtt5`, with typed message metadata, User Properties and an identity-resolution hook ([ADR 0001](docs/adr/0001-mqtt5-transport.md)) |
 
 ## go-sparkplugb vs other Sparkplug B stacks
 
@@ -61,7 +63,7 @@ Tahu's JavaScript client is left out).
 | Primary host application (STATE) | ✅ | ✅ | — ¹ | ✅ | ✅ | ✅ |
 | Application without STATE | ✅ | ✅ | ✅ plain client | ✅ | — | — |
 | STATE of Sparkplug 3.0 / 2.2 | 3.0 | 3.0 | 3.0 | 3.0 and 2.2 | 3.0 | 3.0 |
-| MQTT | 3.1.1 with fallback to 3.1 (Paho), any client through `mqtt.Transport` | 3.1.1 (Paho) | 3.1.1 and 5 (paho-mqtt) | 3.1.1 and 5 (MQTTnet) | 5 (rumqttc) | 3.1.1 (Paho) |
+| MQTT | 3.1.1 with fallback to 3.1 (Paho), 5 (paho.golang, optional module `mqtt5`), any client through `mqtt.Transport` | 3.1.1 (Paho) | 3.1.1 and 5 (paho-mqtt) | 3.1.1 and 5 (MQTTnet) | 5 (rumqttc) | 3.1.1 (Paho) |
 | TLS, WebSocket | ✅ ✅ | by URL scheme, no TLS settings | ✅ ✅ | ✅ ✅ | not documented | ✅ TLS |
 | Edge: devices | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Edge: metric aliases | ✅ caller-assigned | ✅ generated | ✅ caller-assigned | ✅ caller-assigned | ✅ | — |
@@ -169,6 +171,7 @@ Requires Go 1.26 or later.
 | `host` | `github.com/otfabric/go-sparkplugb/host` | Host Application runtime (STATE, registry, seq validation, reorder timeout) |
 | `app` | `github.com/otfabric/go-sparkplugb/app` | Application runtime (subscriber, node tracking, commands — no STATE) |
 | `mqtt` | `github.com/otfabric/go-sparkplugb/mqtt` | MQTT transport interface and Paho adapter |
+| `mqtt5` | `github.com/otfabric/go-sparkplugb/mqtt5` | MQTT 5 transport on Eclipse Paho (paho.golang): message metadata, User Properties, identity trust. A module of its own, tagged `mqtt5/vX.Y.Z` |
 
 ---
 
@@ -428,6 +431,7 @@ go-sparkplugb
 ├── host/             Host Application runtime
 ├── app/              Application runtime (non-host consumer)
 ├── mqtt/             MQTT transport interface and Paho adapter
+├── mqtt5/            MQTT 5 transport (own module, paho.golang)
 ├── interop/          Interop suite against sparkplugb-interop (own module, Docker)
 ├── examples/
 │   ├── edge-node/        Edge Node lifecycle

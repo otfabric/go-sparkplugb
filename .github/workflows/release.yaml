@@ -1,6 +1,6 @@
 name: Release
 
-run-name: Release (${{ inputs.bump }}) from ${{ github.ref_name }}
+run-name: Release ${{ inputs.module }} (${{ inputs.bump }}) from ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
@@ -14,15 +14,28 @@ on:
           - minor
           - major
         default: patch
+      module:
+        description: >-
+          The module to release: "." (github.com/otfabric/go-sparkplugb, tags
+          vX.Y.Z, notes in RELEASE.md) or "mqtt5" (the MQTT 5 transport, tags
+          mqtt5/vX.Y.Z, notes in mqtt5/RELEASE.md)
+        required: true
+        type: choice
+        options:
+          - "."
+          - mqtt5
+        default: "."
 
 permissions:
   contents: write
 
 jobs:
   release:
-    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.9.0
     with:
       bump: ${{ inputs.bump }}
+      module-dir: ${{ inputs.module }}
+      # The title is "go-sparkplugb <tag>": v0.10.0, or mqtt5/v0.1.0.
       release-name-prefix: go-sparkplugb
       test-exclude-regex: "(/example(s)?($|/)|/proto($|/))"
       update-major-tag: false

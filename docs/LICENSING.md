@@ -100,6 +100,21 @@ requires:
 The Eclipse Distribution License 1.0 (EDL-1.0) is equivalent to the
 BSD-3-Clause license.
 
+### Module `mqtt5`
+
+The optional module `github.com/otfabric/go-sparkplugb/mqtt5` (MIT,
+[mqtt5/LICENSE](../mqtt5/LICENSE)) adds one dependency, reviewed in
+[ADR 0001](adr/0001-mqtt5-transport.md). A program that does not import it does
+not depend on it.
+
+| Module | License | Purpose |
+|--------|---------|---------|
+| `github.com/eclipse/paho.golang` v0.24.0 | `EPL-2.0 OR BSD-3-Clause` (EPL-2.0 / EDL-1.0); `paho/topic_alias.go` and `paho/session/state/state.go` also `CC0-1.0` for their AI-generated portions | MQTT 5 client: packages `paho`, `paho/log`, `paho/session`, `paho/session/state`, `paho/store/memory`, `packets`, which import only the standard library |
+
+The other modules paho.golang's go.mod requires (`gorilla/websocket`,
+`golang.org/x/net` for its `autopaho` package; testify, go-cmp, goleak and
+yaml.v3 for its tests) are not compiled into `mqtt5`.
+
 ---
 
 ## Verification

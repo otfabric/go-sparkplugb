@@ -18,3 +18,13 @@ jobs:
       policy-version: v1.7.0
       docsync-version: v0.4.0
     secrets: inherit
+
+  # The MQTT 5 transport, a module of its own (docs/adr/0001): its API
+  # reference (mqtt5/docs/api) and ERRORS.md against its code.
+  docs-mqtt5:
+    uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
+    with:
+      module-dir: mqtt5
+      docsync-version: v0.4.0
+      run-policy: false
+    secrets: inherit

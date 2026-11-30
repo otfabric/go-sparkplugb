@@ -58,10 +58,10 @@ type libEdge struct {
 	commands []string // "<device or ->/<metric>=<value>"
 }
 
-func newLibEdge(t *testing.T, w *world, f *fixture, edgeNode, clientID, primaryHost string) (*libEdge, *mqtt.PahoTransport) {
+func newLibEdge(t *testing.T, w *world, f *fixture, edgeNode, clientID, primaryHost string) (*libEdge, mqtt.Transport) {
 	t.Helper()
 	le := &libEdge{t: t, f: f}
-	tr := mqtt.NewPahoTransport()
+	tr := w.transport()
 	n, err := edge.New(tr, edge.Config{
 		GroupID:       f.Group,
 		EdgeNodeID:    edgeNode,

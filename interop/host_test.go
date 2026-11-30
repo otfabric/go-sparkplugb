@@ -74,11 +74,11 @@ const libHostID = "go-sparkplugb-host"
 
 // newLibHost connects a go-sparkplugb host application that records which
 // messages its callbacks saw for the given edge node.
-func newLibHost(t *testing.T, w *world, hostID, edgeNode string) (*host.App, *recorder, *mqtt.PahoTransport) {
+func newLibHost(t *testing.T, w *world, hostID, edgeNode string) (*host.App, *recorder, mqtt.Transport) {
 	t.Helper()
 	rec := &recorder{}
 	mine := func(n string) bool { return n == edgeNode }
-	tr := mqtt.NewPahoTransport()
+	tr := w.transport()
 	h, err := host.New(tr, host.Config{
 		HostID:    hostID,
 		BrokerURL: w.url,
