@@ -41,6 +41,14 @@ type ConnectOpts struct {
 }
 ```
 
+#### func (ConnectOpts) Format
+
+```go
+func (o ConnectOpts) Format(f fmt.State, verb rune)
+```
+
+Format prints the ConnectOpts with the Password, when set, as "\[redacted]", for every verb of package fmt.
+
 ### type MessageHandler
 
 ```go

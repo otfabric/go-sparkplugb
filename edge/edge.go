@@ -4,7 +4,6 @@ package edge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -126,7 +125,35 @@ type Config struct {
 	OnNodeCmd   CommandHandler
 	OnDeviceCmd CommandHandler
 
+	// AuthorizeCommand, if set, decides every NCMD and DCMD before the node
+	// acts on it: a refused command neither rebirths the node nor reaches
+	// OnNodeCmd or OnDeviceCmd. See CommandAuthorizer.
+	AuthorizeCommand CommandAuthorizer
+	// OnCommand, if set, is called with the report of every NCMD and DCMD the
+	// node received on the connection of its session, once the node is done
+	// with it: on the transport's goroutine, with none of the node's locks
+	// held, after the handler returned. It must return quickly; it may call
+	// the node. What it does changes nothing the node does.
+	OnCommand func(CommandReport)
+	// OnHostState, if set, is called with the report of every STATE of the
+	// primary host the node received, after the node acted on it: on the
+	// transport's goroutine, with none of the node's locks held, after the
+	// transitions it made were delivered to OnState. It must return quickly;
+	// it may call the node.
+	OnHostState func(HostStateReport)
+
 	BdSeqStore BdSeqStore
+}
+
+// Format prints the Config with the Password, when set, as "[redacted]", for
+// every verb of package fmt.
+func (c Config) Format(f fmt.State, verb rune) {
+	type config Config // without this method
+	cc := config(c)
+	if cc.Password != "" {
+		cc.Password = "[redacted]"
+	}
+	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), cc)
 }
 
 // BdSeqStore keeps the bdSeq of the node between runs. Connect calls it
@@ -172,6 +199,12 @@ type Node struct {
 	owners  map[uint64]string // alias -> device ID, "" for the node
 	born    bool
 	gen     uint64 // connection generation; prevents stale callbacks
+
+	// connCtx ends with the connection of gen (connEnd), and with Close: the
+	// context of the decisions on its commands.
+	connCtx  context.Context
+	connEnd  context.CancelFunc
+	commands uint64 // commands received, for Command.ID
 
 	// life ends when Close is called (stop): the goroutines of the node wait
 	// on it, so that Close ends what they wait for, and owned has them, so
@@ -339,6 +372,10 @@ func (n *Node) Connect(ctx context.Context) error {
 
 	n.gen++
 	connGen := n.gen
+	if n.connEnd != nil {
+		n.connEnd()
+	}
+	n.connCtx, n.connEnd = context.WithCancel(n.life)
 	n.mu.Unlock()
 	n.notify()
 
@@ -781,11 +818,16 @@ func (n *Node) Rebirth(ctx context.Context) error {
 }
 
 func (n *Node) Disconnect(ctx context.Context) error {
+	return n.disconnect(ctx, 0)
+}
+
+// disconnect is Disconnect, of connection gen only unless gen is 0.
+func (n *Node) disconnect(ctx context.Context, gen uint64) error {
 	// The session ends first, and a message on its way goes out before the
 	// NDEATH: a rebirth requested now must not follow it.
 	n.pubMu.Lock()
 	n.mu.Lock()
-	if n.state == Closed || n.state == Disconnected {
+	if n.state == Closed || n.state == Disconnected || gen != 0 && n.gen != gen {
 		n.mu.Unlock()
 		n.pubMu.Unlock()
 		return nil
@@ -934,6 +976,9 @@ func (n *Node) endSession() {
 func (n *Node) setState(s State) {
 	old := n.state
 	n.state = s
+	if (s == Disconnected || s == Closed) && n.connEnd != nil {
+		n.connEnd() // the decisions on the commands of the connection end
+	}
 	if old != s {
 		n.cfg.Logger.Infof("state: %s -> %s", old, s)
 		n.transitions.Push(transition{old, s})
@@ -1047,44 +1092,30 @@ func (n *Node) makeHandler(connGen uint64) mqtt.MessageHandler {
 			return
 		}
 		n.mu.Unlock()
-		n.handleMessage(topicStr, data)
+		n.guard(connGen, func() { n.handleMessage(connGen, topicStr, data) })
 	}
 }
 
 func (n *Node) makeStateHandler(connGen uint64) mqtt.MessageHandler {
-	return func(topicStr string, data []byte) {
+	return func(_ string, data []byte) {
 		n.mu.Lock()
 		if n.gen != connGen {
 			n.mu.Unlock()
 			return
 		}
 		n.mu.Unlock()
-		n.handleState(topicStr, data)
+		n.guard(connGen, func() { n.handleState(connGen, data) })
 	}
 }
 
-func (n *Node) handleMessage(topicStr string, data []byte) {
+func (n *Node) handleMessage(connGen uint64, topicStr string, data []byte) {
 	t, err := topic.Parse(topicStr)
 	if err != nil {
 		n.cfg.Logger.Warnf("ignoring unparseable topic %q: %v", topicStr, err)
 		return
 	}
-
-	p, err := payload.Decode(data)
-	if err != nil {
-		n.cfg.Logger.Warnf("ignoring malformed payload on %q: %v", topicStr, err)
-		return
-	}
-
-	callback.Run(n.cfg.Logger, "Metrics.OnMessage", func() { n.cfg.Metrics.OnMessage(t.Type.String()) })
-
-	switch t.Type {
-	case topic.NCMD:
-		n.handleNCMD(p)
-	case topic.DCMD:
-		if n.cfg.OnDeviceCmd != nil {
-			callback.Run(n.cfg.Logger, "Config.OnDeviceCmd", func() { n.cfg.OnDeviceCmd(t.DeviceID, p.Metrics) })
-		}
+	if t.Type == topic.NCMD || t.Type == topic.DCMD {
+		n.handleCommand(connGen, t, data)
 	}
 }
 
@@ -1175,31 +1206,6 @@ func hasMetric(metrics []*pb.Payload_Metric, name string) bool {
 	return false
 }
 
-func (n *Node) handleNCMD(p *pb.Payload) {
-	rebirth := false
-	metrics := make([]*pb.Payload_Metric, 0, len(p.Metrics))
-	n.mu.Lock()
-	for _, m := range p.Metrics {
-		if m.GetBooleanValue() && n.isRebirthMetric(m) {
-			rebirth = true
-			continue
-		}
-		metrics = append(metrics, m)
-	}
-	n.mu.Unlock()
-
-	if rebirth {
-		n.cfg.Logger.Infof("rebirth requested")
-		n.startRebirth()
-		if len(metrics) == 0 {
-			return
-		}
-	}
-	if n.cfg.OnNodeCmd != nil {
-		callback.Run(n.cfg.Logger, "Config.OnNodeCmd", func() { n.cfg.OnNodeCmd("", metrics) })
-	}
-}
-
 // isRebirthMetric reports whether m is "Node Control/Rebirth": by name, or,
 // without a name, by the alias that the node's NBIRTH gave it. Called with
 // n.mu held.
@@ -1216,20 +1222,29 @@ func (n *Node) isRebirthMetric(m *pb.Payload_Metric) bool {
 
 // startRebirth runs Rebirth on a goroutine of its own, unless one is
 // pending: requests that arrive meanwhile are served by it. Close ends its
-// publishes and waits for it; none starts once Close was called.
-func (n *Node) startRebirth() {
+// publishes and waits for it; none starts once Close was called. It reports
+// whether a rebirth was started or one pending serves the request.
+func (n *Node) startRebirth() bool {
 	n.rebirthMu.Lock()
 	defer n.rebirthMu.Unlock()
 	if n.rebirthPending {
-		return
+		return true
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
-		return
+		return false
 	}
 	n.rebirthPending = true
 	n.owned.Go(func() {
+		// Deferred: a Metrics.OnPublish that calls runtime.Goexit during the
+		// rebirth must not leave it pending, which would refuse every later
+		// request.
+		defer func() {
+			n.rebirthMu.Lock()
+			n.rebirthPending = false
+			n.rebirthMu.Unlock()
+		}()
 		ctx, cancel := context.WithTimeout(n.life, 10*time.Second)
 		defer cancel()
 		switch err := n.Rebirth(ctx); {
@@ -1242,46 +1257,8 @@ func (n *Node) startRebirth() {
 		case err != nil:
 			n.cfg.Logger.Errorf("auto-rebirth failed: %v", err)
 		}
-		n.rebirthMu.Lock()
-		n.rebirthPending = false
-		n.rebirthMu.Unlock()
 	})
-}
-
-type statePayload struct {
-	Online    bool  `json:"online"`
-	Timestamp int64 `json:"timestamp"`
-}
-
-func (n *Node) handleState(topicStr string, data []byte) {
-	var sp statePayload
-	if err := json.Unmarshal(data, &sp); err != nil {
-		n.cfg.Logger.Warnf("ignoring malformed STATE payload: %v", err)
-		return
-	}
-
-	n.mu.Lock()
-	switch {
-	case sp.Online:
-		// The last online STATE received counts, not the highest timestamp
-		// seen: the broker delivers the STATEs of the host in the order the
-		// host published them, so a later online STATE with an earlier
-		// timestamp (a clock set back) replaces one stamped ahead.
-		n.hostOnlineTS = sp.Timestamp
-		if n.state == WaitingForPrimaryHost {
-			n.setState(Online)
-		}
-	// The primary host went offline. Sparkplug 3.0: the node disconnects
-	// from this server and starts over on the next one of its list (the same
-	// one when it has only one), unless the offline STATE is older than the
-	// last online one: that is the end of an earlier session of the host.
-	// Close waits for the walk; none starts once Close was called.
-	case n.state == Online && sp.Timestamp >= n.hostOnlineTS && !n.walking && !n.closed:
-		n.walking = true
-		n.owned.Go(n.walkServers)
-	}
-	n.mu.Unlock()
-	n.notify()
+	return true
 }
 
 func (n *Node) brokerURL() string {
@@ -1324,7 +1301,7 @@ func (n *Node) walkServers() {
 
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(n.life, 30*time.Second)
-		err := n.Connect(ctx)
+		err := n.walkConnect(ctx)
 		cancel()
 		if errors.Is(err, ErrAlreadyConnected) {
 			return // the StateHandler connected meanwhile
@@ -1350,4 +1327,28 @@ func (n *Node) walkServers() {
 			return
 		}
 	}
+}
+
+// walkConnect is the Connect of a walk. A callback that ends the walk's
+// goroutine with runtime.Goexit during it (OnState, Metrics.OnStateChange)
+// would leave the node between Disconnected and Online, with a connection
+// up or not, and no goroutine to go on: the node ends that connection, and
+// is Disconnected.
+func (n *Node) walkConnect(ctx context.Context) (err error) {
+	callback.Exits(func() { err = n.Connect(ctx) }, n.abandonConnect)
+	return err
+}
+
+// abandonConnect ends a Connect that a callback ended with runtime.Goexit.
+func (n *Node) abandonConnect() {
+	n.mu.Lock()
+	pending := n.state == Connecting || n.state == Subscribing || n.state == WaitingForPrimaryHost
+	if pending {
+		n.setState(Disconnected)
+	}
+	n.mu.Unlock()
+	if pending {
+		_ = n.transport.Disconnect(context.Background())
+	}
+	n.notify()
 }

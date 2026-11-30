@@ -76,7 +76,7 @@ applicable (broker or server requirement).
 
 | Requirement | TCK ID | Status | Notes |
 |------------|--------|--------|-------|
-| Handle NCMD with Node Control/Rebirth=true | tck-id-message-flow-edge-node-rebirth-action | Y | Calls `Rebirth`, one at a time |
+| Handle NCMD with Node Control/Rebirth=true | tck-id-message-flow-edge-node-rebirth-action | Y | Calls `Rebirth`, one at a time; not when the application's `Config.AuthorizeCommand` refuses the command |
 | On rebirth: re-publish NBIRTH + all DBIRTHs | tck-id-message-flow-edge-node-rebirth-publish | Y | Auto-rebirth via Rebirth() |
 
 ### Host Application Session Establishment
@@ -104,7 +104,7 @@ applicable (broker or server requirement).
 |------------|--------|--------|-------|
 | Track online/offline state of all Edge Nodes | tck-id-host-topic-phid-state-tracking | Y | |
 | Validate seq ordering per Edge Node | tck-id-host-topic-phid-seq-validation | Y | |
-| On seq gap: request rebirth via NCMD | tck-id-host-topic-phid-seq-rebirth | Y | At most one pending request per node (2 s) |
+| On seq gap: request rebirth via NCMD | tck-id-host-topic-phid-seq-rebirth | Y | At most one pending request per node (2 s); none to an edge node the application's `Config.AuthorizeNode` refuses |
 | Mark metrics STALE on NDEATH/DDEATH | tck-id-host-topic-phid-stale-metrics | Y | Stale flag on EdgeNodeState/DeviceState; a DBIRTH applied after the node's NDEATH leaves the device stale, without a status change |
 | Message reordering timeout (optional) | tck-id-host-topic-phid-reorder | Y | ReorderTimeout config, timer-based |
 

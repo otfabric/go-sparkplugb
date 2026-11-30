@@ -336,6 +336,9 @@ MQTT_BROKER=tcp://localhost:1883 go run ./examples/edge-node
 | `OnState` | `func` | | State change callback, called without the node's locks held: it may call the node, and publishes the NBIRTH when the state becomes `Online` |
 | `OnNodeCmd` | `func` | | NCMD received callback |
 | `OnDeviceCmd` | `func` | | DCMD received callback |
+| `AuthorizeCommand` | `edge.CommandAuthorizer` | none | Decides every NCMD and DCMD before the node acts on it: a refused command neither rebirths the node nor reaches a handler ([SECURITY.md](SECURITY.md#decision-points)) |
+| `OnCommand` | `func(edge.CommandReport)` | none | What the node did with each command ([OBSERVABILITY.md](OBSERVABILITY.md#facts)) |
+| `OnHostState` | `func(edge.HostStateReport)` | none | What the node did with each STATE of its primary host |
 
 Aliases are set by the caller on the birth metrics (`Alias`); data may then
 carry the alias only, and `ResolveAlias` maps it back.
@@ -361,6 +364,8 @@ carry the alias only, and `ResolveAlias` maps it back.
 | `OnDeviceData` | `func` | | DDATA callback |
 | `OnNodeDeath` | `func` | | NDEATH callback |
 | `OnDeviceDeath` | `func` | | DDEATH callback |
+| `AuthorizeNode` | `sparkplugb.NodeAuthorizer` | none | Decides every NBIRTH, and the messages of an edge node not tracked, before anything is kept of it or a rebirth requested ([SECURITY.md](SECURITY.md#decision-points)) |
+| `OnNodeEvent` | `func(sparkplugb.NodeEvent)` | none | Decisions, malformed messages, breaks of sequence and bdSeq, drops and rebirth requests ([OBSERVABILITY.md](OBSERVABILITY.md#facts)) |
 
 ### Application Config
 
@@ -381,6 +386,8 @@ carry the alias only, and `ResolveAlias` maps it back.
 | `OnDeviceData` | `func` | | DDATA callback |
 | `OnNodeDeath` | `func` | | NDEATH callback |
 | `OnDeviceDeath` | `func` | | DDEATH callback |
+| `AuthorizeNode` | `sparkplugb.NodeAuthorizer` | none | Decides every NBIRTH, and the messages of an edge node not tracked, before anything is kept of it or a rebirth requested ([SECURITY.md](SECURITY.md#decision-points)) |
+| `OnNodeEvent` | `func(sparkplugb.NodeEvent)` | none | Decisions, malformed messages, breaks of sequence and bdSeq, drops and rebirth requests ([OBSERVABILITY.md](OBSERVABILITY.md#facts)) |
 
 ### Connection loss
 

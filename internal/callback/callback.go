@@ -134,7 +134,10 @@ func (q *Queue[T]) Push(v T) {
 
 // Deliver calls f with every value pushed and not yet delivered, in order,
 // unless another Deliver is at work. f must return normally: guard the
-// application's code it calls with Run.
+// application's code it calls with Run. An f that ends its goroutine with
+// runtime.Goexit, which Run cannot stop, does not stop the queue: the values
+// after the one it was called with are delivered in a deferred call, on the
+// way out of that goroutine, and the next Deliver finds the queue free.
 func (q *Queue[T]) Deliver(f func(T)) {
 	q.mu.Lock()
 	if q.busy {
@@ -142,6 +145,19 @@ func (q *Queue[T]) Deliver(f func(T)) {
 		return
 	}
 	q.busy = true
+	q.deliver(f)
+}
+
+// deliver is Deliver once it has the queue, with q.mu held; it returns with
+// q.mu released and the queue free.
+func (q *Queue[T]) deliver(f func(T)) {
+	returned := false
+	defer func() {
+		if !returned {
+			q.mu.Lock()
+			q.deliver(f)
+		}
+	}()
 	for len(q.vals) > 0 {
 		v := q.vals[0]
 		var zero T
@@ -154,4 +170,19 @@ func (q *Queue[T]) Deliver(f func(T)) {
 	q.vals = nil
 	q.busy = false
 	q.mu.Unlock()
+	returned = true
+}
+
+// Exits calls f, and onExit when f ends its goroutine with runtime.Goexit,
+// on the way out of that goroutine. A panic of f also runs onExit, and goes
+// on.
+func Exits(f func(), onExit func()) {
+	returned := false
+	defer func() {
+		if !returned {
+			onExit()
+		}
+	}()
+	f()
+	returned = true
 }

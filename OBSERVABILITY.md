@@ -33,6 +33,34 @@ A `host` or `app` `Metrics` that also implements `sparkplugb.SessionDropMetrics`
 
 A `host` or `app` `Metrics` that also implements `sparkplugb.HeldDropMetrics` gets `OnHeldDrop(groupID, edgeNodeID, messageType)` for each message dropped from those held for reordering to keep them within their bounds over all edge nodes, 4096 messages and 8 MiB of payload ([SECURITY.md](SECURITY.md)): the oldest held message of any edge node makes room for the next. The message type is NDATA, DDATA, DBIRTH or DDEATH. Each drop is also logged at debug level. A held message that waited 30 s for the gap before it is dropped without this call. Its group and node IDs give it the cardinality of the fleet.
 
+## Facts
+
+Security-relevant facts are typed values, through three `Config` fields that a
+wrapper cannot hide. Each is called with none of the runtime's locks held, must
+return quickly, and may call the runtime; a panic in it is logged, and nothing
+it does or returns changes what the runtime does. Unset, they cost nothing:
+`TestCommandPathAllocsUnset` (edge) and `TestDataPathAllocsUnset` (host, app)
+pin the allocations of the command path, `PublishNodeData` and an NDATA at
+their counts of v0.8.0.
+
+| Field | Fact | Key | Stage | Called on |
+|---|---|---|---|---|
+| `edge.Config.OnCommand` | `edge.CommandReport`: every NCMD and DCMD received on the connection of the session; `Outcome` (`CommandHandled`, `CommandNoHandler`, `CommandHandlerFailed`, `CommandRefused`, `CommandDecisionFailed`, `CommandDecisionEnded`, `CommandIgnored` after the session ended, `CommandMalformed`), `Rebirth`, `RebirthStarted`, `Err` | `Connection` (the node's connections, from 1) and `ID` (its commands, from 1), as the `edge.Command` of the decision | The node is done with it: the handler returned. Not that a device acted on it; a rebirth started is not an NBIRTH published, which `Metrics.OnPublish` reports | The transport's goroutine |
+| `edge.Config.OnHostState` | `edge.HostStateReport`: every STATE of the primary host; `HostOnline`, `HostOffline` (the node leaves its server), `HostStateIgnored`, `HostStateMalformed` | `Connection` | The node acted on it; the transitions it made were delivered to `OnState` first | The transport's goroutine |
+| `host.Config.OnNodeEvent`, `app.Config.OnNodeEvent` | `sparkplugb.NodeEvent`: the decisions of `AuthorizeNode`; messages whose topic or payload does not decode; templates that break Sparkplug; seq gaps; NDEATHs with another bdSeq; late NBIRTHs; messages dropped as of an ended session or to bound the held messages; rebirth requests made and not made, with their `RebirthReason` | The edge node (`GroupID`, `EdgeNodeID`, claimed IDs), the bdSeq of its tracked session (`HasBdSeq`), the message (`Type`, `Seq`) | As the `Kind` says: decided, ignored, dropped; `EventRebirthRequested` is a request handed to the transport, with its `Err`, not one the edge node received | The goroutine that found it, or one delivering earlier facts: the transport's, a timer's, or the runtime's own for a rebirth request |
+
+The facts are synchronous: an application that sends them elsewhere owns the
+queue, its bound and what it drops. Their IDs have the cardinality of the
+fleet, and of whatever a publisher sends: they are not metric labels.
+
+`sparkplugb.SessionDropMetrics` and `sparkplugb.HeldDropMetrics` are found by
+type assertion on the configured `Metrics`. A `Metrics` that wraps another must
+implement and forward them: a struct that embeds only `host.Metrics` or
+`app.Metrics` hides them, and the drops are no longer counted, without a word.
+[examples/security-hooks](examples/security-hooks/main.go) asserts them at
+compile time; `OnNodeEvent` reports the same drops (`EventSessionDrop`,
+`EventHeldDrop`) and cannot be hidden.
+
 ## State
 
 `Config.OnState` and `State()` give the state of a runtime. `OnState` may call the runtime ([API.md](API.md#callbacks)). `host` and `app` expose the tracked nodes through `GetNode` and `Nodes`, which return copies.

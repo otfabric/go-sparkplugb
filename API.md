@@ -11,7 +11,7 @@ The packages of `github.com/otfabric/go-sparkplugb`. `go doc -all ./<package>` h
 | `payload` | Metrics, `Encode`, `Decode`, `GetValue`, `SetValue`, DataSets, Templates |
 | `topic` | `Parse`, `Topic`, the `For*` builders |
 | `proto` | Generated Protobuf code (EPL-2.0, see [docs/LICENSING.md](docs/LICENSING.md)) |
-| `sparkplugb` (root) | `Logger`, `FieldLogger`, `RetryPolicy`, `ExponentialBackoff`, `NoRetry`, `SessionChecks`, `SessionDropMetrics`, `HeldDropMetrics` |
+| `sparkplugb` (root) | `Logger`, `FieldLogger`, `RetryPolicy`, `ExponentialBackoff`, `NoRetry`, `SessionChecks`, `SessionDropMetrics`, `HeldDropMetrics`, `NodeAuthorizer`, `NodeRequest`, `NodeEvent`, `ErrDecisionEnded`, `ErrCallbackExited` |
 
 ## Lifecycle
 
@@ -40,8 +40,9 @@ The messages `host` and `app` hold for reordering are bounded over all edge node
 | Callback | Called on | Locks of the runtime held | May call the runtime |
 |---|---|---|---|
 | `OnState` of `edge`, `host`, `app`; `Metrics.OnStateChange` | The goroutine that made the transition (the caller of `Connect`, `Disconnect` or `Close`, the transport's for a lost connection or a STATE, the edge node's while it walks), or one that was delivering an earlier transition | none | yes: `State`, `PublishBirth` on `Online`, `Close`, `Connect` after `Disconnected`. A transition the call makes is delivered after the handler returns |
-| `edge`: `OnNodeCmd`, `OnDeviceCmd`; `Metrics.OnMessage` | The transport's, per message | none | yes |
-| `host`, `app`: `OnNodeBirth`, `OnNodeData`, `OnNodeDeath`, `OnDeviceBirth`, `OnDeviceData`, `OnDeviceDeath`; `Metrics.OnNodeBirth`, `OnNodeDeath` | The transport's, per message | none | yes |
+| `edge`: `AuthorizeCommand`, `OnNodeCmd`, `OnDeviceCmd`, `OnCommand`, `OnHostState`; `Metrics.OnMessage` | The transport's, per message | none | yes |
+| `host`, `app`: `AuthorizeNode`, `OnNodeBirth`, `OnNodeData`, `OnNodeDeath`, `OnDeviceBirth`, `OnDeviceData`, `OnDeviceDeath`; `Metrics.OnNodeBirth`, `OnNodeDeath` | The transport's, per message | none | yes |
+| `host`, `app`: `OnNodeEvent` | The goroutine that found the fact (the transport's, a timer's, the runtime's own for a rebirth request), or one delivering earlier facts | none | yes |
 | `host`, `app`: `Config.SessionChecksFor`; `SessionDropMetrics.OnSessionDrop`; `HeldDropMetrics.OnHeldDrop` | The transport's, per message | none | `SessionChecksFor`: no, it must not block; `OnSessionDrop`, `OnHeldDrop`: yes |
 | `edge`: `RetryPolicy.ShouldRetry`, `Metrics.OnConnect` | The edge node's, while it walks to another server | none | yes |
 | `edge`: `Metrics.OnPublish` | The goroutine that published: the caller of a publish, `Rebirth`, `Disconnect` or `Close`, the edge node's for a rebirth an NCMD asked for and for the NDEATH of a walk. As the method returns, for each message it handed to the transport, in order (`Rebirth`: each of its births) | none | yes |
@@ -50,9 +51,22 @@ The messages `host` and `app` hold for reordering are bounded over all edge node
 
 `OnState` is called once per transition, one call at a time, in the order of the transitions. `Disconnected` after `Disconnect`, or after a `Connect` that failed, is delivered once the runtime has ended the connection, so a `Connect` from the handler is not ended with it. The edge node does not publish an NBIRTH on its own: publish it from `OnState` when the state becomes `Online`, which also covers the session after a walk to another server ([examples/server-walking](examples/server-walking/main.go)). The next message waits for a message callback to return, so it should not block (ARCHITECTURE.md, "Goroutines").
 
-A callback, `Metrics` method, `Logger` method, `BdSeqStore` or `RetryPolicy` that does not return normally is recovered where the runtime calls it and logged at error level, `callback did not return normally: callback=<name> value=<value>` with the stack, once the runtime holds none of its locks. The runtime goes on: the message is applied as without the callback, a `BdSeqStore` fails `Connect`, a `RetryPolicy` ends the walk, a `Logger` loses the entry. A callback that ends its goroutine with `runtime.Goexit` (`testing.T.FailNow`, for one) is not recovered: only the edge node's `BdSeqStore` is handled, and leaves the node `Disconnected`.
+A callback, `Metrics` method, `Logger` method, `BdSeqStore` or `RetryPolicy` that panics is recovered where the runtime calls it and logged at error level, `callback did not return normally: callback=<name> value=<value>` with the stack, once the runtime holds none of its locks. The runtime goes on: the message is applied as without the callback, a decision refuses, a `BdSeqStore` fails `Connect`, a `RetryPolicy` ends the walk, a `Logger` loses the entry.
 
-An NCMD that sets `Node Control/Rebirth` to true, by name or by the alias the node's NBIRTH gave it, starts a rebirth; its other metrics, if any, still go to `OnNodeCmd`. `OnDeviceCmd` receives the device ID of the DCMD topic as it is, also one the node never published a DBIRTH for: the handler checks it.
+A callback that ends its goroutine with `runtime.Goexit` (`testing.T.FailNow`, for one) cannot be stopped. Since v0.9.0 the runtimes keep going around it:
+
+- On the transport's goroutine (the message callbacks, the decisions, the facts, `Metrics.OnMessage`, `SessionChecksFor`), it ends the transport's delivery with it, as far as the runtime can tell: `PahoTransport` delivers the messages of a connection on one goroutine, and delivered nothing more after such a call. The runtime ends that connection instead of staying connected deaf: an edge node publishes its NDEATH, a host its STATE death, and the state becomes `Disconnected`, so that `OnState` can connect again. The fact reports the operation with `sparkplugb.ErrCallbackExited`: a decision refused (`CommandDecisionFailed`, `EventNodeDecisionFailed`), a handler failed (`CommandHandlerFailed`).
+- `OnState` and `Metrics.OnStateChange`: the transitions after it are still delivered.
+- `Metrics.OnPublish` during a rebirth an NCMD asked for: the next request rebirths the node again.
+- The edge node's `BdSeqStore` leaves the node `Disconnected`; a `RetryPolicy`, `OnState` or `Metrics.OnConnect` during a walk ends the walk, and one while the walk connects ends that connection too, leaving the node `Disconnected`.
+- On the caller's goroutine (`Connect`, `Disconnect`, `Close`, a publish), the call ends where the callback was: call `Close`.
+- A `Logger` is not handled: the runtime calls it sometimes with a lock held ([LIMITATIONS.md](LIMITATIONS.md#decisions-and-facts)).
+
+An NCMD that sets `Node Control/Rebirth` to true, by name or by the alias the node's NBIRTH gave it, starts a rebirth; its other metrics, if any, still go to `OnNodeCmd`. `OnDeviceCmd` receives the device ID of the DCMD topic as it is, also one the node never published a DBIRTH for: the handler checks it, or `AuthorizeCommand` does (`Command.Born`). The other Node Control metrics (`Reboot`, `Next Server`, `Scan Rate`) are not served by the node: they go to `OnNodeCmd`. A command that the transport delivers after the session of its connection ended (`Disconnect`, `Close`, a lost connection) is not passed on (since v0.9.0; `CommandIgnored`).
+
+## Decision points
+
+`edge.Config.AuthorizeCommand` decides every NCMD and DCMD before the node acts on it, `host.Config.AuthorizeNode` and `app.Config.AuthorizeNode` every NBIRTH and every message of an edge node not tracked. Each is `func(ctx, request) error`: nil allows, any error refuses; a panic, a `runtime.Goexit` and an allow after its context ended (`sparkplugb.ErrDecisionEnded`) refuse too. They are supplemental to the broker's access control and to the runtime's own checks. What each is asked, grants, holds and gets as context, and what a refusal does on the wire, is in [SECURITY.md](SECURITY.md#decision-points); the facts that report the decisions in [OBSERVABILITY.md](OBSERVABILITY.md#facts).
 
 ## Session checks
 

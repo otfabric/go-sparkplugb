@@ -18,6 +18,36 @@ evidence in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   publish a template that breaks them, and `host` and `app` log a warning and
   still apply the message.
 
+## Decisions and facts
+
+The decision points and facts are in [SECURITY.md](SECURITY.md#decision-points)
+and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
+
+- No decision point for the STATE of the primary host, which Sparkplug
+  requires an edge node to act on, nor per data message of an admitted edge
+  node; none for the commands the application sends itself.
+- No identity of a publisher: MQTT 3.1.1 tells a subscriber neither the client
+  nor the login that published a message, so the IDs of a topic are claimed.
+  The MQTT 5 features that could carry more (user properties, enhanced
+  authentication) are not implemented (see above).
+- No refusal on the wire: Sparkplug acknowledges neither a command nor a
+  birth. A refused command, or a refused edge node, learns nothing.
+- A decision refuses a command or a message whole: Sparkplug has no partial
+  acknowledgement, and a command whose metrics are allowed in part is not
+  split.
+- A callback that calls `runtime.Goexit` on the transport's goroutine ends the
+  connection, whether or not the transport goes on delivering: the runtime
+  cannot tell, and `PahoTransport` does not. A `Logger` that calls
+  `runtime.Goexit` is not handled: the runtime calls it, sometimes with a lock
+  held, which then stays held.
+- Facts are keyed by the edge node and the bdSeq of its session, which repeats
+  every 256 sessions, and an edge node's command reports by the node's
+  connection and a command number: Sparkplug has no session identifier of its
+  own, and MQTT 3.1.1 no message identifier at QoS 0.
+- The stage a fact names is the one the runtime can establish: a command
+  handed to the handler, not a value a device wrote; a rebirth request handed
+  to the transport, not one the edge node received.
+
 ## Verification
 
 - Run against six independent implementations (Eclipse Tahu Java and JavaScript,

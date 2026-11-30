@@ -5,6 +5,7 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // ErrConnectionLost is passed to ConnectOpts.OnConnectionLost when the
@@ -42,6 +43,17 @@ type ConnectOpts struct {
 	// connection ends. The error wraps ErrConnectionLost. Implementations must
 	// not hold internal locks while calling it.
 	OnConnectionLost func(err error)
+}
+
+// Format prints the ConnectOpts with the Password, when set, as
+// "[redacted]", for every verb of package fmt.
+func (o ConnectOpts) Format(f fmt.State, verb rune) {
+	type connectOpts ConnectOpts // without this method
+	oo := connectOpts(o)
+	if oo.Password != "" {
+		oo.Password = "[redacted]"
+	}
+	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), oo)
 }
 
 // MessageHandler is called by a transport with each message received on a

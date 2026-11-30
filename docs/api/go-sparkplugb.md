@@ -8,6 +8,27 @@ import "github.com/otfabric/go-sparkplugb"
 
 Package sparkplugb holds what the edge, host and app packages of this Sparkplug B module share: the Logger and FieldLogger they log through and the RetryPolicy, such as ExponentialBackoff, that decides reconnection.
 
+## Variables
+
+```go
+var (
+	// ErrDecisionEnded is the error of a decision that allowed after the
+	// event that ends it: Close, or the end of the connection the message
+	// arrived on. Such a decision has refused. It is the Err of the
+	// CommandReport of package edge and of the NodeEvent of packages host and
+	// app that report it.
+	ErrDecisionEnded = errors.New("sparkplugb: decision returned after it ended")
+
+	// ErrCallbackExited is the error of a callback of the application that
+	// called runtime.Goexit, which ends the goroutine it runs on and which
+	// nothing can prevent. Called on the transport's goroutine, such a callback
+	// ends the transport's delivery of messages with it, as far as the runtime
+	// can tell, so the runtime ends that connection (see API.md, "Callbacks").
+	// A decision that exits refuses.
+	ErrCallbackExited = errors.New("sparkplugb: a callback called runtime.Goexit")
+)
+```
+
 ## Types
 
 ### type ExponentialBackoff
@@ -113,6 +134,177 @@ func NopLogger() Logger
 ```
 
 NopLogger returns a Logger that logs nothing.
+
+### type NodeAuthorizer
+
+```go
+type NodeAuthorizer func(ctx context.Context, req NodeRequest) error
+```
+
+NodeAuthorizer decides whether a host application (package host) or an application (package app) admits an edge node: nil admits, any error refuses. It is supplemental: it is asked after the checks of Sparkplug the runtime makes, and can only refuse what they let through. Its input is a description: changing it changes nothing the runtime does.
+
+It is called on the transport's goroutine, with none of the runtime's locks held, and every message of the connection waits for it: it must return quickly, and may call the runtime. ctx ends when Close is called or the connection the message arrived on ends; it has no deadline. A decision that returns nil after that has refused (ErrDecisionEnded). One that panics or calls runtime.Goexit refuses too; Goexit also ends the connection (ErrCallbackExited).
+
+See NodeRequest for when it is asked and what a refusal does.
+
+### type NodeEvent
+
+```go
+type NodeEvent struct {
+	Kind       NodeEventKind
+	GroupID    string
+	EdgeNodeID string
+	DeviceID   string
+	// Type is the type of the message the event is about; topic.NCMD for a
+	// rebirth request.
+	Type topic.MessageType
+	// BdSeq is the bdSeq of the message (EventBdSeqMismatch,
+	// EventLateBirth, an NBIRTH decision) or, otherwise, of the session the
+	// runtime tracks for the edge node, when HasBdSeq.
+	BdSeq    uint64
+	HasBdSeq bool
+	// Seq is the seq of the message; Expected the seq the session expected
+	// (EventSeqGap) or the bdSeq of the tracked session (EventBdSeqMismatch).
+	Seq      uint64
+	Expected uint64
+	// Reason is set for EventRebirthRequested and EventRebirthNotRequested.
+	Reason RebirthReason
+	// Err is the error of the event, nil where it has none.
+	Err error
+}
+```
+
+NodeEvent is a security-relevant fact that a host application or an application reports about the edge nodes it receives from, through host.Config.OnNodeEvent and app.Config.OnNodeEvent. It is keyed by the edge node (GroupID, EdgeNodeID: claimed IDs, see NodeRequest) and, where the runtime tracks one, the bdSeq of its session; Type and Seq name the message. The IDs have the cardinality of the fleet, and of whatever a publisher sends: do not make them metric labels.
+
+### type NodeEventKind
+
+```go
+type NodeEventKind uint8
+```
+
+NodeEventKind is the kind of a NodeEvent.
+
+```go
+const (
+	// EventNodeAllowed: the NodeAuthorizer admitted the message (stage:
+	// decided).
+	EventNodeAllowed NodeEventKind = iota + 1
+	// EventNodeRefused: the NodeAuthorizer returned Err; the message was
+	// discarded.
+	EventNodeRefused
+	// EventNodeDecisionFailed: the NodeAuthorizer panicked or called
+	// runtime.Goexit (Err wraps ErrCallbackExited); the message was
+	// discarded.
+	EventNodeDecisionFailed
+	// EventNodeDecisionEnded: the NodeAuthorizer allowed after Close or the
+	// end of the connection (Err is ErrDecisionEnded); the message was
+	// discarded.
+	EventNodeDecisionEnded
+	// EventMalformed: a message whose topic or payload did not decode was
+	// ignored (Err). For a topic that did not parse, the IDs and Type are
+	// zero.
+	EventMalformed
+	// EventInvalidTemplate: a template of the message breaks Sparkplug
+	// (Err); the message was applied nonetheless.
+	EventInvalidTemplate
+	// EventSeqGap: a DBIRTH, DDEATH, NDATA or DDATA arrived with Seq while
+	// the session expected Expected. It is held for reordering, or the
+	// sequence is broken; either way a rebirth follows unless the gap fills.
+	EventSeqGap
+	// EventBdSeqMismatch: an NDEATH with BdSeq other than Expected, the bdSeq
+	// of the session the runtime tracks, was ignored.
+	EventBdSeqMismatch
+	// EventLateBirth: an NBIRTH with BdSeq, of a session whose NDEATH arrived
+	// just before it, was discarded.
+	EventLateBirth
+	// EventSessionDrop: a message of a session that has ended was dropped,
+	// as reported to SessionDropMetrics.
+	EventSessionDrop
+	// EventHeldDrop: a message held for reordering was dropped to keep the
+	// held messages within their bounds, as reported to HeldDropMetrics.
+	EventHeldDrop
+	// EventRebirthRequested: the runtime handed a rebirth request (an NCMD
+	// with Node Control/Rebirth) to the transport for Reason; Err is what the
+	// transport returned. It does not say that the edge node received it.
+	EventRebirthRequested
+	// EventRebirthNotRequested: a rebirth request for Reason was not made:
+	// one is pending for the edge node, or too many are on their way.
+	EventRebirthNotRequested
+)
+```
+
+#### func (NodeEventKind) String
+
+```go
+func (k NodeEventKind) String() string
+```
+
+### type NodeRequest
+
+```go
+type NodeRequest struct {
+	// GroupID, EdgeNodeID and DeviceID are the IDs of the topic. They are
+	// claimed by whoever published the message: neither Sparkplug nor this
+	// library authenticates them. Which client may publish under which IDs is
+	// the broker's access control.
+	GroupID    string
+	EdgeNodeID string
+	DeviceID   string
+	// Type is the message type: topic.NBIRTH, or the type of a message of an
+	// edge node the runtime does not track.
+	Type topic.MessageType
+	// Tracked reports that the runtime tracks the edge node: an NBIRTH of an
+	// edge node it admitted before.
+	Tracked bool
+	// BdSeq is the bdSeq metric of an NBIRTH or NDEATH, when HasBdSeq.
+	BdSeq    uint64
+	HasBdSeq bool
+	// Seq is the seq of the payload, as received.
+	Seq uint64
+	// Metrics are copies of the metrics of an NBIRTH, nil for any other
+	// message.
+	Metrics []*pb.Payload_Metric
+}
+```
+
+NodeRequest describes the message for which a NodeAuthorizer is asked:
+
+  - every NBIRTH, before it is applied. Allowed, the NBIRTH starts the session of the edge node, which lasts until its NDEATH or its next NBIRTH, which is asked again; the messages of that session are not asked. Refused, the NBIRTH is discarded and the runtime forgets the edge node: its state, the messages it holds of it and its timers. No handler is called for it.
+  - a message of an edge node the runtime does not track (no NBIRTH admitted, or forgotten after a refusal): NDEATH, DBIRTH, DDEATH, NDATA or DDATA, before the runtime keeps anything of it or requests a rebirth from it. Allowed, the message is handled as Sparkplug says for an unknown edge node: held for its NBIRTH, and a rebirth requested. Refused, it is discarded, and nothing is kept or sent.
+
+Sparkplug has no message that refuses an edge node: a refusal is not sent, and the edge node goes on publishing. Bound what an edge node may publish with the broker's access control.
+
+### type RebirthReason
+
+```go
+type RebirthReason uint8
+```
+
+RebirthReason is why a host application or an application requests a rebirth on its own.
+
+```go
+const (
+	// RebirthSeqGap: a message out of sequence, without ReorderTimeout.
+	RebirthSeqGap RebirthReason = iota + 1
+	// RebirthReorderTimeout: a gap in the sequence that ReorderTimeout did
+	// not see filled.
+	RebirthReorderTimeout
+	// RebirthUnknownNode: a message of an edge node before its NBIRTH.
+	RebirthUnknownNode
+	// RebirthNoBirth: a message behind the sequence, or an NBIRTH taken for
+	// a late one, that no NBIRTH followed.
+	RebirthNoBirth
+	// RebirthMissed: a request held back while one was pending, made when
+	// the NBIRTH that answered that one arrived.
+	RebirthMissed
+)
+```
+
+#### func (RebirthReason) String
+
+```go
+func (r RebirthReason) String() string
+```
 
 ### type RetryPolicy
 

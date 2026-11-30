@@ -16,4 +16,6 @@ Levels: **implemented**, **tested** (this repository), **independently verified*
 | Alias uniqueness across the edge node | tested | `TestAliasUniqueness` |
 | Template rules: definitions in the NBIRTH only, instances refer to them, members and parameters of the definition | independently verified | `payload/templatecheck_test.go`, `TestTemplateDefinitionsInNBIRTH`, `TestTemplateInstanceUnknownDefinition`; the interop host and application fail on a template warning, against the Tahu, tahu-js and SparkplugNet edges, with SparkplugNet's empty `template_ref` a known deviation ([INTEROPERABILITY.md](../INTEROPERABILITY.md#verification-status)) |
 | Decode limits (`MaxArrayElements`, `MaxStringBytes`) | tested | `TestDecodeLimits`, `TestDecodeLimitsAllocationBudget`, `TestDecodeLimitsPropertyAndParameterStrings` |
+| Decision points: `edge.Config.AuthorizeCommand`, `AuthorizeNode` of `host` and `app` | tested | [TESTING.md](../TESTING.md#decision-points-and-facts); SECURITY.md |
+| Facts: `edge.Config.OnCommand`, `OnHostState`, `OnNodeEvent` of `host` and `app` | tested | same; OBSERVABILITY.md |
 | MQTT 5 | not implemented | [LIMITATIONS.md](../LIMITATIONS.md) |
