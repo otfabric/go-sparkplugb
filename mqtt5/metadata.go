@@ -4,60 +4,28 @@ package mqtt5
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 
+	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/topic"
 )
 
-// Trust says on whose authority a piece of identity rests. MQTT 5 gives a
-// subscriber no end-to-end authentication of the publisher: the broker
-// forwards the User Properties of a PUBLISH unchanged (MQTT 5.0, 3.3.2.3.7),
-// and nothing in a message proves who wrote it. The levels are distinct
-// kinds, not a scale that a resolver may climb.
-type Trust uint8
+// Trust says on whose authority a piece of identity rests: TrustNone,
+// TrustClaimed, TrustUnverifiedClaim, TrustBrokerAttested or TrustVerified.
+// It is sparkplugb.Trust, the identity model this transport shares with the
+// decision points of the runtimes (sparkplugb.PublisherIdentity). This
+// transport never assigns TrustVerified, and a resolver that returns it
+// fails with ErrUnsupportedTrust.
+type Trust = sparkplugb.Trust
 
+// The Trust levels, as package sparkplugb defines them.
 const (
-	// TrustNone is the zero value: no identity, or an identity that could
-	// not be resolved.
-	TrustNone Trust = iota
-	// TrustClaimed is the logical identity of the Sparkplug topic: the
-	// Group, Edge Node and Device IDs, or the host ID of a STATE topic.
-	// The publisher chose them; the broker's ACLs may limit who can publish
-	// on a topic, which this package cannot see.
-	TrustClaimed
-	// TrustUnverifiedClaim is a User Property supplied by the publisher. Any
-	// client allowed to publish can set any User Property, with any key.
-	TrustUnverifiedClaim
-	// TrustBrokerAttested is a User Property the broker sets, under a
-	// contract the application configured (BrokerContract): the assertion
-	// of a trusted intermediary, as far as the broker's configuration holds
-	// it. This package cannot check that configuration.
-	TrustBrokerAttested
-	// TrustVerified is an identity proven by a separately defined mechanism,
-	// such as a payload signature. No such mechanism exists for Sparkplug B
-	// 3.0.0 over MQTT 5 today: this package never assigns it, and a
-	// resolver that returns it fails with ErrUnsupportedTrust.
-	TrustVerified
+	TrustNone            = sparkplugb.TrustNone
+	TrustClaimed         = sparkplugb.TrustClaimed
+	TrustUnverifiedClaim = sparkplugb.TrustUnverifiedClaim
+	TrustBrokerAttested  = sparkplugb.TrustBrokerAttested
+	TrustVerified        = sparkplugb.TrustVerified
 )
-
-// String returns "none", "claimed", "unverified-claim", "broker-attested" or
-// "verified".
-func (t Trust) String() string {
-	switch t {
-	case TrustNone:
-		return "none"
-	case TrustClaimed:
-		return "claimed"
-	case TrustUnverifiedClaim:
-		return "unverified-claim"
-	case TrustBrokerAttested:
-		return "broker-attested"
-	case TrustVerified:
-		return "verified"
-	}
-	return fmt.Sprintf("Trust(%d)", uint8(t))
-}
 
 // UserProperty is an MQTT 5 User Property: a UTF-8 key and value. A message
 // may carry the same key more than once.
@@ -65,26 +33,15 @@ type UserProperty struct {
 	Key, Value string
 }
 
-// ClaimSource is where a Claim was found.
-type ClaimSource uint8
+// ClaimSource is where a Claim was found: SourceTopic or
+// SourceUserProperty. It is sparkplugb.ClaimSource.
+type ClaimSource = sparkplugb.ClaimSource
 
+// The sources of a Claim, as package sparkplugb defines them.
 const (
-	// SourceTopic is an ID of the Sparkplug topic.
-	SourceTopic ClaimSource = iota + 1
-	// SourceUserProperty is an MQTT 5 User Property.
-	SourceUserProperty
+	SourceTopic        = sparkplugb.SourceTopic
+	SourceUserProperty = sparkplugb.SourceUserProperty
 )
-
-// String returns "topic" or "user-property".
-func (s ClaimSource) String() string {
-	switch s {
-	case SourceTopic:
-		return "topic"
-	case SourceUserProperty:
-		return "user-property"
-	}
-	return fmt.Sprintf("ClaimSource(%d)", uint8(s))
-}
 
 // The keys of the claims of a Sparkplug topic (SourceTopic).
 const (
@@ -152,13 +109,9 @@ type Metadata struct {
 }
 
 // Identity is who the application resolved the publisher of a message to
-// be, and on what authority (ResolveIdentity).
-type Identity struct {
-	// Name is the application's name for the publisher.
-	Name string
-	// Trust is the authority the name rests on.
-	Trust Trust
-}
+// be (its Name), and on what authority (its Trust): sparkplugb.Identity, as
+// the decision points of the runtimes receive it.
+type Identity = sparkplugb.Identity
 
 // Message is the Metadata of a received message, with the Identity the
 // application's resolver gave it.

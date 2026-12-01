@@ -263,16 +263,16 @@ func TestResolveIdentity(t *testing.T) {
 	}{
 		{"claimed", false, func(m Metadata) (Identity, error) {
 			return Identity{Name: m.Sparkplug.EdgeNodeID, Trust: TrustClaimed}, nil
-		}, Identity{"e", TrustClaimed}, nil},
+		}, Identity{Name: "e", Trust: TrustClaimed}, nil},
 		{"unverified", false, func(m Metadata) (Identity, error) {
 			return Identity{Name: m.UserProperties[0].Value, Trust: TrustUnverifiedClaim}, nil
-		}, Identity{"edge-1", TrustUnverifiedClaim}, nil},
+		}, Identity{Name: "edge-1", Trust: TrustUnverifiedClaim}, nil},
 		{"attested without a contract", false, func(Metadata) (Identity, error) {
 			return Identity{Name: "edge-1", Trust: TrustBrokerAttested}, nil
 		}, Identity{}, ErrUnsupportedTrust},
 		{"attested under a contract", true, func(Metadata) (Identity, error) {
 			return Identity{Name: "edge-1", Trust: TrustBrokerAttested}, nil
-		}, Identity{"edge-1", TrustBrokerAttested}, nil},
+		}, Identity{Name: "edge-1", Trust: TrustBrokerAttested}, nil},
 		{"verified", true, func(Metadata) (Identity, error) {
 			return Identity{Name: "edge-1", Trust: TrustVerified}, nil
 		}, Identity{}, ErrUnsupportedTrust},
@@ -394,7 +394,7 @@ func TestReceiverAfterTheEnd(t *testing.T) {
 	var got received
 	tr := New()
 	c := newConn()
-	c.addSub("t", got.handler)
+	c.addSub("t", func(topic string, payload []byte, _ mqtt.ResolveFunc) { got.handler(topic, payload) })
 	c.end()
 	if handled, err := tr.receiver(c)(paho.PublishReceived{Packet: &paho.Publish{Topic: "t"}}); handled || err != nil || got.count() != 0 {
 		t.Errorf("delivered after the end: %v %v", handled, err)

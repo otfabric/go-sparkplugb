@@ -19,9 +19,34 @@ MQTT 5 gives a subscriber no end-to-end authentication of the publisher. Each cl
   - a User Property that the broker sets, by a contract the application configured (BrokerContract), is the assertion of a trusted intermediary: TrustBrokerAttested;
   - TrustVerified needs a separately defined mechanism, such as a payload signature; none exists today, and this package never assigns it.
 
-The application resolves who the publisher is (ResolveIdentity) from the claims; the Trust of its answer cannot exceed what the claims support.
+The application resolves who the publisher is (ResolveIdentity) from the claims; the Trust of its answer cannot exceed what the claims support. Trust, ClaimSource and Identity are those of package sparkplugb, and the runtimes' decision points receive the answer as a sparkplugb.PublisherIdentity (SubscribeIdentity).
+
+#### Disconnect {#hdr-Disconnect}
+
+Disconnect sends a DISCONNECT with reason code 0x00, which makes the broker discard the will; DisconnectWithWill sends 0x04, which makes it publish the will. The edge node uses DisconnectWithWill (mqtt.WillDisconnecter), as Sparkplug B 3.0.0 requires over MQTT 5.0; host applications and applications use Disconnect.
 
 ## Constants
+
+```go
+const (
+	TrustNone            = sparkplugb.TrustNone
+	TrustClaimed         = sparkplugb.TrustClaimed
+	TrustUnverifiedClaim = sparkplugb.TrustUnverifiedClaim
+	TrustBrokerAttested  = sparkplugb.TrustBrokerAttested
+	TrustVerified        = sparkplugb.TrustVerified
+)
+```
+
+The Trust levels, as package sparkplugb defines them.
+
+```go
+const (
+	SourceTopic        = sparkplugb.SourceTopic
+	SourceUserProperty = sparkplugb.SourceUserProperty
+)
+```
+
+The sources of a Claim, as package sparkplugb defines them.
 
 ```go
 const (
@@ -95,40 +120,18 @@ Claim is one assertion about the publisher that a message carries, with the auth
 ### type ClaimSource
 
 ```go
-type ClaimSource uint8
+type ClaimSource = sparkplugb.ClaimSource
 ```
 
-ClaimSource is where a Claim was found.
-
-```go
-const (
-	// SourceTopic is an ID of the Sparkplug topic.
-	SourceTopic ClaimSource = iota + 1
-	// SourceUserProperty is an MQTT 5 User Property.
-	SourceUserProperty
-)
-```
-
-#### func (ClaimSource) String
-
-```go
-func (s ClaimSource) String() string
-```
-
-String returns "topic" or "user-property".
+ClaimSource is where a Claim was found: SourceTopic or SourceUserProperty. It is sparkplugb.ClaimSource.
 
 ### type Identity
 
 ```go
-type Identity struct {
-	// Name is the application's name for the publisher.
-	Name string
-	// Trust is the authority the name rests on.
-	Trust Trust
-}
+type Identity = sparkplugb.Identity
 ```
 
-Identity is who the application resolved the publisher of a message to be, and on what authority (ResolveIdentity).
+Identity is who the application resolved the publisher of a message to be (its Name), and on what authority (its Trust): sparkplugb.Identity, as the decision points of the runtimes receive it.
 
 ### type IdentityResolver
 
@@ -262,6 +265,14 @@ func (t *Transport) Disconnect(ctx context.Context) error
 
 Disconnect ends the current connection with a DISCONNECT (reason code 0x00, which makes the broker discard the will) and calls its OnConnectionLost; it aborts a Connect in progress. No message is delivered to a handler once it has returned, except one whose delivery had already started.
 
+#### func (Transport) DisconnectWithWill
+
+```go
+func (t *Transport) DisconnectWithWill(ctx context.Context) error
+```
+
+DisconnectWithWill is Disconnect with reason code 0x04, "Disconnect with Will Message" (MQTT 5.0, 3.14.2.1): the broker publishes the will of the connection, after its Will Delay Interval (MQTT 5.0, 3.1.3.2.2; this transport sets none). Sparkplug B 3.0.0 requires it of an edge node that sends a DISCONNECT over MQTT 5.0 (6.4.25), and the edge node uses it (mqtt.WillDisconnecter). It never returns errors.ErrUnsupported: a connection without a will may send the reason code too. A nil error means the DISCONNECT was written, or that there was no connection to end, not that the broker published the will.
+
 #### func (Transport) Publish
 
 ```go
@@ -278,47 +289,21 @@ func (t *Transport) Subscribe(ctx context.Context, topic string, qos byte, handl
 
 Subscribe subscribes to the topic filter and waits for the SUBACK. The handler receives the messages of the connection whose topic the filter matches, from the moment Subscribe is called; a failed Subscribe removes it. A message that matches the filters of several Subscribe calls goes to each handler, with a payload of its own.
 
+#### func (Transport) SubscribeIdentity
+
+```go
+func (t *Transport) SubscribeIdentity(ctx context.Context, topic string, qos byte, handler mqtt.IdentityHandler) error
+```
+
+SubscribeIdentity is Subscribe for a handler that may ask who published each message (mqtt.IdentitySubscriber): the edge, host and app runtimes subscribe with it. When ResolveIdentity is set, each message comes with an mqtt.ResolveFunc that resolves its publisher once, the first time it or OnMessage asks, and gives the same answer to both: a sparkplugb.PublisherIdentity that is IdentityResolved, with the Identity and the ClaimSource its Trust rests on, or IdentityFailed, with the resolver's error, a panic (ErrResolverPanicked) or ErrUnsupportedTrust. Without ResolveIdentity the ResolveFunc is nil, and the runtimes see the publisher IdentityUnresolved.
+
 ### type Trust
 
 ```go
-type Trust uint8
+type Trust = sparkplugb.Trust
 ```
 
-Trust says on whose authority a piece of identity rests. MQTT 5 gives a subscriber no end-to-end authentication of the publisher: the broker forwards the User Properties of a PUBLISH unchanged (MQTT 5.0, 3.3.2.3.7), and nothing in a message proves who wrote it. The levels are distinct kinds, not a scale that a resolver may climb.
-
-```go
-const (
-	// TrustNone is the zero value: no identity, or an identity that could
-	// not be resolved.
-	TrustNone Trust = iota
-	// TrustClaimed is the logical identity of the Sparkplug topic: the
-	// Group, Edge Node and Device IDs, or the host ID of a STATE topic.
-	// The publisher chose them; the broker's ACLs may limit who can publish
-	// on a topic, which this package cannot see.
-	TrustClaimed
-	// TrustUnverifiedClaim is a User Property supplied by the publisher. Any
-	// client allowed to publish can set any User Property, with any key.
-	TrustUnverifiedClaim
-	// TrustBrokerAttested is a User Property the broker sets, under a
-	// contract the application configured (BrokerContract): the assertion
-	// of a trusted intermediary, as far as the broker's configuration holds
-	// it. This package cannot check that configuration.
-	TrustBrokerAttested
-	// TrustVerified is an identity proven by a separately defined mechanism,
-	// such as a payload signature. No such mechanism exists for Sparkplug B
-	// 3.0.0 over MQTT 5 today: this package never assigns it, and a
-	// resolver that returns it fails with ErrUnsupportedTrust.
-	TrustVerified
-)
-```
-
-#### func (Trust) String
-
-```go
-func (t Trust) String() string
-```
-
-String returns "none", "claimed", "unverified-claim", "broker-attested" or "verified".
+Trust says on whose authority a piece of identity rests: TrustNone, TrustClaimed, TrustUnverifiedClaim, TrustBrokerAttested or TrustVerified. It is sparkplugb.Trust, the identity model this transport shares with the decision points of the runtimes (sparkplugb.PublisherIdentity). This transport never assigns TrustVerified, and a resolver that returns it fails with ErrUnsupportedTrust.
 
 ### type UserProperty
 

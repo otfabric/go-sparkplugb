@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
@@ -72,7 +73,11 @@ type Transport struct {
 	Logger sparkplugb.Logger
 }
 
-var _ mqtt.Transport = (*Transport)(nil)
+var (
+	_ mqtt.Transport          = (*Transport)(nil)
+	_ mqtt.WillDisconnecter   = (*Transport)(nil)
+	_ mqtt.IdentitySubscriber = (*Transport)(nil)
+)
 
 const (
 	defaultConnectTimeout = 10 * time.Second
@@ -254,7 +259,7 @@ func (t *Transport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
 	if !current {
 		if !up {
 			// end ran before the client was set, and left it to us.
-			shut(nc, c.wire)
+			shut(nc, c.wire, packets.DisconnectNormalDisconnection)
 		}
 		go t.wait(c, client)
 		return fail(mqtt.ErrConnectionLost)
@@ -370,6 +375,20 @@ func (t *Transport) Publish(ctx context.Context, topic string, qos byte, retaine
 // it. A message that matches the filters of several Subscribe calls goes to
 // each handler, with a payload of its own.
 func (t *Transport) Subscribe(ctx context.Context, topic string, qos byte, handler mqtt.MessageHandler) error {
+	return t.SubscribeIdentity(ctx, topic, qos, func(topic string, payload []byte, _ mqtt.ResolveFunc) { handler(topic, payload) })
+}
+
+// SubscribeIdentity is Subscribe for a handler that may ask who published
+// each message (mqtt.IdentitySubscriber): the edge, host and app runtimes
+// subscribe with it. When ResolveIdentity is set, each message comes with an
+// mqtt.ResolveFunc that resolves its publisher once, the first time it or
+// OnMessage asks, and gives the same answer to both: a
+// sparkplugb.PublisherIdentity that is IdentityResolved, with the Identity
+// and the ClaimSource its Trust rests on, or IdentityFailed, with the
+// resolver's error, a panic (ErrResolverPanicked) or ErrUnsupportedTrust.
+// Without ResolveIdentity the ResolveFunc is nil, and the runtimes see the
+// publisher IdentityUnresolved.
+func (t *Transport) SubscribeIdentity(ctx context.Context, topic string, qos byte, handler mqtt.IdentityHandler) error {
 	c, client := t.current()
 	if client == nil {
 		return errNotConnected
@@ -399,6 +418,25 @@ func (t *Transport) Subscribe(ctx context.Context, topic string, qos byte, handl
 // delivered to a handler once it has returned, except one whose delivery
 // had already started.
 func (t *Transport) Disconnect(ctx context.Context) error {
+	return t.disconnect(packets.DisconnectNormalDisconnection)
+}
+
+// DisconnectWithWill is Disconnect with reason code 0x04, "Disconnect with
+// Will Message" (MQTT 5.0, 3.14.2.1): the broker publishes the will of the
+// connection, after its Will Delay Interval (MQTT 5.0, 3.1.3.2.2; this
+// transport sets none). Sparkplug B 3.0.0 requires it of an edge node that
+// sends a DISCONNECT over MQTT 5.0 (6.4.25), and the edge node uses it
+// (mqtt.WillDisconnecter). It never returns errors.ErrUnsupported: a
+// connection without a will may send the reason code too. A nil error means
+// the DISCONNECT was written, or that there was no connection to end, not
+// that the broker published the will.
+func (t *Transport) DisconnectWithWill(ctx context.Context) error {
+	return t.disconnect(packets.DisconnectDisconnectWithWillMessage)
+}
+
+// disconnect ends the current connection with a DISCONNECT with reason code
+// reason; one that is still connecting is aborted.
+func (t *Transport) disconnect(reason byte) error {
 	t.mu.Lock()
 	c := t.cur
 	t.mu.Unlock()
@@ -406,7 +444,7 @@ func (t *Transport) Disconnect(ctx context.Context) error {
 		return nil
 	}
 	lost := t.release(c)
-	c.end()
+	c.endWith(reason)
 	if lost != nil {
 		lost(mqtt.ErrConnectionLost)
 	}
@@ -424,15 +462,20 @@ func (t *Transport) receiver(c *conn) func(paho.PublishReceived) (bool, error) {
 		}
 		p := pr.Packet
 		hs := c.handlers(p.Topic)
+		in := &inbound{t: t, p: p}
 		if t.OnMessage != nil {
-			t.observe(c, p)
+			t.observe(c, in)
+		}
+		var resolve mqtt.ResolveFunc
+		if t.ResolveIdentity != nil {
+			resolve = in.publisher
 		}
 		for i, h := range hs {
 			payload := p.Payload
 			if i > 0 {
 				payload = bytes.Clone(payload)
 			}
-			h(p.Topic, payload)
+			h(p.Topic, payload, resolve)
 		}
 		return len(hs) > 0, nil
 	}
@@ -462,11 +505,62 @@ func (t *Transport) metadata(p *paho.Publish) Metadata {
 	return m
 }
 
+// inbound is a received message whose Metadata and Identity are made once,
+// when first asked for, by OnMessage or by a runtime's handler (ResolveFunc),
+// on the goroutine that delivers the messages of the connection.
+type inbound struct {
+	t        *Transport
+	p        *paho.Publish
+	meta     *Metadata
+	resolved bool
+	id       Identity
+	err      error
+}
+
+func (in *inbound) metadata() Metadata {
+	if in.meta == nil {
+		m := in.t.metadata(in.p)
+		in.meta = &m
+	}
+	return *in.meta
+}
+
+// identity resolves the publisher once (ResolveIdentity is set).
+func (in *inbound) identity() (Identity, error) {
+	if !in.resolved {
+		in.id, in.err = in.t.resolve(in.metadata())
+		in.resolved = true
+	}
+	return in.id, in.err
+}
+
+// publisher is the mqtt.ResolveFunc of the message.
+func (in *inbound) publisher() sparkplugb.PublisherIdentity {
+	id, err := in.identity()
+	if err != nil {
+		return sparkplugb.PublisherIdentity{Result: sparkplugb.IdentityFailed, Err: err}
+	}
+	return sparkplugb.PublisherIdentity{Result: sparkplugb.IdentityResolved, Identity: id, Source: sourceOf(id.Trust)}
+}
+
+// sourceOf is the kind of claim a Trust rests on: the topic for
+// TrustClaimed, a User Property for TrustUnverifiedClaim and
+// TrustBrokerAttested, none otherwise.
+func sourceOf(t Trust) ClaimSource {
+	switch t {
+	case TrustClaimed:
+		return SourceTopic
+	case TrustUnverifiedClaim, TrustBrokerAttested:
+		return SourceUserProperty
+	}
+	return 0
+}
+
 // observe resolves the identity of a message and hands it to OnMessage. A
 // panic is logged. A callback that calls runtime.Goexit ends the
 // connection, and the message goes no further: observe does not return.
-func (t *Transport) observe(c *conn, p *paho.Publish) {
-	msg := Message{Metadata: t.metadata(p)}
+func (t *Transport) observe(c *conn, in *inbound) {
+	msg := Message{Metadata: in.metadata()}
 	stage := "ResolveIdentity"
 	returned := false
 	defer func() {
@@ -482,7 +576,7 @@ func (t *Transport) observe(c *conn, p *paho.Publish) {
 		t.exited(c, stage)
 	}()
 	if t.ResolveIdentity != nil {
-		msg.Identity, msg.IdentityErr = t.resolve(msg.Metadata)
+		msg.Identity, msg.IdentityErr = in.identity()
 	}
 	stage = "OnMessage"
 	t.OnMessage(msg)

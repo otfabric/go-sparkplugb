@@ -4,6 +4,34 @@ The releases of the module `github.com/otfabric/go-sparkplugb/mqtt5`, tagged
 `mqtt5/vX.Y.Z` by the Release workflow with `module: mqtt5`. The root module's
 releases are in [../RELEASE.md](../RELEASE.md).
 
+## v0.2.0
+
+**Date:** 2026-12-01
+**Previous release:** v0.1.0
+
+The transport implements the two optional capabilities of go-sparkplugb v0.10.0, which it now requires: the edge node's DISCONNECT asks the broker to publish its will (reason code 0x04), and the runtimes' decision points receive the identity `ResolveIdentity` gives. The identity types are those of the root package.
+
+### Breaking
+
+- **`Trust`, `ClaimSource` and `Identity` are aliases of `sparkplugb.Trust`, `sparkplugb.ClaimSource` and `sparkplugb.Identity`,** with the same constants, values and strings, so that the transport and the runtimes' decision points share one identity model. Who notices: code that converts between them and another type of its own, or declares methods on them; a composite literal of `Identity` without field names fails `go vet` (it is a type of another package now).
+- **An edge node's DISCONNECT carries reason code 0x04,** "Disconnect with Will Message": the broker publishes the edge node's will, the NDEATH, after the one the node published. Who notices: a subscriber that counts NDEATHs; go-sparkplugb's `host` and `app` report one death (v0.10.0). Host applications and applications still send 0x00.
+
+### Added
+
+- **`Transport.DisconnectWithWill`** (`mqtt.WillDisconnecter`): `Disconnect` with reason code 0x04 (MQTT 5.0, 3.14.2.1). It never returns `errors.ErrUnsupported`. A nil error says the DISCONNECT was written, not that the broker published the will.
+- **`Transport.SubscribeIdentity`** (`mqtt.IdentitySubscriber`): each message comes with an `mqtt.ResolveFunc` when `ResolveIdentity` is set, which resolves the publisher once, when the runtime asks after validating the message or when `OnMessage` is set, and gives both the same answer: `sparkplugb.IdentityResolved` with the `Identity` and the `ClaimSource` its `Trust` rests on, or `sparkplugb.IdentityFailed` with the resolver's error, `ErrResolverPanicked` or `ErrUnsupportedTrust`. Without `ResolveIdentity`, the runtimes see the publisher `IdentityUnresolved`. `Subscribe` is unchanged.
+
+### Changed
+
+- `ResolveIdentity` is called when `OnMessage` is set or a runtime asks for the publisher of a message, once per message; before, only when `OnMessage` was set.
+
+### Evidence
+
+- Unit tests against the loopback MQTT 5 broker: the DISCONNECT with 0x04 and the will it publishes, the resolution once per message shared with `OnMessage`, its mapping to `sparkplugb.PublisherIdentity`, no resolution for a handler that does not ask; the end-to-end test with the edge and host runtimes (0x04, one death at the host, the host's decision told the resolved identity). 100 % statement coverage, `-race`, goleak.
+- gorelease against mqtt5/v0.1.0: `DisconnectWithWill` and `SubscribeIdentity` added; the move of `Trust`, `ClaimSource`, `Identity` and their constants to package `sparkplugb` is reported as incompatible (the types are now those of another package), and v0.2.0 is a valid version for it.
+
+---
+
 ## v0.1.0
 
 **Date:** 2026-12-01

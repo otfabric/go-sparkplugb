@@ -73,4 +73,4 @@ The maintainer decided on 2026-12-01 to close two of the gaps above with optiona
 - `mqtt.WillDisconnecter`: the edge node sends its DISCONNECT with reason code 0x04 through a transport that implements it (tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50; INTEROPERABILITY.md, "Disconnect and the will").
 - `mqtt.IdentitySubscriber`: the decision points of the runtimes are told the resolved publisher identity (`sparkplugb.PublisherIdentity`). `Trust`, `ClaimSource` and `Identity` move to the root package, which the transport aliases, so that there is one identity model.
 
-`mqtt5.Transport` implements both in the release that follows root v0.10.0, as the second consequence above describes; until then it behaves as this ADR says.
+`mqtt5.Transport` implements both from mqtt5/v0.2.0, which requires root v0.10.0, as the second consequence above describes; mqtt5/v0.1.0 behaves as this ADR says.
