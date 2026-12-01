@@ -78,10 +78,26 @@ For both:
 
 ### Identity
 
-- An edge node learns nothing about who published a command: MQTT 3.1.1 does
-  not tell a subscriber, and `edge.Command` has no sender. The device ID of a
-  DCMD topic is as the publisher wrote it, also one the node never published
-  a DBIRTH for.
+- Each decision is told who published its message as far as the transport can
+  tell (since v0.10.0): `edge.Command.Publisher` and
+  `sparkplugb.NodeRequest.Publisher`, a `sparkplugb.PublisherIdentity` next to
+  the claimed IDs of the topic, with the `Identity` the transport resolved, its
+  `Trust`, the `Source` of the claim it rests on, and the `Result`:
+  `IdentityResolved`, `IdentityFailed` (with `Err`) or `IdentityUnresolved`.
+  The runtime asks for it in this order: message received, topic and payload
+  validated, publisher resolved, decision asked, message dispatched or dropped,
+  report with the same identity (`CommandReport.Publisher`,
+  `NodeEvent.Publisher`, `HostStateReport.Publisher`). A message that does not
+  validate, or that no decision is asked for, is not resolved.
+- Unresolved is the normal result over MQTT 3.1.1, which does not tell a
+  subscriber who published, and with any transport that does not implement
+  `mqtt.IdentitySubscriber` (`mqtt.PahoTransport`, and `mqtt5.Transport` up to
+  its release that implements it). Unresolved is not a failure and never
+  stands for an authenticated publisher. A decision that requires an identity
+  returns `Publisher.Require(levels...)`: it refuses an unresolved or failed
+  identity and one with a `Trust` not listed (`sparkplugb.ErrIdentityRequired`).
+- The device ID of a DCMD topic is as the publisher wrote it, also one the node
+  never published a DBIRTH for.
 - The group, edge node and device IDs a host or an application receives are
   those of the topic: claimed by whoever published the message, authenticated
   by nothing in Sparkplug or this library. The username the broker
@@ -101,9 +117,10 @@ For both:
   publish; `TrustVerified` needs a separately defined mechanism, such as a
   payload signature, and none exists. `mqtt5.Transport.ResolveIdentity` is the
   application's: it cannot return more trust than the message's claims
-  support (`mqtt5.ErrUnsupportedTrust`). Nothing here authenticates a publisher end
-  to end, over MQTT 5 or 3.1.1; the decision points of the runtimes see the
-  claimed IDs of the topic only.
+  support (`mqtt5.ErrUnsupportedTrust`). `Trust`, `ClaimSource` and `Identity`
+  are those of the root package (since v0.10.0), so that the runtimes and the
+  MQTT 5 transport share one model. Nothing here authenticates a publisher end
+  to end, over MQTT 5 or 3.1.1.
 
 ### What has no decision point
 

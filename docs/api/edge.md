@@ -72,6 +72,12 @@ type Command struct {
 	// Metrics are the metrics of the command, in order, the Rebirth one
 	// included.
 	Metrics []CommandMetric
+	// Publisher is the resolved identity of the publisher of the command,
+	// next to the claimed DeviceID of its topic: resolved once the payload
+	// decoded, before the decision. It is sparkplugb.IdentityUnresolved
+	// with a transport that cannot tell (mqtt.IdentitySubscriber), and never
+	// stands for an authenticated publisher then.
+	Publisher sparkplugb.PublisherIdentity
 }
 ```
 
@@ -87,7 +93,7 @@ CommandAuthorizer decides an NCMD or DCMD before the node acts on it: nil allows
 
 It is asked for every command that arrives on the connection of the current session, before the node's own effect, a rebirth for "Node Control/Rebirth", and before OnNodeCmd or OnDeviceCmd: a refused command has neither. Sparkplug has no negative acknowledgement of a command, so a refusal is not sent: the command is discarded, and reported to Config.OnCommand. To tell a host that a value was not written, publish the metric's current value as data.
 
-It is supplemental: it comes after what the node checks itself, and the broker's access control comes before both. The broker authenticates the clients and decides who may publish to the node's NCMD and DCMD topics; it cannot see the metrics of a payload, which this decision can. MQTT 3.1.1 tells a subscriber nothing about who published a message, so a Command carries no identity of its sender.
+It is supplemental: it comes after what the node checks itself, and the broker's access control comes before both. The broker authenticates the clients and decides who may publish to the node's NCMD and DCMD topics; it cannot see the metrics of a payload, which this decision can. MQTT 3.1.1 tells a subscriber nothing about who published a message; a transport that can tell (mqtt.IdentitySubscriber) resolves the publisher into Command.Publisher, which is unresolved otherwise. To require an identity, return the error of Command.Publisher.Require.
 
 It grants one command: what the handler does with it, and the rebirth.
 
@@ -190,6 +196,12 @@ type CommandReport struct {
 	RebirthStarted bool
 	Outcome        CommandOutcome
 	Err            error
+	// Publisher is the identity the node resolved for the publisher of the
+	// command, as Command.Publisher has it, also without a decision; it is
+	// unresolved for a command that did not decode or arrived after its
+	// session ended (CommandMalformed, CommandIgnored), which the node does
+	// not resolve.
+	Publisher sparkplugb.PublisherIdentity
 }
 ```
 
@@ -300,6 +312,12 @@ type HostStateReport struct {
 	Timestamp  int64
 	Outcome    HostStateOutcome
 	Err        error
+	// Publisher is the resolved identity of the publisher of the STATE,
+	// resolved once its payload decoded, before the node acted on it;
+	// unresolved for a malformed STATE, or with a transport that cannot tell
+	// (mqtt.IdentitySubscriber). The node acts on a STATE whatever its
+	// publisher: Sparkplug gives it no choice.
+	Publisher sparkplugb.PublisherIdentity
 }
 ```
 

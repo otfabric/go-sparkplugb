@@ -5,7 +5,7 @@
 **Date:** 2026-12-01
 **Previous release:** v0.9.0
 
-Connection generations: every `Connect` of `edge`, `host` and `app` starts a generation that owns its handlers, goroutines and cleanups, and the next `Connect` takes the transport only once the previous connection has let go of it. A program that connects again as soon as it sees `Disconnected` is no longer disconnected by the end of the previous connection. Adds `WaitDisconnected`; nothing is removed or changed in the API.
+Connection generations: every `Connect` of `edge`, `host` and `app` starts a generation that owns its handlers, goroutines and cleanups, and the next `Connect` takes the transport only once the previous connection has let go of it. A program that connects again as soon as it sees `Disconnected` is no longer disconnected by the end of the previous connection. The decision points are told who published their message, as far as the transport can tell, next to the claimed IDs of the topic (policy 1.7, SEC-R02). Adds `WaitDisconnected` and the publisher identity; nothing is removed or changed in the API.
 
 ### Breaking
 
@@ -17,6 +17,9 @@ Connection generations: every `Connect` of `edge`, `host` and `app` starts a gen
 ### Added
 
 - **`edge.Node.WaitDisconnected`, `host.App.WaitDisconnected`, `app.Application.WaitDisconnected`:** return once the runtime is `Disconnected` or `Closed` and has let go of the transport, or with the error of `ctx`.
+- **Root package: the publisher identity.** `PublisherIdentity` (`Result`, `Identity`, `Source`, `Err`), `IdentityResult` (`IdentityUnresolved`, `IdentityResolved`, `IdentityFailed`), `Identity`, `Trust` (`TrustNone` to `TrustVerified`) and `ClaimSource` (`SourceTopic`, `SourceUserProperty`): the identity model of the `mqtt5` module, moved to the root so that the runtimes and the transport share it; `mqtt5` adopts it in its next release. `PublisherIdentity.Require(levels...)` returns `ErrIdentityRequired` for an unresolved or failed identity or a `Trust` not listed: a decision returns it to refuse.
+- **`Publisher` fields:** `edge.Command`, `edge.CommandReport`, `edge.HostStateReport`, `sparkplugb.NodeRequest` and `sparkplugb.NodeEvent` (the events of a decision) carry the `PublisherIdentity` of the message. The runtime resolves it after the topic and payload validated and before the decision, and reports the outcome with the same identity. The structs that were comparable stay comparable.
+- **`mqtt`: `IdentitySubscriber`, an optional capability of a transport** (`SubscribeIdentity` with an `IdentityHandler`, which gets an `mqtt.ResolveFunc` per message). The runtimes use it when their transport implements it; otherwise every publisher is `IdentityUnresolved`, as over MQTT 3.1.1 with `PahoTransport`. Unresolved is not a failure and never stands for an authenticated publisher.
 
 ### Fixed
 
@@ -26,11 +29,13 @@ Connection generations: every `Connect` of `edge`, `host` and `app` starts a gen
 
 ### Documentation
 
+- SECURITY.md ("Identity": the publisher identity at the decision points and the order in which it is resolved), ERRORS.md (`ErrIdentityRequired`), OBSERVABILITY.md (`Publisher` of the facts), LIMITATIONS.md ("Decisions and facts", "MQTT 5"), API.md ("Decision points", "Custom transports").
 - API.md ("Lifecycle": what `State()` means while a connection ends, `Connect`'s wait, `WaitDisconnected`), ARCHITECTURE.md ("State": connection generations and the order in which a connection ends), LIMITATIONS.md ("Connection lifecycle"), TESTING.md (L8, L16 and the generation tests); doc comments of `State`, `Disconnect` and `WaitDisconnected`; docs/api regenerated.
 
 ### Tests
 
 - `edge`, `host`, `app`: the end of one connection and the start of the next in a fixed order, in `testing/synctest` bubbles on a fake transport that holds a call until the test has started the next connection: `Disconnect` and `Connect` on two goroutines, a transport slow to disconnect, a failed NDEATH, `Connect` from `OnState` and `Metrics.OnPublish`, a lost connection with a publish in flight, `Disconnect` and a lost connection during `Connect`, the walk and `Disconnect` during the walk, the callbacks and workers of an earlier connection run after the next started, `WaitDisconnected`. `internal/generation`: the tracker.
+- `edge`, `host`, `app`: the publisher identity at the decision points, on the fake transport with a resolver: resolved after validation and before the decision, carried by the reports, not resolved for a malformed or ignored message, unresolved over a transport without the capability, refused by `Require` when unresolved, failed or of another trust; a resolver that panics or calls `runtime.Goexit`.
 
 ---
 

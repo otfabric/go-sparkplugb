@@ -84,6 +84,13 @@ type NodeRequest struct {
 	// Metrics are copies of the metrics of an NBIRTH, nil for any other
 	// message.
 	Metrics []*pb.Payload_Metric
+	// Publisher is the resolved identity of the publisher of the message,
+	// next to the IDs its topic claims: resolved once the payload decoded,
+	// before the decision. It is IdentityUnresolved with a transport that
+	// cannot tell (mqtt.IdentitySubscriber), and never stands for an
+	// authenticated publisher then. To require an identity, return the
+	// error of Publisher.Require.
+	Publisher PublisherIdentity
 }
 
 // NodeEventKind is the kind of a NodeEvent.
@@ -206,4 +213,9 @@ type NodeEvent struct {
 	Reason RebirthReason
 	// Err is the error of the event, nil where it has none.
 	Err error
+	// Publisher is the identity of the publisher that the NodeRequest of a
+	// decision had (EventNodeAllowed, EventNodeRefused,
+	// EventNodeDecisionFailed, EventNodeDecisionEnded); unresolved for the
+	// other kinds, for which the runtime resolves no identity.
+	Publisher PublisherIdentity
 }

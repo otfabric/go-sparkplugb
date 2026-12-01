@@ -11,6 +11,7 @@ distinct values.
 |---|---|
 | `ErrDecisionEnded` | Not returned by a call: the `Err` of an `edge.CommandReport` (`CommandDecisionEnded`) or a `sparkplugb.NodeEvent` (`EventNodeDecisionEnded`) whose decision allowed after `Close` or the end of the connection it was asked on. It has refused |
 | `ErrCallbackExited` | Not returned by a call: wrapped by the `Err` of a report whose decision or handler called `runtime.Goexit` (`CommandDecisionFailed`, `CommandHandlerFailed`, `EventNodeDecisionFailed`). The runtime ended that connection |
+| `ErrIdentityRequired` | `PublisherIdentity.Require`, when the publisher's identity is unresolved, failed (the error also wraps the resolver's `Err`), or resolved with a `Trust` the caller does not accept. A decision returns it to refuse a command or an edge node: it is then the `Err` of the `CommandRefused` or `EventNodeRefused` report (since v0.10.0) |
 
 The error a decision returns is its own: it is the `Err` of the report, and
 goes nowhere else; Sparkplug sends no refusal.
