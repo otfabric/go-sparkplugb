@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 )
 
@@ -70,7 +71,7 @@ type Transport struct {
 	mu          sync.Mutex
 	conn        int // the connection up, 0 when none
 	opts        []mqtt.ConnectOpts
-	handlers    []map[string]mqtt.MessageHandler
+	handlers    []map[string]mqtt.IdentityHandler
 	pubs        []Pub
 	disconnects int
 	holds       []hold
@@ -80,9 +81,18 @@ type Transport struct {
 	// succeeds, before it returns: a connection lost right after the
 	// SUBACK.
 	AfterSubscribe func(topic string)
+
+	// Resolve, if set, resolves the publisher of each message delivered to
+	// a subscription made with SubscribeIdentity, when the runtime asks.
+	// Unset, the runtime gets a nil mqtt.ResolveFunc, as from a transport
+	// that cannot tell.
+	Resolve func(topic string) sparkplugb.PublisherIdentity
 }
 
-var _ mqtt.Transport = (*Transport)(nil)
+var (
+	_ mqtt.Transport          = (*Transport)(nil)
+	_ mqtt.IdentitySubscriber = (*Transport)(nil)
+)
 
 func (t *Transport) gate(op, topic string, payload []byte) *Gate {
 	t.mu.Lock()
@@ -146,12 +156,19 @@ func (t *Transport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.opts = append(t.opts, opts)
-	t.handlers = append(t.handlers, make(map[string]mqtt.MessageHandler))
+	t.handlers = append(t.handlers, make(map[string]mqtt.IdentityHandler))
 	t.conn = len(t.opts)
 	return nil
 }
 
-func (t *Transport) Subscribe(ctx context.Context, topic string, _ byte, h mqtt.MessageHandler) error {
+// Subscribe subscribes h; its messages are delivered without a resolver.
+func (t *Transport) Subscribe(ctx context.Context, topic string, qos byte, h mqtt.MessageHandler) error {
+	return t.SubscribeIdentity(ctx, topic, qos, func(topic string, payload []byte, _ mqtt.ResolveFunc) { h(topic, payload) })
+}
+
+// SubscribeIdentity subscribes h; its messages are delivered with a
+// resolver when Resolve is set.
+func (t *Transport) SubscribeIdentity(ctx context.Context, topic string, _ byte, h mqtt.IdentityHandler) error {
 	if g := t.gate("subscribe", topic, nil); g != nil {
 		g.pass(ctx)
 	}
@@ -221,18 +238,23 @@ func (t *Transport) Lose(conn int) {
 // was called.
 func (t *Transport) Deliver(conn int, topic string, payload []byte) bool {
 	t.mu.Lock()
-	var h mqtt.MessageHandler
+	var h mqtt.IdentityHandler
 	for filter, fh := range t.handlers[conn-1] {
 		if Match(filter, topic) {
 			h = fh
 			break
 		}
 	}
+	resolve := t.Resolve
 	t.mu.Unlock()
 	if h == nil {
 		return false
 	}
-	h(topic, payload)
+	var r mqtt.ResolveFunc
+	if resolve != nil {
+		r = func() sparkplugb.PublisherIdentity { return resolve(topic) }
+	}
+	h(topic, payload, r)
 	return true
 }
 

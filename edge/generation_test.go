@@ -399,10 +399,10 @@ func TestGenerationStaleCallbacks(t *testing.T) {
 		{"abandoned Connect", func(_ *testing.T, _ *fake.Transport, n *Node) { n.abandonConnect(1) }},
 		// The handling of a message that passed the handler's check of its
 		// connection just before the next connection started.
-		{"STATE handling", func(_ *testing.T, _ *fake.Transport, n *Node) { n.handleState(1, hostState(false, 99)) }},
+		{"STATE handling", func(_ *testing.T, _ *fake.Transport, n *Node) { n.handleState(1, hostState(false, 99), nil) }},
 		{"command handling", func(t *testing.T, _ *fake.Transport, n *Node) {
 			tp, _ := topic.Parse(genNCMD)
-			n.handleCommand(1, tp, command(t, boolMetric("Node Control/Rebirth", true)))
+			n.handleCommand(1, tp, command(t, boolMetric("Node Control/Rebirth", true)), nil)
 		}},
 		{"Goexit cleanup", func(_ *testing.T, _ *fake.Transport, n *Node) { n.callbackExited(1) }},
 	} {

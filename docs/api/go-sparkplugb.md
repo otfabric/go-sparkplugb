@@ -29,7 +29,38 @@ var (
 )
 ```
 
+```go
+var ErrIdentityRequired = errors.New("sparkplugb: publisher identity required")
+```
+
+ErrIdentityRequired is the error of PublisherIdentity.Require for a publisher whose identity is unresolved, failed, or rests on a Trust the policy does not accept.
+
 ## Types
+
+### type ClaimSource
+
+```go
+type ClaimSource uint8
+```
+
+ClaimSource is where a claim of identity was found.
+
+```go
+const (
+	// SourceTopic is an ID of the Sparkplug topic.
+	SourceTopic ClaimSource = iota + 1
+	// SourceUserProperty is an MQTT 5 User Property.
+	SourceUserProperty
+)
+```
+
+#### func (ClaimSource) String
+
+```go
+func (s ClaimSource) String() string
+```
+
+String returns "topic" or "user-property".
 
 ### type ExponentialBackoff
 
@@ -104,6 +135,52 @@ type HeldDropMetrics interface {
 
 HeldDropMetrics is implemented by the Metrics of a host or application that counts the messages it drops from those it holds for reordering. The held messages are bounded over all edge nodes, at 4096 messages and 8 MiB of payload (SECURITY.md); to make room for the next one, the oldest held message of any edge node is dropped. OnHeldDrop is called for each message so dropped, with its edge node and message type (NDATA, DDATA, DBIRTH or DDEATH), with none of the runtime's locks held. A held message that waited longer than 30 s for the gap before it is dropped without this call.
 
+### type Identity
+
+```go
+type Identity struct {
+	// Name is the application's name for the publisher.
+	Name string
+	// Trust is the authority the name rests on.
+	Trust Trust
+}
+```
+
+Identity is who the application resolved the publisher of a message to be, and on what authority.
+
+### type IdentityResult
+
+```go
+type IdentityResult uint8
+```
+
+IdentityResult is the result of the resolution of the publisher of a message.
+
+```go
+const (
+	// IdentityUnresolved is the zero value: nothing resolved the publisher.
+	// The transport cannot (MQTT 3.1.1, mqtt.PahoTransport), has no
+	// resolver, or the runtime asked for none (a message it does not decide
+	// on, or one that did not decode). It is not a failure, and it never
+	// stands for an authenticated publisher.
+	IdentityUnresolved IdentityResult = iota
+	// IdentityResolved: the transport's resolver named the publisher, with
+	// a Trust the message's claims support.
+	IdentityResolved
+	// IdentityFailed: the resolver failed, panicked, or returned a Trust the
+	// message's claims do not support (Err).
+	IdentityFailed
+)
+```
+
+#### func (IdentityResult) String
+
+```go
+func (r IdentityResult) String() string
+```
+
+String returns "unresolved", "resolved" or "failed".
+
 ### type Logger
 
 ```go
@@ -171,6 +248,11 @@ type NodeEvent struct {
 	Reason RebirthReason
 	// Err is the error of the event, nil where it has none.
 	Err error
+	// Publisher is the identity of the publisher that the NodeRequest of a
+	// decision had (EventNodeAllowed, EventNodeRefused,
+	// EventNodeDecisionFailed, EventNodeDecisionEnded); unresolved for the
+	// other kinds, for which the runtime resolves no identity.
+	Publisher PublisherIdentity
 }
 ```
 
@@ -264,6 +346,13 @@ type NodeRequest struct {
 	// Metrics are copies of the metrics of an NBIRTH, nil for any other
 	// message.
 	Metrics []*pb.Payload_Metric
+	// Publisher is the resolved identity of the publisher of the message,
+	// next to the IDs its topic claims: resolved once the payload decoded,
+	// before the decision. It is IdentityUnresolved with a transport that
+	// cannot tell (mqtt.IdentitySubscriber), and never stands for an
+	// authenticated publisher then. To require an identity, return the
+	// error of Publisher.Require.
+	Publisher PublisherIdentity
 }
 ```
 
@@ -273,6 +362,39 @@ NodeRequest describes the message for which a NodeAuthorizer is asked:
   - a message of an edge node the runtime does not track (no NBIRTH admitted, or forgotten after a refusal): NDEATH, DBIRTH, DDEATH, NDATA or DDATA, before the runtime keeps anything of it or requests a rebirth from it. Allowed, the message is handled as Sparkplug says for an unknown edge node: held for its NBIRTH, and a rebirth requested. Refused, it is discarded, and nothing is kept or sent.
 
 Sparkplug has no message that refuses an edge node: a refusal is not sent, and the edge node goes on publishing. Bound what an edge node may publish with the broker's access control.
+
+### type PublisherIdentity
+
+```go
+type PublisherIdentity struct {
+	// Result is the result of the resolution. Identity and Source are set
+	// only when it is IdentityResolved, Err only when it is IdentityFailed.
+	Result IdentityResult
+	// Identity is the resolver's answer.
+	Identity Identity
+	// Source is the kind of claim Identity.Trust rests on: SourceTopic for
+	// TrustClaimed, SourceUserProperty for TrustUnverifiedClaim and
+	// TrustBrokerAttested; zero for TrustNone and TrustVerified, which rest
+	// on no claim of the message.
+	Source ClaimSource
+	// Err is why the resolution failed.
+	Err error
+}
+```
+
+PublisherIdentity is the resolved identity of the publisher of a message, next to the IDs its topic claims, at the decision points of the runtimes: edge.Command, edge.CommandReport, edge.HostStateReport, NodeRequest and the decision events of NodeEvent. A transport that implements mqtt.IdentitySubscriber resolves it when the runtime asks, after the runtime validated the topic and the payload and before it asks the decision; any other transport leaves it unresolved. It is comparable.
+
+#### func (PublisherIdentity) Require
+
+```go
+func (p PublisherIdentity) Require(accept ...Trust) error
+```
+
+Require returns nil when the publisher's identity is resolved with one of the Trust levels accept, and an error that wraps ErrIdentityRequired otherwise: unresolved, failed (wrapping Err too), or resolved with another Trust. TrustNone is never accepted. A decision that requires an identity returns this error to refuse:
+
+	AuthorizeCommand: func(_ context.Context, cmd edge.Command) error {
+		return cmd.Publisher.Require(sparkplugb.TrustBrokerAttested)
+	}
 
 ### type RebirthReason
 
@@ -370,3 +492,47 @@ type SessionDropMetrics interface {
 ```
 
 SessionDropMetrics is implemented by the Metrics of a host or application that counts the data messages and births it drops as belonging to a session that has ended: those published before the current NBIRTH and out of sequence, which are always dropped, and those the SessionChecks drop. OnSessionDrop is called with the edge node and the message type (NDATA, DDATA, DBIRTH or DDEATH), with none of the runtime's locks held.
+
+### type Trust
+
+```go
+type Trust uint8
+```
+
+Trust says on whose authority a piece of identity rests. Sparkplug B authenticates no publisher, and MQTT 3.1.1 tells a subscriber nothing about one. MQTT 5 gives a subscriber no end-to-end authentication either: the broker forwards the User Properties of a PUBLISH unchanged (MQTT 5.0, 3.3.2.3.7), and nothing in a message proves who wrote it. The levels are distinct kinds, not a scale that a resolver may climb: a policy names the ones it accepts (PublisherIdentity.Require).
+
+It is the identity model of the MQTT 5 transport (module mqtt5), which classifies the claims of a message with it and checks the Trust its application's resolver returns against them.
+
+```go
+const (
+	// TrustNone is the zero value: no identity, or an identity that could
+	// not be resolved.
+	TrustNone Trust = iota
+	// TrustClaimed is the logical identity of the Sparkplug topic: the
+	// Group, Edge Node and Device IDs, or the host ID of a STATE topic.
+	// The publisher chose them; the broker's ACLs may limit who can publish
+	// on a topic, which a subscriber cannot see.
+	TrustClaimed
+	// TrustUnverifiedClaim is an MQTT 5 User Property supplied by the
+	// publisher. Any client allowed to publish can set any User Property,
+	// with any key.
+	TrustUnverifiedClaim
+	// TrustBrokerAttested is an MQTT 5 User Property the broker sets, under
+	// a contract the application configured: the assertion of a trusted
+	// intermediary, as far as the broker's configuration holds it, which a
+	// subscriber cannot check.
+	TrustBrokerAttested
+	// TrustVerified is an identity proven by a separately defined mechanism,
+	// such as a payload signature. No such mechanism exists for Sparkplug B
+	// 3.0.0 today: the MQTT 5 transport never assigns it.
+	TrustVerified
+)
+```
+
+#### func (Trust) String
+
+```go
+func (t Trust) String() string
+```
+
+String returns "none", "claimed", "unverified-claim", "broker-attested" or "verified".

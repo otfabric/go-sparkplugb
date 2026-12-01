@@ -49,6 +49,24 @@ func (o ConnectOpts) Format(f fmt.State, verb rune)
 
 Format prints the ConnectOpts with the Password, when set, as "\[redacted]", for every verb of package fmt.
 
+### type IdentityHandler
+
+```go
+type IdentityHandler func(topic string, payload []byte, resolve ResolveFunc)
+```
+
+IdentityHandler is a MessageHandler that may ask for the identity of the publisher of each message, through resolve. The payload is the handler's, as for a MessageHandler.
+
+### type IdentitySubscriber
+
+```go
+type IdentitySubscriber interface {
+	SubscribeIdentity(ctx context.Context, topic string, qos byte, handler IdentityHandler) error
+}
+```
+
+IdentitySubscriber is an optional capability of a Transport that can tell who published a message, such as an MQTT 5 transport with a resolver of the application. The runtimes subscribe with SubscribeIdentity when their transport implements it, and with Subscribe otherwise, which leaves the publisher of every message sparkplugb.IdentityUnresolved. The subscription behaves as one of Subscribe in every other respect.
+
 ### type MessageHandler
 
 ```go
@@ -115,6 +133,14 @@ func (t *PahoTransport) Publish(ctx context.Context, topic string, qos byte, ret
 ```go
 func (t *PahoTransport) Subscribe(ctx context.Context, topic string, qos byte, handler MessageHandler) error
 ```
+
+### type ResolveFunc
+
+```go
+type ResolveFunc func() sparkplugb.PublisherIdentity
+```
+
+ResolveFunc resolves the publisher of the message it came with. The runtimes call it on the handler's goroutine before the handler returns, at most once per message, and only for a message they decide on, once its topic and payload are valid; they never call it for the others. It must return; a transport recovers a panic of its resolver and reports it as sparkplugb.IdentityFailed.
 
 ### type Transport
 

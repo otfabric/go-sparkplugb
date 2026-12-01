@@ -12,6 +12,7 @@ import (
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
+	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
@@ -469,8 +470,8 @@ func (n *Node) use(gen uint64, f func() error) error {
 }
 
 // subscribe is a Subscribe of connection gen to t at QoS 1.
-func (n *Node) subscribe(ctx context.Context, gen uint64, t string, h mqtt.MessageHandler) error {
-	return n.use(gen, func() error { return n.transport.Subscribe(ctx, t, 1, h) })
+func (n *Node) subscribe(ctx context.Context, gen uint64, t string, h mqtt.IdentityHandler) error {
+	return n.use(gen, func() error { return ident.Subscribe(ctx, n.transport, t, 1, h) })
 }
 
 // connectFailed ends a Connect of connection gen whose transport did not
@@ -1239,38 +1240,38 @@ func (n *Node) unpublished(mt topic.MessageType, p *pb.Payload) {
 	n.mu.Unlock()
 }
 
-func (n *Node) makeHandler(connGen uint64) mqtt.MessageHandler {
-	return func(topicStr string, data []byte) {
+func (n *Node) makeHandler(connGen uint64) mqtt.IdentityHandler {
+	return func(topicStr string, data []byte, resolve mqtt.ResolveFunc) {
 		n.mu.Lock()
 		if n.gen != connGen {
 			n.mu.Unlock()
 			return
 		}
 		n.mu.Unlock()
-		n.guard(connGen, func() { n.handleMessage(connGen, topicStr, data) })
+		n.guard(connGen, func() { n.handleMessage(connGen, topicStr, data, resolve) })
 	}
 }
 
-func (n *Node) makeStateHandler(connGen uint64) mqtt.MessageHandler {
-	return func(_ string, data []byte) {
+func (n *Node) makeStateHandler(connGen uint64) mqtt.IdentityHandler {
+	return func(_ string, data []byte, resolve mqtt.ResolveFunc) {
 		n.mu.Lock()
 		if n.gen != connGen {
 			n.mu.Unlock()
 			return
 		}
 		n.mu.Unlock()
-		n.guard(connGen, func() { n.handleState(connGen, data) })
+		n.guard(connGen, func() { n.handleState(connGen, data, resolve) })
 	}
 }
 
-func (n *Node) handleMessage(connGen uint64, topicStr string, data []byte) {
+func (n *Node) handleMessage(connGen uint64, topicStr string, data []byte, resolve mqtt.ResolveFunc) {
 	t, err := topic.Parse(topicStr)
 	if err != nil {
 		n.cfg.Logger.Warnf("ignoring unparseable topic %q: %v", topicStr, err)
 		return
 	}
 	if t.Type == topic.NCMD || t.Type == topic.DCMD {
-		n.handleCommand(connGen, t, data)
+		n.handleCommand(connGen, t, data, resolve)
 	}
 }
 

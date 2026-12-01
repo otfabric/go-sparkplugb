@@ -10,6 +10,8 @@ import (
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/ident"
+	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	pb "github.com/otfabric/go-sparkplugb/proto"
 	"github.com/otfabric/go-sparkplugb/topic"
@@ -31,8 +33,10 @@ import (
 // broker's access control comes before both. The broker authenticates the
 // clients and decides who may publish to the node's NCMD and DCMD topics; it
 // cannot see the metrics of a payload, which this decision can. MQTT 3.1.1
-// tells a subscriber nothing about who published a message, so a Command
-// carries no identity of its sender.
+// tells a subscriber nothing about who published a message; a transport that
+// can tell (mqtt.IdentitySubscriber) resolves the publisher into
+// Command.Publisher, which is unresolved otherwise. To require an identity,
+// return the error of Command.Publisher.Require.
 //
 // It grants one command: what the handler does with it, and the rebirth.
 //
@@ -70,6 +74,12 @@ type Command struct {
 	// Metrics are the metrics of the command, in order, the Rebirth one
 	// included.
 	Metrics []CommandMetric
+	// Publisher is the resolved identity of the publisher of the command,
+	// next to the claimed DeviceID of its topic: resolved once the payload
+	// decoded, before the decision. It is sparkplugb.IdentityUnresolved
+	// with a transport that cannot tell (mqtt.IdentitySubscriber), and never
+	// stands for an authenticated publisher then.
+	Publisher sparkplugb.PublisherIdentity
 }
 
 // CommandMetric is a metric of a Command.
@@ -153,6 +163,12 @@ type CommandReport struct {
 	RebirthStarted bool
 	Outcome        CommandOutcome
 	Err            error
+	// Publisher is the identity the node resolved for the publisher of the
+	// command, as Command.Publisher has it, also without a decision; it is
+	// unresolved for a command that did not decode or arrived after its
+	// session ended (CommandMalformed, CommandIgnored), which the node does
+	// not resolve.
+	Publisher sparkplugb.PublisherIdentity
 }
 
 // HostStateOutcome is what the node did with a STATE of its primary host,
@@ -193,6 +209,12 @@ type HostStateReport struct {
 	Timestamp  int64
 	Outcome    HostStateOutcome
 	Err        error
+	// Publisher is the resolved identity of the publisher of the STATE,
+	// resolved once its payload decoded, before the node acted on it;
+	// unresolved for a malformed STATE, or with a transport that cannot tell
+	// (mqtt.IdentitySubscriber). The node acts on a STATE whatever its
+	// publisher: Sparkplug gives it no choice.
+	Publisher sparkplugb.PublisherIdentity
 }
 
 // commandStage is how far a command got, for the report of one that a
@@ -200,13 +222,14 @@ type HostStateReport struct {
 type commandStage uint8
 
 const (
-	stageDeciding commandStage = iota
+	stageResolving commandStage = iota
+	stageDeciding
 	stageHandling
 )
 
 // handleCommand handles an NCMD or DCMD that arrived on connection connGen,
 // and reports it to Config.OnCommand.
-func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte) {
+func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve mqtt.ResolveFunc) {
 	n.mu.Lock()
 	n.commands++
 	rep := CommandReport{ID: n.commands, Connection: connGen, Type: t.Type, DeviceID: t.DeviceID}
@@ -232,7 +255,7 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte) {
 		return
 	}
 
-	stage := stageDeciding
+	stage := stageResolving
 	returned := false
 	defer func() {
 		if returned {
@@ -241,6 +264,9 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte) {
 		// A callback ended this goroutine (runtime.Goexit).
 		name := "Config.AuthorizeCommand"
 		rep.Outcome = CommandDecisionFailed
+		if stage == stageResolving {
+			name = "mqtt.ResolveFunc"
+		}
 		if stage == stageHandling {
 			name, rep.Outcome = "Config.OnNodeCmd", CommandHandlerFailed
 			if t.Type == topic.DCMD {
@@ -265,6 +291,9 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte) {
 		n.mu.Unlock()
 	}
 
+	// Receive, validate (the payload decoded), resolve, authorize, dispatch.
+	rep.Publisher = ident.Resolve(n.cfg.Logger, resolve)
+	stage = stageDeciding
 	if n.cfg.AuthorizeCommand != nil && !n.authorize(connGen, t, p, &rep) {
 		returned = true
 		n.reportCommand(rep)
@@ -338,6 +367,7 @@ func (n *Node) describe(connGen uint64, t topic.Topic, p *pb.Payload, rep *Comma
 		DeviceID:   t.DeviceID,
 		Rebirth:    rep.Rebirth,
 		Metrics:    make([]CommandMetric, 0, len(p.Metrics)),
+		Publisher:  rep.Publisher,
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -384,7 +414,7 @@ type statePayload struct {
 
 // handleState handles a STATE of the primary host that arrived on connection
 // connGen, and reports it to Config.OnHostState.
-func (n *Node) handleState(connGen uint64, data []byte) {
+func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc) {
 	rep := HostStateReport{Connection: connGen}
 	var sp statePayload
 	if err := json.Unmarshal(data, &sp); err != nil {
@@ -394,6 +424,7 @@ func (n *Node) handleState(connGen uint64, data []byte) {
 		return
 	}
 	rep.Online, rep.Timestamp = sp.Online, sp.Timestamp
+	rep.Publisher = ident.Resolve(n.cfg.Logger, resolve)
 
 	n.mu.Lock()
 	switch {

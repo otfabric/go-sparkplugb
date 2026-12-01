@@ -43,12 +43,14 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
 - No decision point for the STATE of the primary host, which Sparkplug
   requires an edge node to act on, nor per data message of an admitted edge
   node; none for the commands the application sends itself.
-- No identity of a publisher: MQTT 3.1.1 tells a subscriber neither the client
-  nor the login that published a message, so the IDs of a topic are claimed.
-  Over MQTT 5 (module `mqtt5`) a message's User Properties are reported with a
-  trust classification, and an application resolves an identity from them
-  ([MQTT 5](#mqtt-5)); the decision points of `edge`, `host` and `app` still
-  see the claimed IDs of the topic only.
+- No identity of a publisher over MQTT 3.1.1, which tells a subscriber neither
+  the client nor the login that published a message: the IDs of a topic are
+  claimed, and `PublisherIdentity` is `IdentityUnresolved`. The decision points
+  see a resolved identity only through a transport that implements
+  `mqtt.IdentitySubscriber`; this module's `PahoTransport` does not, and the
+  `mqtt5` module does not yet ([MQTT 5](#mqtt-5)). The runtimes resolve only for
+  their decisions (and every command and STATE of an edge node): the messages
+  of an admitted edge node's session carry no identity.
 - No refusal on the wire: Sparkplug acknowledges neither a command nor a
   birth. A refused command, or a refused edge node, learns nothing.
 - A decision refuses a command or a message whole: Sparkplug has no partial
@@ -92,7 +94,9 @@ MQTT 5.0. What it does not do:
   topic aliases, no Maximum Packet Size of its own toward the broker.
 - The runtimes do not see the metadata: an application reads it in
   `mqtt5.Transport.OnMessage`, which runs just before the runtime's handler for the
-  same message.
+  same message. Its release that implements `mqtt.IdentitySubscriber` hands
+  the resolved identity to the decision points; until then they see
+  `IdentityUnresolved`.
 
 ## Verification
 

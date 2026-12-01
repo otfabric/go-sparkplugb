@@ -18,6 +18,7 @@ import (
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
+	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
@@ -320,7 +321,7 @@ func (a *Application) Connect(ctx context.Context) error {
 		return a.abortConnect(ctx, gen, errConnectEnded)
 	}
 
-	if err := a.use(gen, func() error { return a.transport.Subscribe(ctx, topic.Namespace+"/#", 0, a.makeHandler(gen)) }); err != nil {
+	if err := a.use(gen, func() error { return ident.Subscribe(ctx, a.transport, topic.Namespace+"/#", 0, a.makeHandler(gen)) }); err != nil {
 		return a.abortConnect(ctx, gen, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
 	}
 
@@ -694,14 +695,14 @@ func (a *Application) notify() {
 	})
 }
 
-func (a *Application) handleMessage(gen uint64, topicStr string, data []byte) {
+func (a *Application) handleMessage(gen uint64, topicStr string, data []byte, resolve mqtt.ResolveFunc) {
 	t, err := topic.Parse(topicStr)
 	if err != nil {
 		a.event(sparkplugb.NodeEvent{Kind: sparkplugb.EventMalformed, Err: err})
 		return
 	}
 	callback.Run(a.cfg.Logger, "Metrics.OnMessage", func() { a.cfg.Metrics.OnMessage(t.Type.String()) })
-	if a.cfg.AuthorizeNode != nil && !a.admits(gen, t, data) {
+	if a.cfg.AuthorizeNode != nil && !a.admits(gen, t, data, resolve) {
 		return
 	}
 

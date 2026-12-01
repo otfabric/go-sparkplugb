@@ -9,6 +9,7 @@ import (
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	"github.com/otfabric/go-sparkplugb/topic"
@@ -20,8 +21,8 @@ import (
 // delivers the messages of a connection on one goroutine), and the runtime
 // would stay connected without receiving: it ends that connection instead,
 // and the application sees it Disconnected.
-func (a *App) makeHandler(gen uint64) mqtt.MessageHandler {
-	return func(topicStr string, data []byte) {
+func (a *App) makeHandler(gen uint64) mqtt.IdentityHandler {
+	return func(topicStr string, data []byte, resolve mqtt.ResolveFunc) {
 		a.mu.RLock()
 		stale := a.gen != gen
 		a.mu.RUnlock()
@@ -31,7 +32,7 @@ func (a *App) makeHandler(gen uint64) mqtt.MessageHandler {
 			return
 		}
 		callback.Exits(func() {
-			a.handleMessage(gen, topicStr, data)
+			a.handleMessage(gen, topicStr, data, resolve)
 			a.deliverEvents()
 		}, func() { a.callbackExited(gen) })
 	}
@@ -101,7 +102,11 @@ func (a *App) eventErr(k sparkplugb.NodeEventKind, t topic.Topic, err error) {
 // not track (see sparkplugb.NodeRequest). The messages of a tracked edge
 // node, and those that are not of an edge node, are not asked about. A
 // refused NBIRTH of a tracked edge node makes the runtime forget it.
-func (a *App) admits(gen uint64, t topic.Topic, data []byte) bool {
+//
+// In order: the message was received, its topic parsed and its payload
+// decoded; then the publisher is resolved (resolve), the decision asked, and
+// the message dispatched or dropped, with the event of the decision.
+func (a *App) admits(gen uint64, t topic.Topic, data []byte, resolve mqtt.ResolveFunc) bool {
 	switch t.Type {
 	case topic.NBIRTH, topic.NDEATH, topic.DBIRTH, topic.DDEATH, topic.NDATA, topic.DDATA:
 	default:
@@ -139,12 +144,16 @@ func (a *App) admits(gen uint64, t topic.Topic, data []byte) bool {
 	}
 
 	returned := false
+	stage := "mqtt.ResolveFunc"
 	defer func() {
-		if !returned { // the decision called runtime.Goexit
-			e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fmt.Errorf("sparkplugb: Config.AuthorizeNode: %w", sparkplugb.ErrCallbackExited)
+		if !returned { // the resolver or the decision called runtime.Goexit
+			e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fmt.Errorf("sparkplugb: %s: %w", stage, sparkplugb.ErrCallbackExited)
 			a.refused(t, tracked, e)
 		}
 	}()
+	req.Publisher = ident.Resolve(a.cfg.Logger, resolve)
+	e.Publisher = req.Publisher
+	stage = "Config.AuthorizeNode"
 	var decided error
 	fail := callback.Try("Config.AuthorizeNode", func() { decided = a.cfg.AuthorizeNode(ctx, req) })
 	returned = true
