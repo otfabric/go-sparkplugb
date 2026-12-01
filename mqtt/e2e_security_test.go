@@ -34,6 +34,25 @@ type pushBroker struct {
 	mu        sync.Mutex
 	conn      net.Conn
 	published []string
+	held      chan struct{} // while set, a PUBLISH whose topic has holdPart waits for it to close
+	holdPart  string
+	ended     int // DISCONNECTs received
+}
+
+// hold makes the broker wait, before it records a PUBLISH whose topic
+// contains part, until the returned function is called.
+func (b *pushBroker) hold(part string) (release func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.held, b.holdPart = make(chan struct{}), part
+	ch := b.held
+	return sync.OnceFunc(func() { close(ch) })
+}
+
+func (b *pushBroker) disconnects() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ended
 }
 
 func startPushBroker(t *testing.T) *pushBroker {
@@ -84,6 +103,11 @@ func (b *pushBroker) serve(c net.Conn) {
 		case 3: // PUBLISH
 			n := int(binary.BigEndian.Uint16(body))
 			b.mu.Lock()
+			if held := b.held; held != nil && strings.Contains(string(body[2:2+n]), b.holdPart) {
+				b.mu.Unlock()
+				<-held
+				b.mu.Lock()
+			}
 			b.published = append(b.published, string(body[2:2+n]))
 			b.mu.Unlock()
 			if first&0x06 != 0 {
@@ -96,6 +120,9 @@ func (b *pushBroker) serve(c net.Conn) {
 		case 12: // PINGREQ
 			reply = []byte{0xd0, 0}
 		case 14: // DISCONNECT
+			b.mu.Lock()
+			b.ended++
+			b.mu.Unlock()
 			return
 		}
 		if reply != nil {
@@ -217,6 +244,11 @@ func TestE2E_edgeAuthorizeCommand(t *testing.T) {
 // TestE2E_edgeGoexitEndsConnection: over Paho, whose delivery a Goexit in
 // a handler ends, the node ends that connection with its NDEATH instead of
 // staying online deaf, and on its next connection receives commands again.
+//
+// The node is Disconnected before its NDEATH goes out, on a goroutine of the
+// node: the broker holds the NDEATH until the test has seen the state, so
+// every run takes the order that made the test flaky when it counted the
+// NDEATHs right after the state.
 func TestE2E_edgeGoexitEndsConnection(t *testing.T) {
 	b := startPushBroker(t)
 	var calls atomic.Int32
@@ -238,12 +270,17 @@ func TestE2E_edgeGoexitEndsConnection(t *testing.T) {
 	defer n.Close(ctx)
 	b.waitSubs(t, 2)
 	_ = n.PublishBirth(ctx, nil)
+	release := b.hold("/NDEATH/")
+	defer release()
 	sp, _ := payload.NewMetric("setpoint", pb.DataType_Int32, int32(1))
 	b.push(t, "spBv1.0/g/NCMD/n", encodeCmd(t, sp))
 	waitUntil(t, "disconnected", func() bool { return n.State() == edge.Disconnected })
-	if b.count("/NDEATH/") != 1 {
-		t.Errorf("%d NDEATHs, want 1", b.count("/NDEATH/"))
-	}
+	release()
+	// The NDEATH, then the DISCONNECT, before the node connects again: a
+	// Connect before the transport's Disconnect would have that Disconnect
+	// end the new connection.
+	waitUntil(t, "the NDEATH", func() bool { return b.count("/NDEATH/") == 1 })
+	waitUntil(t, "the DISCONNECT", func() bool { return b.disconnects() == 1 })
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
