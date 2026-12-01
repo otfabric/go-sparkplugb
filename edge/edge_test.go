@@ -26,7 +26,20 @@ type mockTransport struct {
 	handlers    map[string]mqtt.MessageHandler
 	connectOpts mqtt.ConnectOpts
 	connectErr  error
-	failTopic   string // Publish to a topic containing it fails
+	failTopic   string        // Publish to a topic containing it fails
+	holdTopic   string        // Publish to a topic containing it waits for release
+	release     chan struct{} // closed to let the held publishes go on
+}
+
+// hold makes a Publish to a topic containing part wait until the returned
+// function is called, so that a test can observe the node before the
+// message reaches the transport.
+func (m *mockTransport) hold(part string) (release func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.holdTopic, m.release = part, make(chan struct{})
+	ch := m.release
+	return sync.OnceFunc(func() { close(ch) })
 }
 
 type publishedMsg struct {
@@ -58,6 +71,12 @@ func (m *mockTransport) Connect(_ context.Context, opts mqtt.ConnectOpts) error 
 
 func (m *mockTransport) Publish(_ context.Context, t string, qos byte, retained bool, p []byte) error {
 	m.mu.Lock()
+	if m.holdTopic != "" && strings.Contains(t, m.holdTopic) {
+		ch := m.release
+		m.mu.Unlock()
+		<-ch
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 	if !m.connected {
 		return errors.New("not connected")

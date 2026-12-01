@@ -467,6 +467,11 @@ func TestCommandWithoutHandlers(t *testing.T) {
 // TestHandlerGoexit: a handler, a Metrics method or an observation that
 // calls runtime.Goexit on the transport's goroutine ends the connection with
 // its NDEATH; the command is reported, and the node connects again.
+//
+// The node is Disconnected before the NDEATH reaches the transport, which
+// happens on a goroutine of the node: the transport holds the NDEATH until
+// the test has seen the state, so every run takes the order that made the
+// test flaky when it checked for the NDEATH right after the state.
 func TestHandlerGoexit(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -485,6 +490,8 @@ func TestHandlerGoexit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newCmdRig(t, nil, tc.edit)
+			release := r.tr.hold("/NDEATH/")
+			defer release()
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -496,9 +503,12 @@ func TestHandlerGoexit(t *testing.T) {
 			}()
 			<-done
 			waitState(t, r.n, Disconnected)
-			if !publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") {
-				t.Error("no NDEATH")
-			}
+			release()
+			// The NDEATH, then the end of the connection, before the node
+			// connects again: a Connect before the transport's Disconnect
+			// would have that Disconnect end the new connection.
+			eventually(t, "the NDEATH", func() bool { return publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") })
+			eventually(t, "the end of the connection", func() bool { return !r.tr.isConnected() })
 			_, reports, _ := r.snapshot()
 			if tc.calls && (len(reports) != 1 || reports[0].Outcome != tc.want) {
 				t.Errorf("reports %+v, want %s", reports, tc.want)
