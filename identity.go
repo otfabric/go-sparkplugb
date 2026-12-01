@@ -10,33 +10,38 @@ import (
 
 // Trust says on whose authority a piece of identity rests. Sparkplug B
 // authenticates no publisher, and MQTT 3.1.1 tells a subscriber nothing about
-// one; MQTT 5 carries User Properties, which are the publisher's word unless
-// the broker is configured to set them. The values are ordered by how much a
-// subscriber can rely on them, from TrustNone to TrustVerified.
+// one. MQTT 5 gives a subscriber no end-to-end authentication either: the
+// broker forwards the User Properties of a PUBLISH unchanged (MQTT 5.0,
+// 3.3.2.3.7), and nothing in a message proves who wrote it. The levels are
+// distinct kinds, not a scale that a resolver may climb: a policy names the
+// ones it accepts (PublisherIdentity.Require).
 //
-// Module mqtt5 classifies the claims of a message with this type and checks
-// the Trust its application's resolver returns against them.
+// It is the identity model of the MQTT 5 transport (module mqtt5), which
+// classifies the claims of a message with it and checks the Trust its
+// application's resolver returns against them.
 type Trust uint8
 
 const (
 	// TrustNone is the zero value: no identity, or an identity that could
-	// not be established.
+	// not be resolved.
 	TrustNone Trust = iota
 	// TrustClaimed is the logical identity of the Sparkplug topic: the
-	// group, edge node, device or host ID the publisher wrote. Which client
-	// may publish under which IDs is the broker's access control.
+	// Group, Edge Node and Device IDs, or the host ID of a STATE topic.
+	// The publisher chose them; the broker's ACLs may limit who can publish
+	// on a topic, which a subscriber cannot see.
 	TrustClaimed
 	// TrustUnverifiedClaim is an MQTT 5 User Property supplied by the
-	// publisher. Any client can send any key and value, and brokers forward
-	// them unchanged (MQTT 5.0, 3.3.2.3.7).
+	// publisher. Any client allowed to publish can set any User Property,
+	// with any key.
 	TrustUnverifiedClaim
 	// TrustBrokerAttested is an MQTT 5 User Property the broker sets, under
-	// a contract the application configured, after removing any of the same
-	// key the publisher sent. It is as good as the broker's configuration.
+	// a contract the application configured: the assertion of a trusted
+	// intermediary, as far as the broker's configuration holds it, which a
+	// subscriber cannot check.
 	TrustBrokerAttested
-	// TrustVerified is an identity proven by a separately defined
-	// mechanism, such as a payload signature. Neither Sparkplug B 3.0 nor
-	// this module defines one.
+	// TrustVerified is an identity proven by a separately defined mechanism,
+	// such as a payload signature. No such mechanism exists for Sparkplug B
+	// 3.0.0 today: the MQTT 5 transport never assigns it.
 	TrustVerified
 )
 
