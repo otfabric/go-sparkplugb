@@ -22,6 +22,14 @@ import (
 // and the application sees it Disconnected.
 func (a *App) makeHandler(gen uint64) mqtt.MessageHandler {
 	return func(topicStr string, data []byte) {
+		a.mu.RLock()
+		stale := a.gen != gen
+		a.mu.RUnlock()
+		if stale {
+			// A message delivered late on a connection that a later one
+			// replaced: that one receives what the broker has now.
+			return
+		}
 		callback.Exits(func() {
 			a.handleMessage(gen, topicStr, data)
 			a.deliverEvents()

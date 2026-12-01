@@ -16,6 +16,7 @@ import (
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/generation"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
@@ -36,6 +37,10 @@ var (
 // it matches ErrClosed, and ErrNotConnected, which they return while the
 // host is open and not connected.
 var errClosedNotConnected = fmt.Errorf("%w: %w", ErrClosed, ErrNotConnected)
+
+// errConnectEnded is the error of a Connect whose connection ended before it
+// was set up: Disconnect, a lost connection, or a later Connect.
+var errConnectEnded = fmt.Errorf("sparkplugb: connect: connection ended: %w", mqtt.ErrConnectionLost)
 
 type State uint8
 
@@ -213,7 +218,12 @@ type App struct {
 
 	// gen numbers the connections; connCtx ends with the connection of gen
 	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
+	// The goroutines, callbacks and cleanups of a connection act only while
+	// it is current, and gens has its work on the transport, so that the
+	// next connection takes the transport only once that work is done
+	// (WaitDisconnected).
 	gen     uint64
+	gens    generation.Tracker
 	connCtx context.Context
 	connEnd context.CancelFunc
 	events  callback.Queue[sparkplugb.NodeEvent] // facts not yet delivered (deliverEvents)
@@ -280,6 +290,13 @@ func (a *App) Connect(ctx context.Context) error {
 	a.notify()
 	handler := a.makeHandler(gen)
 
+	// The connections before this one let go of the transport first: the
+	// STATE death and the Disconnect of one that ended. Otherwise that
+	// Disconnect would end this connection.
+	if err := a.gens.WaitBefore(ctx, gen); err != nil {
+		return a.connectFailed(gen, fmt.Errorf("sparkplugb: host connect: %w", err))
+	}
+
 	ts := time.Now().UnixMilli()
 	willPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: ts})
 	stateTopic := topic.ForState(a.cfg.HostID)
@@ -289,7 +306,7 @@ func (a *App) Connect(ctx context.Context) error {
 		brokerURL = a.cfg.ServerURLs[0]
 	}
 
-	err := a.transport.Connect(ctx, mqtt.ConnectOpts{
+	opts := mqtt.ConnectOpts{
 		BrokerURL:    brokerURL,
 		ClientID:     a.cfg.ClientID,
 		CleanSession: true,
@@ -300,57 +317,48 @@ func (a *App) Connect(ctx context.Context) error {
 		Username:     a.cfg.Username,
 		Password:     a.cfg.Password,
 
-		OnConnectionLost: a.onConnectionLost,
-	})
-	if err != nil {
-		a.mu.Lock()
-		closed := a.closed
-		if !closed {
-			a.setState(Disconnected)
-		}
-		a.mu.Unlock()
-		a.notify()
-		if closed {
-			return ErrClosed
-		}
-		return fmt.Errorf("sparkplugb: host connect: %w", err)
+		OnConnectionLost: a.makeConnLostHandler(gen),
 	}
-	if a.isClosed() {
-		return a.abortConnect(ctx, false, ErrClosed)
+	if err := a.use(gen, func() error { return a.transport.Connect(ctx, opts) }); err != nil {
+		return a.connectFailed(gen, fmt.Errorf("sparkplugb: host connect: %w", err))
+	}
+	if a.connEnded(gen) {
+		return a.abortConnect(ctx, gen, false, errConnectEnded)
 	}
 
-	if err := a.transport.Subscribe(ctx, stateTopic, 1, handler); err != nil {
-		return a.abortConnect(ctx, false, fmt.Errorf("sparkplugb: subscribe STATE: %w", err))
+	if err := a.use(gen, func() error { return a.transport.Subscribe(ctx, stateTopic, 1, handler) }); err != nil {
+		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: subscribe STATE: %w", err))
 	}
-	if a.isClosed() {
-		return a.abortConnect(ctx, false, ErrClosed)
+	if a.connEnded(gen) {
+		return a.abortConnect(ctx, gen, false, errConnectEnded)
 	}
 
-	if err := a.transport.Subscribe(ctx, topic.Namespace+"/#", 1, handler); err != nil {
-		return a.abortConnect(ctx, false, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
+	if err := a.use(gen, func() error { return a.transport.Subscribe(ctx, topic.Namespace+"/#", 1, handler) }); err != nil {
+		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
 	}
 
 	a.stateMu.Lock()
-	if a.isClosed() {
+	if a.connEnded(gen) {
 		a.stateMu.Unlock()
-		return a.abortConnect(ctx, false, ErrClosed)
+		return a.abortConnect(ctx, gen, false, errConnectEnded)
 	}
 	birthPayload, _ := json.Marshal(statePayload{Online: true, Timestamp: ts})
-	if err := a.transport.Publish(ctx, stateTopic, 1, true, birthPayload); err != nil {
-		err = a.abortConnect(ctx, true, fmt.Errorf("sparkplugb: publish STATE birth: %w", err))
-		a.stateMu.Unlock()
-		a.notify()
-		return err
-	}
-	if a.isClosed() {
-		// Close came while the birth was on its way: its Disconnect waits
-		// for stateMu, so the death goes out here, after the birth.
-		err := a.abortConnect(ctx, true, ErrClosed)
+	if err := a.use(gen, func() error { return a.transport.Publish(ctx, stateTopic, 1, true, birthPayload) }); err != nil {
+		err = a.abortConnect(ctx, gen, true, fmt.Errorf("sparkplugb: publish STATE birth: %w", err))
 		a.stateMu.Unlock()
 		a.notify()
 		return err
 	}
 	a.mu.Lock()
+	if a.connEndedLocked(gen) {
+		a.mu.Unlock()
+		// Close or Disconnect came while the birth was on its way: they
+		// wait for stateMu, so the death goes out here, after the birth.
+		err := a.abortConnect(ctx, gen, true, errConnectEnded)
+		a.stateMu.Unlock()
+		a.notify()
+		return err
+	}
 	a.setState(Connected)
 	a.mu.Unlock()
 	a.stateMu.Unlock()
@@ -359,35 +367,87 @@ func (a *App) Connect(ctx context.Context) error {
 	return nil
 }
 
-// isClosed reports whether Close was called.
-func (a *App) isClosed() bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.closed
+// use runs f, work of connection gen on the transport, recorded for the
+// connections after it (WaitBefore).
+func (a *App) use(gen uint64, f func() error) error {
+	w := a.gens.Begin(gen)
+	defer w.End()
+	return f()
 }
 
-// abortConnect ends a connection on which the session could not be set up,
-// or that Close ended meanwhile, and returns err. Left up, the connection
-// kept its will armed and the host in Connecting, and the next Connect
-// opened a second one beside it. A DISCONNECT discards the will, so when the
-// STATE birth may have reached the broker (birthSent) the STATE death is
-// published first: edge nodes would otherwise keep the host's retained STATE
-// online. When birthSent the caller holds stateMu, and delivers the
-// transitions (notify) once it has released it.
-func (a *App) abortConnect(ctx context.Context, birthSent bool, err error) error {
+// connectFailed ends a Connect of connection gen whose transport did not
+// connect, and returns err, or ErrClosed after Close. The state goes back to
+// Disconnected, unless Close, Disconnect or a later Connect has the host.
+func (a *App) connectFailed(gen uint64, err error) error {
 	a.mu.Lock()
-	if a.state != Closed {
+	closed := a.closed
+	if !closed && a.gen == gen {
 		a.setState(Disconnected)
 	}
-	a.stopTimers()
+	a.mu.Unlock()
+	a.notify()
+	if closed {
+		return ErrClosed
+	}
+	return err
+}
+
+// connEnded reports whether the Connect of connection gen must stop: Close was
+// called, or the connection ended (Disconnect, a lost connection, a later
+// Connect).
+func (a *App) connEnded(gen uint64) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.connEndedLocked(gen)
+}
+
+// connEndedLocked is connEnded, called with a.mu held.
+func (a *App) connEndedLocked(gen uint64) bool {
+	return a.closed || a.gen != gen || a.state == Disconnected || a.state == Closed
+}
+
+// abortConnect ends connection gen, on which the session could not be set
+// up, or that Close or Disconnect ended meanwhile, and returns err, or
+// ErrClosed after Close. Left up, the connection kept its will armed and the
+// host in Connecting, and the next Connect opened a second one beside it. A
+// DISCONNECT discards the will, so when the STATE birth may have reached the
+// broker (birthSent) the STATE death is published first: edge nodes would
+// otherwise keep the host's retained STATE online. When birthSent the caller
+// holds stateMu, and delivers the transitions (notify) once it has released
+// it. A connection that is no longer current is left alone: the transport
+// has a later one.
+func (a *App) abortConnect(ctx context.Context, gen uint64, birthSent bool, err error) error {
+	a.mu.Lock()
+	current := a.gen == gen
+	if !current || a.state == Disconnected {
+		// Disconnect or a lost connection ended it first: what failed
+		// since is a consequence.
+		err = errConnectEnded
+	}
+	if current && a.state != Closed {
+		a.setState(Disconnected)
+		a.stopTimers()
+	}
+	if a.closed {
+		err = ErrClosed
+	}
+	var w *generation.Work
+	if current {
+		w = a.gens.Begin(gen)
+	}
 	a.mu.Unlock()
 
-	ctx = context.WithoutCancel(ctx)
-	if birthSent {
-		deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: time.Now().UnixMilli()})
-		_ = a.transport.Publish(ctx, topic.ForState(a.cfg.HostID), 1, true, deathPayload)
+	if current {
+		func() {
+			defer w.End()
+			ctx := context.WithoutCancel(ctx)
+			if birthSent {
+				deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: time.Now().UnixMilli()})
+				_ = a.transport.Publish(ctx, topic.ForState(a.cfg.HostID), 1, true, deathPayload)
+			}
+			_ = a.transport.Disconnect(ctx)
+		}()
 	}
-	_ = a.transport.Disconnect(ctx)
 	// Delivered once the connection has ended: a StateHandler that calls
 	// Connect when the host is Disconnected starts on a transport that is
 	// free, and its connection is not the one ended here.
@@ -397,6 +457,12 @@ func (a *App) abortConnect(ctx context.Context, birthSent bool, err error) error
 	return err
 }
 
+// Disconnect ends the connection: the host publishes its STATE death and
+// disconnects the transport. The state is Disconnected from the moment it
+// starts, before the STATE death and the transport's Disconnect. Disconnect
+// returns, and OnState is called with Disconnected, once the host has let
+// go of the transport; a Connect meanwhile, on another goroutine, waits for
+// that (see WaitDisconnected).
 func (a *App) Disconnect(ctx context.Context) error {
 	return a.disconnect(ctx, 0)
 }
@@ -412,15 +478,19 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 	}
 	a.setState(Disconnected)
 	a.stopTimers()
+	w := a.gens.Begin(a.gen)
 	a.mu.Unlock()
 
-	ts := time.Now().UnixMilli()
-	deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: ts})
-	stateTopic := topic.ForState(a.cfg.HostID)
-	_ = a.transport.Publish(ctx, stateTopic, 1, true, deathPayload)
-	a.stateMu.Unlock()
-
-	err := a.transport.Disconnect(ctx)
+	var err error
+	func() {
+		defer w.End()
+		ts := time.Now().UnixMilli()
+		deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: ts})
+		stateTopic := topic.ForState(a.cfg.HostID)
+		_ = a.transport.Publish(ctx, stateTopic, 1, true, deathPayload)
+		a.stateMu.Unlock()
+		err = a.transport.Disconnect(ctx)
+	}()
 	a.notify() // once the connection has ended, as in abortConnect
 	return err
 }
@@ -573,10 +643,43 @@ func (a *App) Nodes() []*EdgeNodeState {
 	return out
 }
 
+// State returns the state of the host. After Disconnect or Close, or a
+// callback that called runtime.Goexit, the host is Disconnected from the
+// moment the connection starts to end, while it still publishes its STATE
+// death and disconnects the transport; WaitDisconnected returns once that is
+// done. Connect waits for it on its own.
 func (a *App) State() State {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.state
+}
+
+// WaitDisconnected returns nil once the host is Disconnected or Closed and
+// has let go of the transport: the STATE death of the connection that ended
+// handed to the transport and the transport's Disconnect returned. It
+// returns ctx.Err() if ctx ends first, and waits for as long as the host is
+// connecting or connected.
+//
+// Connect waits for the same before it opens a connection, so a Connect
+// right after the host became Disconnected does not have the end of the
+// previous connection end the new one. WaitDisconnected is for a program
+// that wants to know when the transport is free without connecting. It may
+// return before OnState is called with Disconnected.
+func (a *App) WaitDisconnected(ctx context.Context) error {
+	for {
+		ch := a.gens.Changed()
+		a.mu.RLock()
+		s := a.state
+		a.mu.RUnlock()
+		if (s == Disconnected || s == Closed) && a.gens.Idle() {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // ResolveAlias resolves a metric alias for a given edge node.
@@ -598,17 +701,21 @@ func (a *App) ResolveAlias(groupID, nodeID string, alias uint64) (string, bool) 
 	return "", false
 }
 
-func (a *App) onConnectionLost(err error) {
-	a.mu.Lock()
-	if a.state == Closed || a.state == Disconnected {
+// makeConnLostHandler returns the OnConnectionLost of connection gen: the
+// end of a connection that a later one replaced is not the end of that one.
+func (a *App) makeConnLostHandler(gen uint64) func(error) {
+	return func(err error) {
+		a.mu.Lock()
+		if a.gen != gen || a.state == Closed || a.state == Disconnected {
+			a.mu.Unlock()
+			return
+		}
+		a.cfg.Logger.Warnf("transport lost: %v", err)
+		a.stopTimers()
+		a.setState(Disconnected)
 		a.mu.Unlock()
-		return
+		a.notify()
 	}
-	a.cfg.Logger.Warnf("transport lost: %v", err)
-	a.stopTimers()
-	a.setState(Disconnected)
-	a.mu.Unlock()
-	a.notify()
 }
 
 // setState changes the state and queues the transition for notify, which
@@ -623,6 +730,7 @@ func (a *App) setState(s State) {
 	if old != s {
 		a.cfg.Logger.Infof("host state: %s -> %s", old, s)
 		a.transitions.Push(transition{old, s})
+		a.gens.Kick() // WaitDisconnected
 	}
 }
 

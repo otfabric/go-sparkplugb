@@ -1,5 +1,39 @@
 # go-sparkplugb Releases
 
+## v0.10.0
+
+**Date:** 2026-12-01
+**Previous release:** v0.9.0
+
+Connection generations: every `Connect` of `edge`, `host` and `app` starts a generation that owns its handlers, goroutines and cleanups, and the next `Connect` takes the transport only once the previous connection has let go of it. A program that connects again as soon as it sees `Disconnected` is no longer disconnected by the end of the previous connection. Adds `WaitDisconnected`; nothing is removed or changed in the API.
+
+### Breaking
+
+- **`edge`, `host`, `app`: `Connect` waits until the previous connection has let go of the transport,** within its `ctx`: the edge node's NDEATH and the host's STATE death handed to the transport, the transport's `Disconnect` returned, and no publish of the edge node's previous connection still with the transport. `State()` still reports `Disconnected` from the moment a connection starts to end. Before, a `Connect` made then, from another goroutine or from `Metrics.OnPublish` of the NDEATH, opened a connection that the late `Disconnect` of the previous one ended, and the edge node's NDEATH could go out on the new connection. Who notices: a program whose `Connect` follows a `Disconnect`, `Close` path or lost connection on another goroutine; that `Connect` now takes as long as the transport takes to publish the death and disconnect, and returns the error of its `ctx` (`Disconnected`) if that ends first. There is no option for the old behaviour, which lost the new connection.
+- **`edge`: `Metrics.OnPublish` for the NDEATH of `Disconnect`, `Close`, a walk and the end of a connection after a `runtime.Goexit` is called once the transport's `Disconnect` has returned,** not between the NDEATH and the `Disconnect`; so a `Connect` from it starts on a free transport. Who notices: a `Metrics` that expected the transport connected while it is called.
+- **`edge`: `Disconnect` ends a walk to another server in progress:** the walk that an offline STATE of the primary host started no longer connects the node after the program disconnected it. Before, it went on connecting after `Disconnect`. Who notices: a program that called `Disconnect` during a walk and relied on the walk to connect again; call `Connect`.
+- **`edge`, `host`, `app`: a `Disconnect` or a lost connection while `Connect` sets the connection up makes that `Connect` return an error that matches `mqtt.ErrConnectionLost`,** and leaves the runtime `Disconnected`. Before, a connection lost after a `Subscribe` of `Connect` succeeded could leave the runtime `Online` or `Connected` on a connection that had ended, with no further notice. Who notices: code that compared the error of such a `Connect` with the transport's `Subscribe` error.
+
+### Added
+
+- **`edge.Node.WaitDisconnected`, `host.App.WaitDisconnected`, `app.Application.WaitDisconnected`:** return once the runtime is `Disconnected` or `Closed` and has let go of the transport, or with the error of `ctx`.
+
+### Fixed
+
+- **`host`, `app`: an `OnConnectionLost` that the transport reports late for an earlier connection no longer makes the runtime `Disconnected` on the current one,** and a message delivered late on an earlier connection is no longer applied.
+- **`edge`: a STATE of the primary host or a command delivered late on an earlier connection is ignored** (`HostStateIgnored`, `CommandIgnored`), and the rebirth that an NCMD asked for on a connection that ended is not made on the next one.
+- **`edge`: the walk after an offline STATE ends the connection of that STATE only,** not one the program opened meanwhile.
+
+### Documentation
+
+- API.md ("Lifecycle": what `State()` means while a connection ends, `Connect`'s wait, `WaitDisconnected`), ARCHITECTURE.md ("State": connection generations and the order in which a connection ends), LIMITATIONS.md ("Connection lifecycle"), TESTING.md (L8, L16 and the generation tests); doc comments of `State`, `Disconnect` and `WaitDisconnected`; docs/api regenerated.
+
+### Tests
+
+- `edge`, `host`, `app`: the end of one connection and the start of the next in a fixed order, in `testing/synctest` bubbles on a fake transport that holds a call until the test has started the next connection: `Disconnect` and `Connect` on two goroutines, a transport slow to disconnect, a failed NDEATH, `Connect` from `OnState` and `Metrics.OnPublish`, a lost connection with a publish in flight, `Disconnect` and a lost connection during `Connect`, the walk and `Disconnect` during the walk, the callbacks and workers of an earlier connection run after the next started, `WaitDisconnected`. `internal/generation`: the tracker.
+
+---
+
 ## v0.9.0
 
 **Date:** 2026-11-30

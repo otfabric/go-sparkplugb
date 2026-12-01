@@ -209,7 +209,7 @@ func TestApplicationSessionWaitEnds(t *testing.T) {
 		},
 		"Disconnect": func(a *Application, _ *mockTransport) { _ = a.Disconnect(context.Background()) },
 		"connection lost": func(a *Application, _ *mockTransport) {
-			a.onConnectionLost(fmt.Errorf("gone"))
+			a.makeConnLostHandler(a.gen)(fmt.Errorf("gone"))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
