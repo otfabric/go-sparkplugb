@@ -323,6 +323,11 @@ func TestAuthorizeCommandFailures(t *testing.T) {
 		for _, device := range []string{"", "dev1"} {
 			r := newCmdRig(t, func(context.Context, Command) error { runtime.Goexit(); return nil }, nil)
 			births := r.births()
+			// The node is Disconnected before its NDEATH reaches the
+			// transport (TestHandlerGoexit): the transport holds it until
+			// the test has seen the state.
+			release := r.tr.hold("/NDEATH/")
+			defer release()
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -330,6 +335,7 @@ func TestAuthorizeCommandFailures(t *testing.T) {
 			}()
 			<-done
 			waitState(t, r.n, Disconnected)
+			release()
 			handled, reports, _ := r.snapshot()
 			if len(handled) != 0 || len(reports) != 1 {
 				t.Fatalf("handled %q, reports %+v", handled, reports)
@@ -337,8 +343,12 @@ func TestAuthorizeCommandFailures(t *testing.T) {
 			if rep := reports[0]; rep.Outcome != CommandDecisionFailed || !errors.Is(rep.Err, sparkplugb.ErrCallbackExited) {
 				t.Errorf("report %+v", rep)
 			}
-			if r.births() != births || !publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") {
-				t.Error("want no rebirth, and the NDEATH of the ended connection")
+			// The NDEATH, then the end of the connection, before the node
+			// connects again.
+			eventually(t, "the NDEATH", func() bool { return publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") })
+			eventually(t, "the end of the connection", func() bool { return !r.tr.isConnected() })
+			if r.births() != births {
+				t.Error("want no rebirth")
 			}
 			// The node connects again.
 			if err := r.n.Connect(context.Background()); err != nil {
@@ -606,12 +616,22 @@ func TestHostStateReports(t *testing.T) {
 		b, _ := json.Marshal(statePayload{Online: online, Timestamp: ts})
 		return b
 	}
+	// The offline STATE starts a walk on a goroutine of the node, which
+	// leaves Online at once and comes back to the same server waiting for
+	// the host. The transport holds the walk's NDEATH until the test has
+	// seen the node leave, so that every run takes that order.
+	release := tr.hold("/NDEATH/")
+	defer release()
 	tr.deliver(st, []byte("ONLINE"))
 	tr.deliver(st, state(false, 1)) // not online yet
 	tr.deliver(st, state(true, 10))
 	tr.deliver(st, state(false, 5)) // older than the online one
 	tr.deliver(st, state(false, 11))
-	waitState(t, n, Online) // walked back
+	eventually(t, "the walk away from the server", func() bool { return n.State() != Online })
+	release()
+	eventually(t, "the walk back to the server", func() bool {
+		return n.State() == WaitingForPrimaryHost && tr.isConnected()
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	want := []HostStateOutcome{HostStateMalformed, HostStateIgnored, HostOnline, HostStateIgnored, HostOffline}
