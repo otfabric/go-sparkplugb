@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: MIT
+
+package mqtt5
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/eclipse/paho.golang/paho"
+
+	sparkplugb "github.com/otfabric/go-sparkplugb"
+	"github.com/otfabric/go-sparkplugb/mqtt"
+	"github.com/otfabric/go-sparkplugb/topic"
+)
+
+// Transport is an mqtt.Transport over MQTT 5.0, on the Eclipse Paho MQTT 5
+// client (github.com/eclipse/paho.golang), one connection at a time. Its
+// zero value is ready to use, with the timeouts of New. Set its fields
+// before the first Connect and do not change them afterwards.
+//
+// It behaves as mqtt.PahoTransport does: Connect replaces the current
+// connection and can be aborted by Disconnect; when Publish returns, its
+// message is ahead of every later one or not sent; each connection reports
+// its end once, through ConnectOpts.OnConnectionLost, with an error that
+// wraps mqtt.ErrConnectionLost; the messages of a connection reach the
+// handlers in order, on one goroutine.
+type Transport struct {
+	mu         sync.Mutex
+	cur        *conn
+	onLost     func(error)
+	connecting chan struct{} // holds a token while a Connect runs: one at a time
+
+	// TLSConfig, if set, is the TLS configuration of a connection to an
+	// ssl://, tls:// or mqtts:// broker. A copy is used; one without a
+	// ServerName gets the broker's host name.
+	TLSConfig *tls.Config
+	// ConnectTimeout bounds a Connect: the dial, the TLS handshake and the
+	// CONNECT/CONNACK exchange. Zero or less means 10 seconds.
+	ConnectTimeout time.Duration
+	// PublishTimeout bounds a Publish and a Subscribe, and every write to
+	// the connection. Zero or less means 5 seconds.
+	PublishTimeout time.Duration
+
+	// UserProperties are sent with every PUBLISH of this transport and with
+	// its will. A subscriber receives them as TrustUnverifiedClaim: they are
+	// the publisher's word.
+	UserProperties []UserProperty
+
+	// OnMessage, if set, is called with the Metadata of every message
+	// received, and the Identity ResolveIdentity gave it, before the
+	// message's handlers, on the same goroutine. It must return; a panic is
+	// logged and changes nothing, a runtime.Goexit ends the connection.
+	// Unset, the transport builds no Metadata.
+	OnMessage func(Message)
+	// ResolveIdentity, if set, is the application's resolution of the
+	// publisher of each message, from its Metadata (IdentityResolver). It is
+	// called only when OnMessage is set. A failure, a panic or an
+	// unsupported Trust gives the zero Identity and an IdentityErr.
+	ResolveIdentity IdentityResolver
+	// BrokerContract, if set, names the User Properties the broker attests
+	// (TrustBrokerAttested). Unset, every User Property is an unverified
+	// claim.
+	BrokerContract *BrokerContract
+
+	// Logger, if set, receives the panics of OnMessage and ResolveIdentity
+	// and why a connection ended. Nil logs nothing.
+	Logger sparkplugb.Logger
+}
+
+var _ mqtt.Transport = (*Transport)(nil)
+
+const (
+	defaultConnectTimeout = 10 * time.Second
+	defaultPublishTimeout = 5 * time.Second
+	// keepAlive is the MQTT keep alive, as PahoTransport's client has it.
+	keepAlive = 30
+)
+
+var (
+	// ErrCleanSessionRequired is returned by Connect when
+	// ConnectOpts.CleanSession is false. Sparkplug B 3.0.0 asks for a clean
+	// start and a Session Expiry Interval of 0 with MQTT 5, which is what
+	// the transport sends; it keeps no session across connections.
+	ErrCleanSessionRequired = errors.New("sparkplugb: mqtt5: CleanSession must be true")
+
+	errNotConnected   = errors.New("sparkplugb: not connected")
+	errConnectTimeout = errors.New("sparkplugb: connect timeout")
+	errPublishTimeout = errors.New("sparkplugb: publish timeout")
+	errSubTimeout     = errors.New("sparkplugb: subscribe timeout")
+)
+
+// New returns a transport with a ConnectTimeout of 10 seconds and a
+// PublishTimeout of 5 seconds.
+func New() *Transport {
+	return &Transport{ConnectTimeout: defaultConnectTimeout, PublishTimeout: defaultPublishTimeout}
+}
+
+func (t *Transport) connectTimeout() time.Duration {
+	if t.ConnectTimeout > 0 {
+		return t.ConnectTimeout
+	}
+	return defaultConnectTimeout
+}
+
+func (t *Transport) publishTimeout() time.Duration {
+	if t.PublishTimeout > 0 {
+		return t.PublishTimeout
+	}
+	return defaultPublishTimeout
+}
+
+func (t *Transport) logger() sparkplugb.Logger {
+	if t.Logger != nil {
+		return t.Logger
+	}
+	return sparkplugb.NopLogger()
+}
+
+func pahoProps(ps []UserProperty) paho.UserProperties {
+	out := make(paho.UserProperties, len(ps))
+	for i, p := range ps {
+		out[i] = paho.UserProperty{Key: p.Key, Value: p.Value}
+	}
+	return out
+}
+
+// Connect opens a connection to opts.BrokerURL with MQTT 5.0, in place of the
+// current one, which it ends first as Disconnect does but without calling the
+// OnConnectionLost of that connection. It returns once the broker accepted
+// the connection, ctx ended or ConnectTimeout passed; an attempt that ends
+// does not connect later. A Disconnect meanwhile aborts it, and Connect
+// returns an error wrapping mqtt.ErrConnectionLost. A second Connect waits
+// for the first, or for its own ctx.
+//
+// The CONNECT has Clean Start set and no Session Expiry Interval (0), as
+// Sparkplug B 3.0.0 asks of MQTT 5 clients; opts.CleanSession must be true.
+func (t *Transport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sparkplugb: connect: %w", err)
+	}
+	if !opts.CleanSession {
+		return fmt.Errorf("sparkplugb: connect: %w", ErrCleanSessionRequired)
+	}
+	b, err := parseBroker(opts.BrokerURL)
+	if err != nil {
+		return fmt.Errorf("sparkplugb: connect: %w", err)
+	}
+
+	t.mu.Lock()
+	if t.connecting == nil {
+		t.connecting = make(chan struct{}, 1)
+	}
+	connecting := t.connecting
+	t.mu.Unlock()
+	select {
+	case connecting <- struct{}{}:
+		defer func() { <-connecting }()
+	case <-ctx.Done():
+		return fmt.Errorf("sparkplugb: connect: %w", ctx.Err())
+	}
+
+	// One connection at a time: the current one ends, with a DISCONNECT,
+	// before the next is opened. Its OnConnectionLost is not called: the
+	// caller replaced it.
+	t.mu.Lock()
+	prev := t.cur
+	c := newConn()
+	t.cur, t.onLost = c, nil
+	t.mu.Unlock()
+	if prev != nil {
+		prev.end()
+	}
+
+	cctx, cancel := context.WithTimeoutCause(ctx, t.connectTimeout(), errConnectTimeout)
+	defer cancel()
+	// Disconnect, or the end of the transport's interest, aborts the attempt.
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+
+	fail := func(err error) error {
+		aborted := c.ctx.Err() != nil // Disconnect ended the attempt
+		t.release(c)
+		c.end()
+		switch {
+		case ctx.Err() != nil:
+			return fmt.Errorf("sparkplugb: connect: %w", ctx.Err())
+		case context.Cause(cctx) == errConnectTimeout:
+			return errConnectTimeout
+		case aborted:
+			return fmt.Errorf("sparkplugb: connect: %w", mqtt.ErrConnectionLost)
+		}
+		return fmt.Errorf("sparkplugb: connect: %w", err)
+	}
+
+	raw, err := dial(cctx, b, t.TLSConfig)
+	if err != nil {
+		return fail(err)
+	}
+	nc := newNetConn(raw, t.publishTimeout())
+	testHookDialed()
+	if !c.setNet(nc) {
+		_ = nc.Close()
+		return fail(mqtt.ErrConnectionLost)
+	}
+
+	client := paho.NewClient(paho.ClientConfig{
+		ClientID:          opts.ClientID,
+		Conn:              c.wire,
+		Session:           c.sess,
+		OnPublishReceived: []func(paho.PublishReceived) (bool, error){t.receiver(c)},
+		PacketTimeout:     t.publishTimeout(),
+		// The end of a connection is observed through Done: paho calls
+		// these after it, on goroutines of its own.
+		OnClientError:      func(error) {},
+		OnServerDisconnect: func(*paho.Disconnect) {},
+	})
+	cp := &paho.Connect{
+		ClientID:   opts.ClientID,
+		CleanStart: true,
+		KeepAlive:  keepAlive,
+	}
+	if opts.Username != "" {
+		cp.UsernameFlag, cp.Username = true, opts.Username
+		cp.PasswordFlag, cp.Password = true, []byte(opts.Password)
+	}
+	if opts.WillTopic != "" {
+		cp.WillMessage = &paho.WillMessage{
+			Topic:   opts.WillTopic,
+			Payload: opts.WillPayload,
+			QoS:     opts.WillQoS,
+			Retain:  opts.WillRetained,
+		}
+		if len(t.UserProperties) > 0 {
+			cp.WillProperties = &paho.WillProperties{User: pahoProps(t.UserProperties)}
+		}
+	}
+	if _, err := client.Connect(cctx, cp); err != nil {
+		return fail(err)
+	}
+	testHookConnected()
+	// up is false when Disconnect ended the attempt as it succeeded.
+	up := c.setClient(client)
+	t.mu.Lock()
+	current := up && t.cur == c
+	if current {
+		t.onLost = opts.OnConnectionLost
+	}
+	t.mu.Unlock()
+	if !current {
+		if !up {
+			// end ran before the client was set, and left it to us.
+			shut(nc, c.wire)
+		}
+		go t.wait(c, client)
+		return fail(mqtt.ErrConnectionLost)
+	}
+	go t.watch(c, client)
+	return nil
+}
+
+// release detaches c if it is still the current connection and returns the
+// connection-lost callback to fire, so that each connection reports its end
+// once. c's context ends either way.
+func (t *Transport) release(c *conn) func(error) {
+	defer c.cancel()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cur != c {
+		return nil
+	}
+	lost := t.onLost
+	t.cur, t.onLost = nil, nil
+	return lost
+}
+
+// watch reports the end of a connection that the transport did not end.
+func (t *Transport) watch(c *conn, client *paho.Client) {
+	t.wait(c, client)
+	if lost := t.release(c); lost != nil {
+		err := lostError(c.cause())
+		t.logger().Infof("mqtt5: connection lost: %v", err)
+		lost(err)
+	}
+	c.end()
+}
+
+// lostError is the error OnConnectionLost receives for a connection that
+// ended for cause, which may be unknown (nil).
+func lostError(cause error) error {
+	if cause == nil {
+		return mqtt.ErrConnectionLost
+	}
+	return fmt.Errorf("%w: %w", mqtt.ErrConnectionLost, cause)
+}
+
+// Test hooks: a Disconnect between the dial and the end of Connect.
+var (
+	testHookDialed    = func() {}
+	testHookConnected = func() {}
+)
+
+// wait waits for paho to shut a connection down, then closes its session
+// state, which paho closes only when it created it.
+func (t *Transport) wait(c *conn, client *paho.Client) {
+	<-client.Done()
+	_ = c.sess.Close()
+}
+
+// current returns the connection and its client, or a nil client when the
+// transport is not connected.
+func (t *Transport) current() (*conn, *paho.Client) {
+	t.mu.Lock()
+	c := t.cur
+	t.mu.Unlock()
+	if c == nil {
+		return nil, nil
+	}
+	return c, c.connected()
+}
+
+// opErr is the error of a Publish or Subscribe that failed with err.
+func opErr(what string, c *conn, ctx, octx context.Context, timeout, err error) error {
+	switch {
+	case c.lost():
+		return fmt.Errorf("sparkplugb: %s: %w", what, mqtt.ErrConnectionLost)
+	case ctx.Err() != nil:
+		return fmt.Errorf("sparkplugb: %s: %w", what, ctx.Err())
+	case context.Cause(octx) == timeout:
+		return timeout
+	}
+	return fmt.Errorf("sparkplugb: %s: %w", what, err)
+}
+
+// Publish sends a message, with the transport's UserProperties, and for QoS
+// 1 and 2 waits for its acknowledgement. Paho writes the message to the
+// connection on the calling goroutine, so when Publish returns the message
+// is ahead of every later one or was not sent. A publish whose ctx has ended
+// does not start.
+func (t *Transport) Publish(ctx context.Context, topic string, qos byte, retained bool, payload []byte) error {
+	c, client := t.current()
+	if client == nil {
+		return errNotConnected
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sparkplugb: publish: %w", err)
+	}
+	pctx, cancel := context.WithTimeoutCause(ctx, t.publishTimeout(), errPublishTimeout)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+
+	p := &paho.Publish{QoS: qos, Retain: retained, Topic: topic, Payload: payload}
+	if len(t.UserProperties) > 0 {
+		p.Properties = &paho.PublishProperties{User: pahoProps(t.UserProperties)}
+	}
+	if _, err := client.Publish(pctx, p); err != nil {
+		return opErr("publish", c, ctx, pctx, errPublishTimeout, err)
+	}
+	return nil
+}
+
+// Subscribe subscribes to the topic filter and waits for the SUBACK. The
+// handler receives the messages of the connection whose topic the filter
+// matches, from the moment Subscribe is called; a failed Subscribe removes
+// it. A message that matches the filters of several Subscribe calls goes to
+// each handler, with a payload of its own.
+func (t *Transport) Subscribe(ctx context.Context, topic string, qos byte, handler mqtt.MessageHandler) error {
+	c, client := t.current()
+	if client == nil {
+		return errNotConnected
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sparkplugb: subscribe: %w", err)
+	}
+	sctx, cancel := context.WithTimeoutCause(ctx, t.publishTimeout(), errSubTimeout)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+
+	id := c.addSub(topic, handler)
+	_, err := client.Subscribe(sctx, &paho.Subscribe{
+		Subscriptions: []paho.SubscribeOptions{{Topic: topic, QoS: qos}},
+	})
+	if err != nil {
+		c.removeSub(id)
+		return opErr("subscribe", c, ctx, sctx, errSubTimeout, err)
+	}
+	return nil
+}
+
+// Disconnect ends the current connection with a DISCONNECT (reason code
+// 0x00, which makes the broker discard the will) and calls its
+// OnConnectionLost; it aborts a Connect in progress. No message is
+// delivered to a handler once it has returned, except one whose delivery
+// had already started.
+func (t *Transport) Disconnect(ctx context.Context) error {
+	t.mu.Lock()
+	c := t.cur
+	t.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	lost := t.release(c)
+	c.end()
+	if lost != nil {
+		lost(mqtt.ErrConnectionLost)
+	}
+	return nil
+}
+
+// receiver returns paho's callback for the messages of c: it hands each to
+// OnMessage, when set, and to the handlers whose filters match its topic.
+func (t *Transport) receiver(c *conn) func(paho.PublishReceived) (bool, error) {
+	return func(pr paho.PublishReceived) (bool, error) {
+		select {
+		case <-c.ctx.Done(): // the transport let go of the connection
+			return false, nil
+		default:
+		}
+		p := pr.Packet
+		hs := c.handlers(p.Topic)
+		if t.OnMessage != nil {
+			t.observe(c, p)
+		}
+		for i, h := range hs {
+			payload := p.Payload
+			if i > 0 {
+				payload = bytes.Clone(payload)
+			}
+			h(p.Topic, payload)
+		}
+		return len(hs) > 0, nil
+	}
+}
+
+// metadata builds the Metadata of a received PUBLISH.
+func (t *Transport) metadata(p *paho.Publish) Metadata {
+	m := Metadata{Topic: p.Topic, QoS: p.QoS, Retain: p.Retain, Duplicate: p.Duplicate()}
+	if pp := p.Properties; pp != nil {
+		m.ContentType = pp.ContentType
+		m.ResponseTopic = pp.ResponseTopic
+		m.CorrelationData = pp.CorrelationData
+		m.PayloadFormat = pp.PayloadFormat
+		m.MessageExpiry = pp.MessageExpiry
+		m.SubscriptionIdentifier = pp.SubscriptionIdentifier
+		if len(pp.User) > 0 {
+			m.UserProperties = make([]UserProperty, len(pp.User))
+			for i, u := range pp.User {
+				m.UserProperties[i] = UserProperty{Key: u.Key, Value: u.Value}
+			}
+		}
+	}
+	if sp, err := topic.Parse(p.Topic); err == nil {
+		m.Sparkplug = &sp
+	}
+	m.Claims = classify(m.Sparkplug, m.UserProperties, t.BrokerContract)
+	return m
+}
+
+// observe resolves the identity of a message and hands it to OnMessage. A
+// panic is logged. A callback that calls runtime.Goexit ends the
+// connection, and the message goes no further: observe does not return.
+func (t *Transport) observe(c *conn, p *paho.Publish) {
+	msg := Message{Metadata: t.metadata(p)}
+	stage := "ResolveIdentity"
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		if r := recover(); r != nil {
+			t.logger().Errorf("mqtt5: OnMessage panicked: %v", r)
+			return
+		}
+		// runtime.Goexit, which a deferred function cannot stop: the
+		// goroutine that delivers the connection's messages ends here.
+		t.exited(c, stage)
+	}()
+	if t.ResolveIdentity != nil {
+		msg.Identity, msg.IdentityErr = t.resolve(msg.Metadata)
+	}
+	stage = "OnMessage"
+	t.OnMessage(msg)
+	returned = true
+}
+
+// resolve calls ResolveIdentity and checks the Trust it returns against the
+// claims of the message. A panic is an error; a runtime.Goexit goes on to
+// observe.
+func (t *Transport) resolve(m Metadata) (id Identity, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			id, err = Identity{}, fmt.Errorf("%w: %v", ErrResolverPanicked, r)
+			t.logger().Errorf("mqtt5: %v", err)
+		}
+	}()
+	id, err = t.ResolveIdentity(m)
+	if err != nil {
+		return Identity{}, err
+	}
+	if id.Trust > TrustVerified || !m.supports(id.Trust) {
+		return Identity{}, fmt.Errorf("%w: %s", ErrUnsupportedTrust, id.Trust)
+	}
+	return id, nil
+}
+
+// exited ends the connection whose goroutine a callback ended with
+// runtime.Goexit: paho delivers no more messages on it.
+func (t *Transport) exited(c *conn, what string) {
+	t.logger().Errorf("mqtt5: %s called runtime.Goexit: ending the connection", what)
+	lost := t.release(c)
+	c.end()
+	if lost != nil {
+		lost(fmt.Errorf("%w: %w", mqtt.ErrConnectionLost, sparkplugb.ErrCallbackExited))
+	}
+}

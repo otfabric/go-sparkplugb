@@ -56,6 +56,17 @@ Received templates: as `host`.
 | `ErrConnectionLost` | Passed to `ConnectOpts.OnConnectionLost` when the connection ends: a broker drop, a client-ID takeover, or `Disconnect` on the transport. A custom `Transport` must wrap it. Also wrapped by the error of `PahoTransport.Connect` when `Disconnect` is called during it |
 | `context.Canceled`, `context.DeadlineExceeded` | Wrapped by the error of a `PahoTransport` operation, `Connect` included, whose context ended first |
 
+## mqtt5
+
+The module `github.com/otfabric/go-sparkplugb/mqtt5` has its own
+[ERRORS.md](mqtt5/ERRORS.md), where each is described.
+
+| Error | Returned when |
+|---|---|
+| `mqtt5.ErrCleanSessionRequired` | `Connect` with `CleanSession` false |
+| `mqtt5.ErrUnsupportedTrust` | Not returned by a call: the `IdentityErr` of a message whose resolved identity claims more trust than its claims support |
+| `mqtt5.ErrResolverPanicked` | Not returned by a call: wrapped by the `IdentityErr` of a message whose identity resolver panicked |
+
 ## payload
 
 | Error | Returned when |

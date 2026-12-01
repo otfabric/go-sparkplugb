@@ -16,6 +16,9 @@ Set `Config.Logger` (`sparkplugb.Logger`). `sparkplugb.NewSlogLogger` adapts an 
 
 A `Logger` is called from many goroutines, sometimes with a lock of the runtime held: it must not block or call the runtime. A `Logger` method that does not return normally loses its entry, and is reported once through the `Logger`'s `Errorf`. Credentials are never logged (`TestE2E_brokerLogin` checks that). Broker URLs are, so keep credentials out of them.
 
+The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error); not User Properties or credentials.
+`mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, on the transport's goroutine before the runtime's handler: [mqtt5/README.md](mqtt5/README.md).
+
 ## Metrics
 
 Set `Config.Metrics`. Methods are synchronous, called without a lock of the runtime held: safe for concurrent use, quick and non-blocking. `OnStateChange` is called with each transition, in order, just before `OnState`. Embed `NopMetrics` to implement only some.

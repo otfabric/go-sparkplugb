@@ -29,6 +29,21 @@ jobs:
       coverpkg: github.com/otfabric/go-sparkplugb,github.com/otfabric/go-sparkplugb/app,github.com/otfabric/go-sparkplugb/edge,github.com/otfabric/go-sparkplugb/host,github.com/otfabric/go-sparkplugb/mqtt,github.com/otfabric/go-sparkplugb/payload,github.com/otfabric/go-sparkplugb/topic
     secrets: inherit
 
+  # The MQTT 5 transport is a module of its own (mqtt5/go.mod, ADR-0001), with
+  # its own Go matrix, lint, govulncheck, fuzz smoke and coverage gate, and its
+  # own Codecov upload.
+  ci-mqtt5:
+    uses: otfabric/.github/.github/workflows/go-ci.yml@v3.8.0
+    with:
+      module-dir: mqtt5
+      run-policy: false
+      codecov-name: go-sparkplugb-mqtt5
+      go-versions: '["1.26", "1.27"]'
+      run-govulncheck: true
+      coverage-min: "90"
+      fuzz-time: 10s
+    secrets: inherit
+
   # The committed Protobuf code must match the pinned .proto, with the protoc
   # and protoc-gen-go of the header of proto/sparkplug_b.pb.go.
   generated:

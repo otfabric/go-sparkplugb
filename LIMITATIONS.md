@@ -6,9 +6,9 @@ evidence in [INTEROPERABILITY.md](INTEROPERABILITY.md).
 
 ## Scope not implemented
 
-- MQTT 5: the Paho adapter asks for MQTT 3.1.1 and falls back to 3.1 if the broker
-  refuses it, so an intentional disconnect does not send DISCONNECT with reason
-  code 0x04. `mqtt.Transport` has no way to pass that reason code either.
+- MQTT 5 is in the optional module `mqtt5` only ([MQTT 5](#mqtt-5)); the Paho
+  adapter of `mqtt` asks for MQTT 3.1.1 and falls back to 3.1 if the broker
+  refuses it.
 - Host Application multi-broker support is partial: `ServerURLs`, one broker at a
   time.
 - The library does not enforce that NDATA and DDATA metrics are a subset of the
@@ -28,8 +28,10 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   node; none for the commands the application sends itself.
 - No identity of a publisher: MQTT 3.1.1 tells a subscriber neither the client
   nor the login that published a message, so the IDs of a topic are claimed.
-  The MQTT 5 features that could carry more (user properties, enhanced
-  authentication) are not implemented (see above).
+  Over MQTT 5 (module `mqtt5`) a message's User Properties are reported with a
+  trust classification, and an application resolves an identity from them
+  ([MQTT 5](#mqtt-5)); the decision points of `edge`, `host` and `app` still
+  see the claimed IDs of the topic only.
 - No refusal on the wire: Sparkplug acknowledges neither a command nor a
   birth. A refused command, or a refused edge node, learns nothing.
 - A decision refuses a command or a message whole: Sparkplug has no partial
@@ -48,6 +50,33 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   handed to the handler, not a value a device wrote; a rebirth request handed
   to the transport, not one the edge node received.
 
+## MQTT 5
+
+The module `github.com/otfabric/go-sparkplugb/mqtt5`
+([ADR 0001](docs/adr/0001-mqtt5-transport.md)) is an `mqtt.Transport` over
+MQTT 5.0. What it does not do:
+
+- No end-to-end authentication of a publisher. A User Property is the
+  publisher's word (`TrustUnverifiedClaim`), whatever its key; brokers forward
+  User Properties unchanged. `TrustBrokerAttested` holds only under a
+  `BrokerContract` the application configures, and only as far as the broker
+  really sets, and strips, those keys. `TrustVerified` needs a separately
+  defined mechanism, such as a payload signature: none exists, and the
+  transport never assigns it.
+- No change to Sparkplug: the same topics and payloads, and no conformance
+  claim beyond [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
+- DISCONNECT with reason code 0x04: an intentional disconnect sends 0x00,
+  which discards the will as Sparkplug requires, and the edge node publishes
+  its NDEATH first. `mqtt.Transport.Disconnect` has no way to pass a reason
+  code (tck-id-message-flow-edge-node-termination-mqtt5 stays N).
+- No WebSocket brokers, no session that outlives the connection (Clean Start
+  with Session Expiry Interval 0, which Sparkplug asks of MQTT 5 clients;
+  `CleanSession: false` is refused), no enhanced authentication, no outbound
+  topic aliases, no Maximum Packet Size of its own toward the broker.
+- The runtimes do not see the metadata: an application reads it in
+  `mqtt5.Transport.OnMessage`, which runs just before the runtime's handler for the
+  same message.
+
 ## Verification
 
 - Run against six independent implementations (Eclipse Tahu Java and JavaScript,
@@ -55,6 +84,7 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   [sparkplugb-interop](https://github.com/otfabric/sparkplugb-interop) v0.4.3,
   on Mosquitto, HiveMQ CE, EMQX and NanoMQ. Roles, exclusions and upstream
   defects are in [INTEROPERABILITY.md](INTEROPERABILITY.md#verification-status).
+  Over MQTT 5 (module `mqtt5`) on the baseline fixture only.
 - Arrays are covered by this repository's codec tests only: no fixture of the
   reference images has them. DataSets, templates and properties are run with
   integers, against Tahu, tahu-js and SparkplugNet edges and Tahu, SparkplugNet and

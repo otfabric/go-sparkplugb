@@ -5,18 +5,20 @@
 | `make test` | Library tests with `-race`; needs no broker |
 | `make stress` | The same, shuffled, twice |
 | `make coverage` / `make coverage-gate` | Coverage over `COVER_PKGS`; fails below `COVER_MIN` (90) |
-| `make fuzz` | Every `Fuzz*` target of the library packages, found with `go test -list '^Fuzz'`, for `FUZZTIME` each (30s) |
+| `make fuzz` | Every `Fuzz*` target of the library packages and of the `mqtt5` module, found with `go test -list '^Fuzz'`, for `FUZZTIME` each (30s) |
 | `make bench` | Benchmarks |
 | `make e2e` | `TestE2E*`: the three runtimes over `PahoTransport` against a fake broker on loopback TCP |
 | `make interop` | The `interop/` module against the sparkplugb-interop images and four brokers (Docker) |
 | `make generate-check` | Fails if regenerating `proto/` changes the committed code |
-| `make check` | Format, lint, vet, vulnerability scan, tests, coverage gate |
+| `make test-mqtt5` | The `mqtt5` module: vet, staticcheck, golangci-lint, govulncheck, tests with `-race` against a fake MQTT 5 broker, coverage gate of 90 % |
+| `make check` | Format, lint, vet, vulnerability scan, tests, coverage gate, `make test-mqtt5`, docsync of both modules |
 
 ## Levels
 
 - **Unit:** `edge`, `host` and `app` tests drive the runtimes through a `mockTransport`, which records `ConnectOpts` and publishes.
 - **Fake broker:** `mqtt/e2e_test.go` holds a broker of about a hundred lines that answers CONNECT, SUBSCRIBE, PUBLISH and PINGREQ. It checks the login on the wire, not MQTT behaviour.
-- **Interop:** real brokers and six independent stacks, in the separate `interop/` module: [INTEROPERABILITY.md](INTEROPERABILITY.md).
+- **Interop:** real brokers and six independent stacks, in the separate `interop/` module: [INTEROPERABILITY.md](INTEROPERABILITY.md). `TestMQTT5` runs the runtimes over `mqtt5.Transport` and checks the User Properties the brokers forward.
+- **MQTT 5 module:** `mqtt5/broker_test.go` is a fake MQTT 5 broker on loopback TCP, on paho.golang's `packets`, with knobs for refused connects, silent acknowledgements and dropped connections; `mqtt5/e2e_test.go` runs an edge node and a host over it. The module's tests end with `goleak.VerifyTestMain`.
 
 ## Coverage
 
@@ -43,6 +45,8 @@ New tests wait for events, not for time: a gate in a test transport that reports
 | `FuzzTemplateDefs` | A payload | `NewTemplateDefs` and `TemplateDefs.Check` return nil, `ErrInvalidTemplate` or `ErrUnknownTemplate` |
 | `FuzzDecodeSignedInt`, `FuzzIntegerPaths`, `FuzzDecodeBooleanArray`, `FuzzDecodeStringArray` | Wire values, array bytes | The integer rule on every path, the array round trips |
 | `FuzzParse` | A topic | Accepted topics are valid UTF-8, with IDs without `/`, `+` or `#`, and round-trip |
+| `FuzzMatch` (`mqtt5`) | A topic filter and a topic name | No panic; a filter without wildcards matches the topic it names (`TestMatch` has the cases of MQTT 5.0 4.7, `$` topics and shared subscriptions) |
+| `FuzzMetadata` (`mqtt5`) | A topic and User Properties, under a broker contract | One claim per User Property, topic claims `TrustClaimed` and only of a Sparkplug topic; `TrustBrokerAttested` only for the contract's key present once; `TrustVerified` and `TrustNone` never |
 | `FuzzEdgeMessages` | The STATE, an NCMD or a DCMD of an edge node | A STATE brings the node online exactly when it is JSON that says online; a command reaches its handler exactly when it decodes |
 | `FuzzHostMessages`, `FuzzApplicationMessages` | A message on every topic type of a known edge node | The runtime stays connected, the node stays known, the held messages stay within their bounds |
 

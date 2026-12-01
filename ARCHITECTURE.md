@@ -6,9 +6,10 @@ edge, host, app      runtimes: session state, seq, bdSeq, births, reordering
    |      +--> payload --> proto     metrics and Protobuf
    +--> topic                        spBv1.0 namespace
    +--> mqtt.Transport <-- PahoTransport (eclipse/paho.mqtt.golang)
+                       <-- mqtt5.Transport (eclipse/paho.golang, module mqtt5)
 ```
 
-The runtimes import `mqtt`, `payload`, `proto`, `topic` and the root package, and not each other. Only `mqtt/paho.go` imports Paho, so a runtime sees the broker through `mqtt.Transport` alone, which is also what its tests fake.
+The runtimes import `mqtt`, `payload`, `proto`, `topic` and the root package, and not each other. Only `mqtt/paho.go` imports Paho, so a runtime sees the broker through `mqtt.Transport` alone, which is also what its tests fake. The MQTT 5 transport is the module `mqtt5/` of its own, which imports `mqtt`, `topic` and the root package and is imported by none of them, so that the root module does not depend on paho.golang ([ADR 0001](docs/adr/0001-mqtt5-transport.md)).
 
 ## State
 

@@ -90,6 +90,20 @@ For both:
 - Toward the broker, each runtime is its `ClientID` (claimed; a broker may tie
   it to the login) and its login: `Username` and `Password`, or a TLS client
   certificate, which the broker validates.
+- Over MQTT 5 (module `mqtt5`, [ADR 0001](docs/adr/0001-mqtt5-transport.md)),
+  `mqtt5.Metadata.Claims` classifies each identity claim of a message with a
+  typed `mqtt5.Trust`: the IDs of the topic are `TrustClaimed`, a logical
+  identity; a User Property is `TrustUnverifiedClaim`, the publisher's word
+  whatever its key, since brokers forward User Properties unchanged;
+  `TrustBrokerAttested` is only a User Property whose key the application's
+  `BrokerContract` names, present once, and is as good as the broker's
+  configuration that sets those keys and strips them from what clients
+  publish; `TrustVerified` needs a separately defined mechanism, such as a
+  payload signature, and none exists. `mqtt5.Transport.ResolveIdentity` is the
+  application's: it cannot return more trust than the message's claims
+  support (`mqtt5.ErrUnsupportedTrust`). Nothing here authenticates a publisher end
+  to end, over MQTT 5 or 3.1.1; the decision points of the runtimes see the
+  claimed IDs of the topic only.
 
 ### What has no decision point
 
@@ -125,6 +139,10 @@ For both:
 - TLS is Paho's with the `tls.Config` given: certificate verification on, and
   Go's minimum of TLS 1.2 for a client, unless that `tls.Config` says
   otherwise. Without one, an `ssl://` URL uses Go's defaults.
+- `mqtt5.Transport` dials TLS itself for `ssl://`, `tls://` and `mqtts://`,
+  with a copy of `TLSConfig` (Go's defaults without one) whose `ServerName` is
+  the broker's host when unset. It never sets `InsecureSkipVerify` and logs
+  neither the password nor the User Properties.
 
 ## Resource limits
 
@@ -138,15 +156,17 @@ For both:
 | What `host` and `app` keep of an edge node they do not track (its last NDEATH, its last rebirth request) | forgotten after 250 ms and 2 s, at the next sweep (at most once a second, with a message); nothing with `AuthorizeNode` refusing it | none |
 | Connect timeout (`PahoTransport`) | 10 s | `ConnectTimeout` |
 | Publish and subscribe timeout (`PahoTransport`) | 5 s | `PublishTimeout` |
+| Connect timeout, publish and subscribe timeout (`mqtt5.Transport`) | 10 s, 5 s | `ConnectTimeout`, `PublishTimeout` |
 
 ## Static analysis
 
-Gosec and Opengrep scans run on a maintainer's machine before each release, with `cd ../engineering && make sast REPO=go-sparkplugb` and `sast/scan.sh scan go-sparkplugb --module-dir interop` for the interop module, from a checkout of otfabric/engineering beside this one ([ADR-0011](https://github.com/otfabric/engineering/blob/main/docs/adr/0011-shared-sast.md)), never in a GitHub workflow, so that a public CI log does not publish a finding before it is fixed. Findings are fixed in code: no `//nolint` or `#nosec`. The accepted findings, the integer conversions of the Sparkplug wire encodings (a signed integer carried in an unsigned field, the datatype in a `uint32`, each decoded value range-checked before it is narrowed) and `math/rand/v2` for reconnect jitter, are recorded in the organisation's private triage, not in this repository. A clean scan is not a proof that no weakness is left.
+Gosec and Opengrep scans run on a maintainer's machine before each release, with `cd ../engineering && make sast REPO=go-sparkplugb` and `sast/scan.sh scan go-sparkplugb --module-dir interop` and `--module-dir mqtt5` for the interop and MQTT 5 modules, from a checkout of otfabric/engineering beside this one ([ADR-0011](https://github.com/otfabric/engineering/blob/main/docs/adr/0011-shared-sast.md)), never in a GitHub workflow, so that a public CI log does not publish a finding before it is fixed. Findings are fixed in code: no `//nolint` or `#nosec`. The accepted findings, the integer conversions of the Sparkplug wire encodings (a signed integer carried in an unsigned field, the datatype in a `uint32`, each decoded value range-checked before it is narrowed) and `math/rand/v2` for reconnect jitter, are recorded in the organisation's private triage, not in this repository. A clean scan is not a proof that no weakness is left.
 
 ## Known security limitations
 
 - No library limit on the size of a received payload: `payload.Decode` takes what
-  the broker delivers, so bound the message size at the broker. The limits above apply
+  the broker delivers, so bound the message size at the broker. `mqtt5.Transport`
+  sends no Maximum Packet Size either. The limits above apply
   afterwards, in `payload.GetValue`, and not to DataSet cells.
 - `MaxArrayElements` bounds the elements of a StringArray, not the memory of the
   decoded slice: each element takes a string header besides its bytes, and the
