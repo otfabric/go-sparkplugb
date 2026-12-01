@@ -39,7 +39,7 @@ This repository follows **otfabric/engineering policy 1.7**, profile **protocol-
 | a decoder | `make fuzz` |
 | `proto/` | `make generate-check` |
 | interop-relevant behaviour | `make interop` (Docker; the `interop/` module) |
-| `mqtt5/` | `make test-mqtt5` (included in `make check`); `make interop` for `TestMQTT5`; `cd mqtt5 && docsync api .` for its docs/api |
+| `mqtt5/` | `make test-mqtt5` (included in `make check`); `make interop` for `TestMQTT5`; `cd mqtt5 && docsync api .` for its docs/api. `mqtt5/go.mod` requires the published root module, never a `replace` (the release gate refuses it): move it in a pull request after a root release |
 
 ## Definition of Done
 
