@@ -148,7 +148,7 @@ func (s *sessionState) serverDisconnect() *packets.Disconnect {
 type subscription struct {
 	id      uint64
 	filter  string
-	handler mqtt.MessageHandler
+	handler mqtt.IdentityHandler
 }
 
 // conn is one connection of a Transport, from the start of its Connect to
@@ -191,7 +191,7 @@ func (c *conn) lost() bool {
 	return nc != nil && nc.err() != nil
 }
 
-func (c *conn) addSub(filter string, h mqtt.MessageHandler) uint64 {
+func (c *conn) addSub(filter string, h mqtt.IdentityHandler) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nextID++
@@ -212,10 +212,10 @@ func (c *conn) removeSub(id uint64) {
 
 // handlers returns the handlers whose filters match the topic name, in the
 // order they subscribed.
-func (c *conn) handlers(name string) []mqtt.MessageHandler {
+func (c *conn) handlers(name string) []mqtt.IdentityHandler {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var hs []mqtt.MessageHandler
+	var hs []mqtt.IdentityHandler
 	for _, s := range c.subs {
 		if match(s.filter, name) {
 			hs = append(hs, s.handler)
@@ -252,10 +252,15 @@ func (c *conn) setClient(client *paho.Client) bool {
 	return true
 }
 
-// end ends the connection, once. A connection that is up is shut. An
-// attempt in progress ends with ctx: its Connect closes what it opened, and
-// shuts a connection that came up meanwhile (setNet, setClient).
-func (c *conn) end() {
+// end ends the connection, once, with a DISCONNECT with reason code 0x00
+// (endWith).
+func (c *conn) end() { c.endWith(packets.DisconnectNormalDisconnection) }
+
+// endWith ends the connection, once. A connection that is up is shut, with a
+// DISCONNECT with reason code reason. An attempt in progress ends with ctx:
+// its Connect closes what it opened, and shuts a connection that came up
+// meanwhile (setNet, setClient) with reason code 0x00.
+func (c *conn) endWith(reason byte) {
 	c.cancel()
 	c.mu.Lock()
 	if c.ended {
@@ -266,17 +271,18 @@ func (c *conn) end() {
 	nc, wire, up := c.nc, c.wire, c.client != nil
 	c.mu.Unlock()
 	if up {
-		shut(nc, wire)
+		shut(nc, wire, reason)
 	}
 }
 
 // shut ends a connection that is up: with a DISCONNECT with reason code
-// 0x00 (Normal disconnection), which makes the broker discard the will, then
-// up to quiesce for the broker to close it, then closing it. Paho's
-// goroutines wind down on their own: shut does not wait for them, so it can
-// run on the goroutine that delivers messages.
-func shut(nc *netConn, wire net.Conn) {
-	d := &paho.Disconnect{ReasonCode: packets.DisconnectNormalDisconnection}
+// reason, then up to quiesce for the broker to close it, then closing it.
+// Reason code 0x00 (Normal disconnection) makes the broker discard the will,
+// 0x04 (Disconnect with Will Message) publish it (MQTT 5.0, 3.14.2.1).
+// Paho's goroutines wind down on their own: shut does not wait for them, so
+// it can run on the goroutine that delivers messages.
+func shut(nc *netConn, wire net.Conn, reason byte) {
+	d := &paho.Disconnect{ReasonCode: reason}
 	if _, err := d.Packet().WriteTo(wire); err == nil {
 		t := time.NewTimer(quiesce)
 		select {

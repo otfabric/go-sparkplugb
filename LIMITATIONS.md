@@ -84,22 +84,20 @@ MQTT 5.0. What it does not do:
   transport never assigns it.
 - No change to Sparkplug: the same topics and payloads, and no conformance
   claim beyond [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
-- DISCONNECT with reason code 0x04: the edge node asks for it through the
-  optional `mqtt.WillDisconnecter` (since v0.10.0), which `mqtt5.Transport`
-  implements only from its next release; until then its DISCONNECT carries
-  0x00, which discards the will, and the edge node publishes its NDEATH
-  first (tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50 is
-  P). Asking for the will does not prove the broker published it: the edge
-  node cannot tell, and a host application learns it only by receiving it.
+- DISCONNECT with reason code 0x04: the edge node sends it through
+  `mqtt5.Transport` (since mqtt5/v0.2.0, `mqtt.WillDisconnecter`), after its
+  NDEATH. Asking for the will does not prove the broker published it: the
+  edge node cannot tell, and a host application learns it only by receiving
+  it. With mqtt5/v0.1.0 the DISCONNECT carries 0x00.
 - No WebSocket brokers, no session that outlives the connection (Clean Start
   with Session Expiry Interval 0, which Sparkplug asks of MQTT 5 clients;
   `CleanSession: false` is refused), no enhanced authentication, no outbound
   topic aliases, no Maximum Packet Size of its own toward the broker.
 - The runtimes do not see the metadata: an application reads it in
   `mqtt5.Transport.OnMessage`, which runs just before the runtime's handler for the
-  same message. Its release that implements `mqtt.IdentitySubscriber` hands
-  the resolved identity to the decision points; until then they see
-  `IdentityUnresolved`.
+  same message. The decision points receive the resolved identity
+  (`sparkplugb.PublisherIdentity`, since mqtt5/v0.2.0) when
+  `ResolveIdentity` is set, and not the metadata itself.
 
 ## Verification
 

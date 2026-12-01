@@ -9,7 +9,7 @@ normative requirements clause by clause.
 
 | Item | go-sparkplugb |
 |------|---------------|
-| MQTT | 3.1.1, falling back to 3.1 if the broker refuses it (Eclipse Paho): TCP, TLS (`TLSConfig`) or WebSocket, by the scheme of the broker URL. MQTT 5 in the optional module `mqtt5` (paho.golang): TCP or TLS, Clean Start with Session Expiry Interval 0, DISCONNECT with reason code 0x00; topics and payloads as over MQTT 3.1.1 |
+| MQTT | 3.1.1, falling back to 3.1 if the broker refuses it (Eclipse Paho): TCP, TLS (`TLSConfig`) or WebSocket, by the scheme of the broker URL. MQTT 5 in the optional module `mqtt5` (paho.golang): TCP or TLS, Clean Start with Session Expiry Interval 0, DISCONNECT with reason code 0x04 for an edge node (mqtt5/v0.2.0) and 0x00 for a host application or application; topics and payloads as over MQTT 3.1.1 |
 | Namespace | `spBv1.0` |
 | STATE | Sparkplug 3.0 (`spBv1.0/STATE/<host id>`, JSON `{"online", "timestamp"}`, QoS 1, retained) |
 | Int8, Int16 encoded as | `int_value` sign-extended to 32 bits (as Eclipse Tahu and SparkplugNet) |

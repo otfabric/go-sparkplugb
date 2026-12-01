@@ -35,11 +35,22 @@ order, and the identity claims in it, each with a `Trust`:
 
 MQTT 5 gives no end-to-end authentication of a publisher. `ResolveIdentity`
 lets the application decide who a message comes from; its answer cannot claim
-more trust than the message's claims support (`ErrUnsupportedTrust`).
+more trust than the message's claims support (`ErrUnsupportedTrust`). The
+decision points of the runtimes receive it as a `sparkplugb.PublisherIdentity`
+(`edge.Command.Publisher`, `sparkplugb.NodeRequest.Publisher`): `Trust`,
+`ClaimSource` and `Identity` are those of package `sparkplugb`, one model for
+the transport and the runtimes. The resolver runs once per message, when the
+runtime asks after validating the message, or before `OnMessage` when that is
+set.
+
+An edge node's DISCONNECT carries reason code 0x04, "Disconnect with Will
+Message", as Sparkplug B 3.0.0 requires over MQTT 5.0 (6.4.25): the broker
+publishes the will, the NDEATH, after the one the node published
+(`DisconnectWithWill`). Host applications and applications send 0x00.
 
 Brokers: `tcp://` and `mqtt://` (TCP), `ssl://`, `tls://` and `mqtts://`
 (TLS, `TLSConfig`). Not supported: WebSocket brokers, a session that outlives
-the connection, DISCONNECT with reason code 0x04, enhanced authentication,
+the connection, enhanced authentication,
 outbound topic aliases ([LIMITATIONS.md](../LIMITATIONS.md#mqtt-5)).
 
 API: [docs/api](docs/api/mqtt5.md). Errors: [ERRORS.md](ERRORS.md). Releases:

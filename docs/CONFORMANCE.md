@@ -60,7 +60,7 @@ applicable (broker or server requirement).
 | Requirement | TCK ID | Status | Notes |
 |------------|--------|--------|-------|
 | Publish NDEATH on intentional disconnect | tck-id-message-flow-edge-node-termination-publish-ndeath | Y | |
-| MQTT 5.0: DISCONNECT with reason code 0x04 (Sparkplug 3.0, 6.4.25; MQTT 5.0, 3.14.2.1) | tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50 | P | Since v0.10.0 every DISCONNECT of the edge node asks for the will through a transport that implements `mqtt.WillDisconnecter`, after the NDEATH when it published an NBIRTH ([INTEROPERABILITY.md](../INTEROPERABILITY.md#disconnect-and-the-will)). The MQTT 5 transport (module `mqtt5`) implements it in its next release; until then it sends reason code 0x00. `PahoTransport` (MQTT 3.1.1) does not: there the NDEATH precedes the DISCONNECT (tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt311) |
+| MQTT 5.0: DISCONNECT with reason code 0x04 (Sparkplug 3.0, 6.4.25; MQTT 5.0, 3.14.2.1) | tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50 | Y | Every DISCONNECT of the edge node over `mqtt5.Transport` (mqtt5/v0.2.0) carries 0x04, after the NDEATH when the node published an NBIRTH ([INTEROPERABILITY.md](../INTEROPERABILITY.md#disconnect-and-the-will)); `edge` asks for it through `mqtt.WillDisconnecter` (v0.10.0). `PahoTransport` (MQTT 3.1.1) publishes the NDEATH before the DISCONNECT (tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt311) |
 | Increment bdSeq on next CONNECT | tck-id-message-flow-edge-node-termination-bdseq-increment | Y | |
 
 ### Edge Node Data Publication

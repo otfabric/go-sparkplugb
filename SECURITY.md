@@ -91,8 +91,8 @@ For both:
   validate, or that no decision is asked for, is not resolved.
 - Unresolved is the normal result over MQTT 3.1.1, which does not tell a
   subscriber who published, and with any transport that does not implement
-  `mqtt.IdentitySubscriber` (`mqtt.PahoTransport`, and `mqtt5.Transport` up to
-  its release that implements it). Unresolved is not a failure and never
+  `mqtt.IdentitySubscriber` (`mqtt.PahoTransport`; `mqtt5.Transport` implements
+  it since mqtt5/v0.2.0, and resolves when its `ResolveIdentity` is set). Unresolved is not a failure and never
   stands for an authenticated publisher. A decision that requires an identity
   returns `Publisher.Require(levels...)`: it refuses an unresolved or failed
   identity and one with a `Trust` not listed (`sparkplugb.ErrIdentityRequired`).

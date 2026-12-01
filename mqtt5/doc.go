@@ -29,4 +29,15 @@
 //
 // The application resolves who the publisher is (ResolveIdentity) from the
 // claims; the Trust of its answer cannot exceed what the claims support.
+// Trust, ClaimSource and Identity are those of package sparkplugb, and the
+// runtimes' decision points receive the answer as a
+// sparkplugb.PublisherIdentity (SubscribeIdentity).
+//
+// # Disconnect
+//
+// Disconnect sends a DISCONNECT with reason code 0x00, which makes the broker
+// discard the will; DisconnectWithWill sends 0x04, which makes it publish the
+// will. The edge node uses DisconnectWithWill (mqtt.WillDisconnecter), as
+// Sparkplug B 3.0.0 requires over MQTT 5.0; host applications and
+// applications use Disconnect.
 package mqtt5
