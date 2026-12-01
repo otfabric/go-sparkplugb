@@ -15,6 +15,3 @@ require (
 	golang.org/x/sync v0.24.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-// The library of this repository, as it is here.
-replace github.com/otfabric/go-sparkplugb => ../
