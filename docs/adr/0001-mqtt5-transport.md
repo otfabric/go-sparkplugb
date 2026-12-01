@@ -65,3 +65,12 @@ The runtimes (`edge`, `host`, `app`) do not change: their decision points see th
 - Two release lines: `vX.Y.Z` for the root module (RELEASE.md), `mqtt5/vX.Y.Z` for the transport (`mqtt5/RELEASE.md`). A change of the root API that the transport needs ships in a root release first; a follow-up pull request then moves the requirement of `mqtt5/go.mod` to that release.
 - The interop suite runs the edge node, host application and application over MQTT 5 against every reference on the baseline fixture and every broker, and checks User Properties as the brokers forward them (`interop/mqtt5_test.go`). Those runs show that the transport carries Sparkplug; they are not a conformance claim.
 - Not in the transport (LIMITATIONS.md): WebSocket brokers, sessions that outlive a connection, DISCONNECT with reason code 0x04 (`mqtt.Transport.Disconnect` has no reason; docs/CONFORMANCE.md keeps tck-id-message-flow-edge-node-termination-mqtt5 at N), enhanced authentication, outbound topic aliases, a limit on the size of an inbound packet. No end-to-end publisher authentication exists, with this transport or without it.
+
+## Update (v0.10.0, 2026-12-01)
+
+The maintainer decided on 2026-12-01 to close two of the gaps above with optional transport capabilities in the root module, leaving `mqtt.Transport` unchanged:
+
+- `mqtt.WillDisconnecter`: the edge node sends its DISCONNECT with reason code 0x04 through a transport that implements it (tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50; INTEROPERABILITY.md, "Disconnect and the will").
+- `mqtt.IdentitySubscriber`: the decision points of the runtimes are told the resolved publisher identity (`sparkplugb.PublisherIdentity`). `Trust`, `ClaimSource` and `Identity` move to the root package, which the transport aliases, so that there is one identity model.
+
+`mqtt5.Transport` implements both in the release that follows root v0.10.0, as the second consequence above describes; until then it behaves as this ADR says.

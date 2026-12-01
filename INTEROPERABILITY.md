@@ -22,6 +22,8 @@ normative requirements clause by clause.
 | NBIRTH | `bdSeq`, `Node Control/Rebirth` (Boolean, false), then the node metrics |
 | Aliases | assigned by the caller; data may carry the alias only |
 | Primary host goes offline | NDEATH, DISCONNECT, then a new session on the next server (the same one when there is one), waiting for the host's STATE online; an offline STATE older than the last online STATE received is ignored |
+| DISCONNECT of the edge node | Reason code 0x04, "Disconnect with Will Message", through a transport that implements `mqtt.WillDisconnecter`; 0x00 otherwise. See [Disconnect and the will](#disconnect-and-the-will) |
+| DISCONNECT of a host application or application | Reason code 0x00 (Sparkplug 3.0, 5.14 asks for no other): the host publishes its STATE death first, and the broker discards the will |
 
 ### Negative Int8 and Int16
 
@@ -72,6 +74,40 @@ hold (`ErrTypeMismatch`, also for DateTimeArray). `NewDataSet`,
 `NewTemplateParameter` and `NewPropertyValue` take the wire type as well, `uint32`
 or `uint64`: it is checked by the table above and written in the form above.
 
+### Disconnect and the will
+
+Reading. Sparkplug B 3.0.0 requires an edge node to publish its NDEATH before
+it disconnects intentionally (5.5,
+tck-id-operational-behavior-edge-node-intentional-disconnect-ndeath), which
+may then send a DISCONNECT (tck-id-operational-behavior-edge-node-intentional-disconnect-packet).
+Over MQTT 3.1.1 that DISCONNECT makes the broker discard the will (6.4.25,
+tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt311). Over MQTT
+5.0, "if the Edge Node is using MQTT 5.0 and it sends an MQTT DISCONNECT
+packet", the reason code 0x04 "MUST be set" (6.4.25,
+tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50; MQTT 5.0,
+3.14.2.1), and the broker publishes the will, the NDEATH with the bdSeq of the
+connection, after the Will Delay Interval (MQTT 5.0, 3.1.3.2.2; `mqtt5` sets
+none). The requirement has no exception, so go-sparkplugb applies it to every
+DISCONNECT of the edge node, whatever ends the connection:
+
+| Termination path | NDEATH published by the node | DISCONNECT, transport with `mqtt.WillDisconnecter` | DISCONNECT, other transport (MQTT 3.1.1) |
+|---|---|---|---|
+| `Disconnect`, `Close`, after the NBIRTH | Yes, then the DISCONNECT | 0x04: the broker publishes the will too, the same NDEATH | 0x00: the will is discarded |
+| The NDEATH publish failed | No | 0x04: the will is the only NDEATH | 0x00: no NDEATH reaches the hosts |
+| Walk after an offline STATE of the primary host | Yes | 0x04 | 0x00 |
+| A callback called `runtime.Goexit` on the transport's goroutine | Yes, when born | 0x04 | 0x00 |
+| `Disconnect` or `Close` before the NBIRTH of the connection | No: no session to end | 0x04: the will carries a bdSeq no NBIRTH used, which a host ignores or keeps for an edge node it does not track | 0x00 |
+| `Connect` fails after the transport connected | No | 0x04, as above | 0x00 |
+| Lost connection | No: the node cannot publish | None: the broker publishes the will (MQTT 5.0, 3.1.2.5) | None: the broker publishes the will |
+
+A host that receives the NDEATH and then the will sees the same NDEATH twice:
+`host` and `app` report the death of the session once, and ignore an NDEATH
+of an edge node that is already offline (since v0.10.0). The edge node does
+not learn whether the broker published the will: a nil error of
+`DisconnectWithWill` means the DISCONNECT was handed to the connection. A
+transport whose connection cannot ask for the will returns an error matching
+`errors.ErrUnsupported`, and the node sends a plain DISCONNECT instead.
+
 ## Host and application behaviour
 
 | Situation | What the host (package `host`) and the application (package `app`) do |
@@ -85,6 +121,7 @@ or `uint64`: it is checked by the table above and written in the form above.
 | Data or DBIRTH from a node without a birth | NCMD `Node Control/Rebirth` |
 | Any of the rebirth requests above | One pending per node: the next waits for the NBIRTH or 2 seconds, however many messages are out of order. At most 16 on their way over all nodes: a request beyond that is not sent, and the next message out of sequence asks again |
 | NDEATH whose `bdSeq` is not the birth's | Ignored: it is the will of an earlier session, which a broker may deliver late |
+| NDEATH of an edge node already offline | Ignored, not reported as a second death: the will that a DISCONNECT with reason code 0x04 asks for, after the NDEATH the edge node published, or the same NDEATH delivered twice |
 | Data metric with only an alias | Stored by the name and datatype of its birth |
 | A template that breaks Sparkplug: a definition outside the NBIRTH or with a `template_ref`, an instance of a definition the NBIRTH does not have, a member or parameter the definition lacks, a birth instance without all members, templates nested more than 32 deep | A warning on the `Logger`, and the message is applied and delivered. A definition is kept even when it breaks a rule, so that its instances are still checked against it |
 | `GetNode`, `Nodes` | Return copies, safe to read while messages arrive |

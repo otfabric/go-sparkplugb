@@ -441,7 +441,7 @@ Connect connects the node to its broker, or to the current server of ServerURLs.
 func (n *Node) Disconnect(ctx context.Context) error
 ```
 
-Disconnect ends the session and the connection: the node publishes its NDEATH, when it published an NBIRTH on this connection, and disconnects the transport. It also ends a walk to another server in progress. The state is Disconnected from the moment the session ends, before the NDEATH and the transport's Disconnect: no publish is accepted from then on. Disconnect returns, and OnState is called with Disconnected, once the node has let go of the transport; a Connect meanwhile, on another goroutine, waits for that (see WaitDisconnected).
+Disconnect ends the session and the connection: the node publishes its NDEATH, when it published an NBIRTH on this connection, and disconnects the transport. A transport that implements mqtt.WillDisconnecter disconnects with the reason code "Disconnect with Will Message" (MQTT 5.0), as Sparkplug requires, so that the broker publishes the will as well; any other transport discards it. It also ends a walk to another server in progress. The state is Disconnected from the moment the session ends, before the NDEATH and the transport's Disconnect: no publish is accepted from then on. Disconnect returns, and OnState is called with Disconnected, once the node has let go of the transport; a Connect meanwhile, on another goroutine, waits for that (see WaitDisconnected).
 
 #### func (Node) PublishBirth
 

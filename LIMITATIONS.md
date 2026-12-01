@@ -84,10 +84,13 @@ MQTT 5.0. What it does not do:
   transport never assigns it.
 - No change to Sparkplug: the same topics and payloads, and no conformance
   claim beyond [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
-- DISCONNECT with reason code 0x04: an intentional disconnect sends 0x00,
-  which discards the will as Sparkplug requires, and the edge node publishes
-  its NDEATH first. `mqtt.Transport.Disconnect` has no way to pass a reason
-  code (tck-id-message-flow-edge-node-termination-mqtt5 stays N).
+- DISCONNECT with reason code 0x04: the edge node asks for it through the
+  optional `mqtt.WillDisconnecter` (since v0.10.0), which `mqtt5.Transport`
+  implements only from its next release; until then its DISCONNECT carries
+  0x00, which discards the will, and the edge node publishes its NDEATH
+  first (tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50 is
+  P). Asking for the will does not prove the broker published it: the edge
+  node cannot tell, and a host application learns it only by receiving it.
 - No WebSocket brokers, no session that outlives the connection (Clean Start
   with Session Expiry Interval 0, which Sparkplug asks of MQTT 5 clients;
   `CleanSession: false` is refused), no enhanced authentication, no outbound

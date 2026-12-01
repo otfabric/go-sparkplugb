@@ -74,6 +74,7 @@ type Transport struct {
 	handlers    []map[string]mqtt.IdentityHandler
 	pubs        []Pub
 	disconnects int
+	reasons     []byte // the reason code of each DISCONNECT, in order
 	holds       []hold
 	failPub     func(topic string, payload []byte) bool
 
@@ -87,11 +88,24 @@ type Transport struct {
 	// Unset, the runtime gets a nil mqtt.ResolveFunc, as from a transport
 	// that cannot tell.
 	Resolve func(topic string) sparkplugb.PublisherIdentity
+
+	// WillErr is what DisconnectWithWill returns. One that matches
+	// errors.ErrUnsupported leaves the connection as it was, as a
+	// connection that cannot ask for the will; any other ends it as with
+	// nil.
+	WillErr error
 }
 
 var (
 	_ mqtt.Transport          = (*Transport)(nil)
 	_ mqtt.IdentitySubscriber = (*Transport)(nil)
+	_ mqtt.WillDisconnecter   = (*Transport)(nil)
+)
+
+// The reason codes of a DISCONNECT that Reasons reports (MQTT 5.0, 3.14.2.1).
+const (
+	ReasonNormal   byte = 0x00
+	ReasonWithWill byte = 0x04
 )
 
 func (t *Transport) gate(op, topic string, payload []byte) *Gate {
@@ -205,8 +219,28 @@ func (t *Transport) Publish(ctx context.Context, topic string, qos byte, retaine
 // Disconnect ends the connection up, without calling its OnConnectionLost:
 // the runtimes ignore it for a connection they end.
 func (t *Transport) Disconnect(context.Context) error {
+	t.end(ReasonNormal)
+	return nil
+}
+
+// DisconnectWithWill ends the connection up as Disconnect does, with the
+// reason code that asks for the will, and returns WillErr; a WillErr that
+// matches errors.ErrUnsupported ends nothing.
+func (t *Transport) DisconnectWithWill(context.Context) error {
+	t.mu.Lock()
+	err := t.WillErr
+	t.mu.Unlock()
+	if errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	t.end(ReasonWithWill)
+	return err
+}
+
+func (t *Transport) end(reason byte) {
 	t.mu.Lock()
 	t.disconnects++
+	t.reasons = append(t.reasons, reason)
 	t.mu.Unlock()
 	if g := t.gate("disconnect", "", nil); g != nil {
 		g.pass(context.Background()) // whatever the caller's ctx
@@ -214,7 +248,6 @@ func (t *Transport) Disconnect(context.Context) error {
 	t.mu.Lock()
 	t.conn = 0
 	t.mu.Unlock()
-	return nil
 }
 
 // Lose ends connection conn as a broker that drops it would: it is no longer
@@ -292,6 +325,15 @@ func (t *Transport) Disconnects() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.disconnects
+}
+
+// Reasons returns the reason code of each call of Disconnect (ReasonNormal)
+// and DisconnectWithWill (ReasonWithWill) that ended a connection, in the
+// order they started.
+func (t *Transport) Reasons() []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]byte(nil), t.reasons...)
 }
 
 // Opts returns the ConnectOpts of connection conn.

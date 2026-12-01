@@ -1415,6 +1415,15 @@ func (a *Application) handleNDEATH(t topic.Topic, data []byte) {
 				}
 			}
 		}
+		if !ns.Online {
+			// The session already ended: the will of an edge node that
+			// published its NDEATH and then disconnected with reason code
+			// 0x04 (MQTT 5.0), as Sparkplug requires of it, or one delivered
+			// twice. It died once.
+			a.mu.Unlock()
+			a.cfg.Logger.Debugf("NDEATH of %s, already offline: ignored", logNode(t))
+			return
+		}
 		setOffline(ns)
 		if s := a.sessions[key]; s != nil {
 			s.applied = nil // the next NBIRTH takes back nothing of a dead session
