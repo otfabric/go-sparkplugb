@@ -534,9 +534,10 @@ func (n *Node) advance(gen uint64, s State) bool {
 // up, or that Close or Disconnect ended meanwhile, and returns err, or
 // ErrClosed after Close. Left up, the connection kept its will armed and the
 // node between Connecting and Online, and the next Connect opened a second
-// one beside it. No NBIRTH went out on it, so no NDEATH is owed: a
-// DISCONNECT ends it and discards the will. A connection that is no longer
-// current is left alone: the transport has a later one.
+// one beside it. No NBIRTH went out on it, so the node publishes no NDEATH:
+// a DISCONNECT ends it, which discards the will over MQTT 3.1.1 and asks the
+// broker to publish it over MQTT 5.0 (endConnection). A connection that is no
+// longer current is left alone: the transport has a later one.
 func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 	n.mu.Lock()
 	current := n.gen == gen
@@ -559,7 +560,7 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 	if current {
 		func() {
 			defer w.End()
-			_ = n.transport.Disconnect(context.WithoutCancel(ctx))
+			_ = n.endConnection(context.WithoutCancel(ctx))
 		}()
 	}
 	// Delivered once the connection has ended: a StateHandler that calls
@@ -567,6 +568,27 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 	// free, and its connection is not the one ended here.
 	n.notify()
 	return err
+}
+
+// endConnection disconnects the transport. Over MQTT 5.0 Sparkplug requires
+// the DISCONNECT of an edge node to carry the reason code "Disconnect with
+// Will Message" (0x04; tck-id-payloads-ndeath-will-message-publisher-
+// disconnect-mqtt50), so that the broker publishes the will, the NDEATH, on
+// top of the one the node published: endConnection asks for it when the
+// transport can (mqtt.WillDisconnecter), and disconnects as before when it
+// cannot, which over MQTT 3.1.1 discards the will. Every DISCONNECT of the
+// node goes through it: Disconnect, Close, a walk, the end of a connection
+// after a runtime.Goexit, and a Connect that fails after the transport
+// connected.
+func (n *Node) endConnection(ctx context.Context) error {
+	if wd, ok := n.transport.(mqtt.WillDisconnecter); ok {
+		err := wd.DisconnectWithWill(ctx)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return err
+		}
+		n.cfg.Logger.Debugf("transport cannot disconnect with will: %v", err)
+	}
+	return n.transport.Disconnect(ctx)
 }
 
 // PublishBirth publishes the NBIRTH of a new session with nodeMetrics, after
@@ -893,7 +915,11 @@ func (n *Node) rebirth(ctx context.Context, gen uint64) error {
 
 // Disconnect ends the session and the connection: the node publishes its
 // NDEATH, when it published an NBIRTH on this connection, and disconnects the
-// transport. It also ends a walk to another server in progress. The state is
+// transport. A transport that implements mqtt.WillDisconnecter disconnects
+// with the reason code "Disconnect with Will Message" (MQTT 5.0), as
+// Sparkplug requires, so that the broker publishes the will as well; any
+// other transport discards it. It also ends a walk to another server in
+// progress. The state is
 // Disconnected from the moment the session ends, before the NDEATH and the
 // transport's Disconnect: no publish is accepted from then on. Disconnect
 // returns, and OnState is called with Disconnected, once the node has let go
@@ -954,7 +980,7 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 			err := n.transport.Publish(ctx, t, 1, false, ndeath)
 			pub = &publication{topic.NDEATH, time.Since(start), err}
 		}
-		err = n.transport.Disconnect(ctx)
+		err = n.endConnection(ctx)
 	}()
 	if pub != nil {
 		n.reportPublish(*pub)
@@ -1523,7 +1549,7 @@ func (n *Node) abandonConnect(gen uint64) {
 	if pending {
 		func() {
 			defer w.End()
-			_ = n.transport.Disconnect(context.Background())
+			_ = n.endConnection(context.Background())
 		}()
 	}
 	n.notify()
