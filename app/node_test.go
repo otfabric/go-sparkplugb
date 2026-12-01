@@ -300,7 +300,7 @@ func TestAuthorizeNodeLate(t *testing.T) {
 			case "close":
 				_ = r.a.Close(context.Background())
 			case "lost":
-				r.a.onConnectionLost(errors.New("gone"))
+				r.a.makeConnLostHandler(r.a.gen)(errors.New("gone"))
 			}
 			close(release)
 			<-done

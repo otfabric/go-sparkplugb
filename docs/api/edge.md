@@ -335,7 +335,11 @@ type Node struct {
 	// alias -> metric name
 	// alias -> device ID, "" for the node
 
-	// connection generation; prevents stale callbacks
+	// gen numbers the connections (generations): every Connect starts one.
+	// The goroutines, callbacks and cleanups of a connection act only while
+	// it is current, and gens has its work on the transport, so that the
+	// next connection takes the transport only once that work is done
+	// (WaitDisconnected).
 
 	// connCtx ends with the connection of gen (connEnd), and with Close: the
 	// context of the decisions on its commands.
@@ -355,6 +359,8 @@ type Node struct {
 	// instances of later messages must refer to them.
 
 	// Server walking
+
+	// ends the walk in progress: Disconnect
 
 	// hostOnlineTS is the timestamp of the last online STATE of the primary
 	// host received: an offline STATE older than it is ignored.
@@ -416,6 +422,8 @@ Connect connects the node to its broker, or to the current server of ServerURLs.
 ```go
 func (n *Node) Disconnect(ctx context.Context) error
 ```
+
+Disconnect ends the session and the connection: the node publishes its NDEATH, when it published an NBIRTH on this connection, and disconnects the transport. It also ends a walk to another server in progress. The state is Disconnected from the moment the session ends, before the NDEATH and the transport's Disconnect: no publish is accepted from then on. Disconnect returns, and OnState is called with Disconnected, once the node has let go of the transport; a Connect meanwhile, on another goroutine, waits for that (see WaitDisconnected).
 
 #### func (Node) PublishBirth
 
@@ -484,6 +492,18 @@ func (n *Node) Seq() uint64
 ```go
 func (n *Node) State() State
 ```
+
+State returns the state of the node. Disconnected means that the session has ended, or none was started: no publish is accepted. After Disconnect, Close, a walk to another server or a callback that called runtime.Goexit, the node is Disconnected from the moment the session ends, while it still publishes the NDEATH and disconnects the transport; WaitDisconnected returns once that is done. Connect waits for it on its own.
+
+#### func (Node) WaitDisconnected
+
+```go
+func (n *Node) WaitDisconnected(ctx context.Context) error
+```
+
+WaitDisconnected returns nil once the node is Disconnected or Closed and has let go of the transport: the NDEATH of the connection that ended handed to the transport, the transport's Disconnect returned, and no publish of that connection still with the transport. It returns ctx.Err() if ctx ends first, and waits for as long as the node is connecting or connected.
+
+Connect waits for the same before it opens a connection, so a Connect right after the node became Disconnected does not have the end of the previous connection end the new one. WaitDisconnected is for a program that wants to know when the transport is free without connecting: to use or replace the transport, or to tell that the NDEATH was handed over. It may return before OnState is called with Disconnected. A walk to another server may connect the node again afterwards, unless Disconnect or Close ended it.
 
 ### type NopMetrics
 

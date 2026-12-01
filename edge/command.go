@@ -210,7 +210,9 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte) {
 	n.mu.Lock()
 	n.commands++
 	rep := CommandReport{ID: n.commands, Connection: connGen, Type: t.Type, DeviceID: t.DeviceID}
-	ended := n.state == Disconnected || n.state == Closed
+	// The session of this connection ended, or a later connection has the
+	// node: a command delivered late on an earlier one is not its.
+	ended := n.state == Disconnected || n.state == Closed || n.gen != connGen
 	n.mu.Unlock()
 
 	p, err := payload.Decode(data)
@@ -272,7 +274,7 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte) {
 	stage = stageHandling
 	if rep.Rebirth {
 		n.cfg.Logger.Infof("rebirth requested")
-		rep.RebirthStarted = n.startRebirth()
+		rep.RebirthStarted = n.startRebirth(connGen)
 	}
 	handler := n.cfg.OnNodeCmd
 	if t.Type == topic.DCMD {
@@ -395,6 +397,10 @@ func (n *Node) handleState(connGen uint64, data []byte) {
 
 	n.mu.Lock()
 	switch {
+	case n.gen != connGen:
+		// A STATE delivered late on a connection that a later one replaced:
+		// it is not about the server of that one.
+		rep.Outcome = HostStateIgnored
 	case sp.Online:
 		// The last online STATE received counts, not the highest timestamp
 		// seen: the broker delivers the STATEs of the host in the order the
@@ -412,7 +418,9 @@ func (n *Node) handleState(connGen uint64, data []byte) {
 	// Close waits for the walk; none starts once Close was called.
 	case n.state == Online && sp.Timestamp >= n.hostOnlineTS && !n.walking && !n.closed:
 		n.walking = true
-		n.owned.Go(n.walkServers)
+		ctx, stop := context.WithCancel(n.life)
+		n.walkStop = stop
+		n.owned.Go(func() { n.walkServers(ctx, stop, connGen) })
 		rep.Outcome = HostOffline
 	default:
 		rep.Outcome = HostStateIgnored
@@ -453,6 +461,6 @@ func (n *Node) callbackExited(connGen uint64) {
 		// Not ended by Close, which waits for it, as the walk's NDEATH.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = n.disconnect(ctx, connGen)
+		_, _ = n.disconnect(ctx, connGen)
 	})
 }

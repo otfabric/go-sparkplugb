@@ -124,6 +124,11 @@ func (g *Group) Len() int {
 	return len(g.runs)
 }
 
+// ID returns the identifier of the calling goroutine, 0 if it cannot be
+// read: package generation tells the work of a runtime on the caller's
+// goroutine from the rest, as Wait does.
+func ID() uint64 { return goroutineID() }
+
 // goroutineID returns the identifier of the calling goroutine, from the
 // first line of its stack ("goroutine 12 [running]:"), 0 if that cannot be
 // read.

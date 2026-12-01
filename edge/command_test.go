@@ -546,8 +546,8 @@ func TestCallbackExitedOnStaleConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.n.callbackExited(1)
-	if err := r.n.disconnect(context.Background(), 1); err != nil {
-		t.Fatal(err)
+	if ended, err := r.n.disconnect(context.Background(), 1); ended || err != nil {
+		t.Fatalf("disconnect of the first connection: %v, %v", ended, err)
 	}
 	r.n.owned.Wait()
 	if r.n.State() != Online {
@@ -586,7 +586,7 @@ func TestRebirthAfterGoexitInOnPublish(t *testing.T) {
 func TestStartRebirthAfterClose(t *testing.T) {
 	r := newCmdRig(t, nil, nil)
 	_ = r.n.Close(context.Background())
-	if r.n.startRebirth() {
+	if r.n.startRebirth(r.n.gen) {
 		t.Error("a rebirth started after Close")
 	}
 }

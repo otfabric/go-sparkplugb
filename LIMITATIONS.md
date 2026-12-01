@@ -18,6 +18,23 @@ evidence in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   publish a template that breaks them, and `host` and `app` log a warning and
   still apply the message.
 
+## Connection lifecycle
+
+- `State()` reports `Disconnected` while the runtime still retires the
+  connection that ended (its NDEATH or STATE death, the transport's
+  `Disconnect`). `Connect` waits for that, within its context, and
+  `WaitDisconnected` tells when it is done; `State()` itself does not change
+  meaning (API.md, "Lifecycle").
+- A `Connect` called on a goroutine that is inside the edge node's publish
+  (a transport that reports a lost connection from within `Publish`, and an
+  `OnState` that connects again) waits for that publish until its context
+  ends. `PahoTransport` and the `mqtt5` transport report a lost connection on
+  a goroutine of their own.
+- The commands of `host` and `app` (`SendNodeCommand`, `SendDeviceCommand`,
+  `RequestRebirth`) are not bound to a connection: one on its way when the
+  connection is replaced may go out on the next. They are not part of a
+  Sparkplug session of the host.
+
 ## Decisions and facts
 
 The decision points and facts are in [SECURITY.md](SECURITY.md#decision-points)

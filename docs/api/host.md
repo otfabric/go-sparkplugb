@@ -62,6 +62,10 @@ type App struct {
 
 	// gen numbers the connections; connCtx ends with the connection of gen
 	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
+	// The goroutines, callbacks and cleanups of a connection act only while
+	// it is current, and gens has its work on the transport, so that the
+	// next connection takes the transport only once that work is done
+	// (WaitDisconnected).
 
 	// facts not yet delivered (deliverEvents)
 
@@ -99,6 +103,8 @@ func (a *App) Connect(ctx context.Context) error
 ```go
 func (a *App) Disconnect(ctx context.Context) error
 ```
+
+Disconnect ends the connection: the host publishes its STATE death and disconnects the transport. The state is Disconnected from the moment it starts, before the STATE death and the transport's Disconnect. Disconnect returns, and OnState is called with Disconnected, once the host has let go of the transport; a Connect meanwhile, on another goroutine, waits for that (see WaitDisconnected).
 
 #### func (App) GetNode
 
@@ -147,6 +153,18 @@ func (a *App) SendNodeCommand(ctx context.Context, groupID, nodeID string, metri
 ```go
 func (a *App) State() State
 ```
+
+State returns the state of the host. After Disconnect or Close, or a callback that called runtime.Goexit, the host is Disconnected from the moment the connection starts to end, while it still publishes its STATE death and disconnects the transport; WaitDisconnected returns once that is done. Connect waits for it on its own.
+
+#### func (App) WaitDisconnected
+
+```go
+func (a *App) WaitDisconnected(ctx context.Context) error
+```
+
+WaitDisconnected returns nil once the host is Disconnected or Closed and has let go of the transport: the STATE death of the connection that ended handed to the transport and the transport's Disconnect returned. It returns ctx.Err() if ctx ends first, and waits for as long as the host is connecting or connected.
+
+Connect waits for the same before it opens a connection, so a Connect right after the host became Disconnected does not have the end of the previous connection end the new one. WaitDisconnected is for a program that wants to know when the transport is free without connecting. It may return before OnState is called with Disconnected.
 
 ### type Config
 
