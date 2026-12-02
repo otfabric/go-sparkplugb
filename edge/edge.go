@@ -609,8 +609,9 @@ func (n *Node) PublishBirth(ctx context.Context, nodeMetrics []*pb.Payload_Metri
 func (n *Node) publishBirth(ctx context.Context, nodeMetrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || n.state != Online {
+		err := n.notConnected()
 		n.mu.Unlock()
-		return n.notConnected()
+		return err
 	}
 	// An NBIRTH starts a new session, so only its own metrics can collide.
 	if err := aliasConflict(nil, "", nodeMetrics); err != nil {
@@ -712,8 +713,9 @@ func checkDeviceID(deviceID string) error {
 func (n *Node) publishDeviceBirth(ctx context.Context, deviceID string, metrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if err := aliasConflict(n.owners, deviceID, metrics); err != nil {
 		n.mu.Unlock()
@@ -779,8 +781,9 @@ func (n *Node) PublishNodeData(ctx context.Context, metrics []*pb.Payload_Metric
 func (n *Node) publishNodeData(ctx context.Context, metrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if err := n.templates.Check(metrics, false); err != nil {
 		n.mu.Unlock()
@@ -811,8 +814,9 @@ func (n *Node) PublishDeviceData(ctx context.Context, deviceID string, metrics [
 func (n *Node) publishDeviceData(ctx context.Context, deviceID string, metrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if err := n.templates.Check(metrics, false); err != nil {
 		n.mu.Unlock()
@@ -845,8 +849,9 @@ func (n *Node) PublishDeviceDeath(ctx context.Context, deviceID string) error {
 func (n *Node) publishDeviceDeath(ctx context.Context, deviceID string) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if dev, ok := n.devices[deviceID]; ok {
 		dev.Online = false
@@ -881,8 +886,9 @@ func (n *Node) rebirth(ctx context.Context, gen uint64) error {
 	defer n.unlockSeq()
 	n.mu.Lock()
 	if n.closed || n.state != Online {
+		err := n.notConnected()
 		n.mu.Unlock()
-		return n.notConnected()
+		return err
 	}
 	if gen != 0 && n.gen != gen {
 		n.mu.Unlock()

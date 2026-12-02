@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -95,6 +96,41 @@ func TestOperationsAfterClose(t *testing.T) {
 			if p := tr.getPublished()[published:]; len(p) != 0 {
 				t.Errorf("published %d messages after Close was called", len(p))
 			}
+		})
+	}
+}
+
+// An operation that fails on one goroutine and Close on another are ordered
+// by the node's lock only: the operation builds its error, which reads
+// whether the node is closed, before it releases the lock. Before, it read
+// that after releasing the lock, and the race detector reported the read
+// against the write of Close (FuzzEdgeMessages, seed 7: the rebirth of an
+// NCMD while the node waited for the primary host, and the Close of the
+// test). The test runs the operation to its end on a goroutine and then
+// Close, with nothing between them that orders them but the lock:
+// runtime.NumGoroutine orders nothing for the race detector, which is what
+// checks this test.
+func TestOperationErrorBeforeClose(t *testing.T) {
+	for _, op := range operations(t) {
+		t.Run(op.name, func(t *testing.T) {
+			n, err := New(newMockTransport(), testConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := runtime.NumGoroutine()
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				if err := op.call(n); !errors.Is(err, op.open) || errors.Is(err, ErrClosed) {
+					t.Errorf("%s: %v, want %v", op.name, err, op.open)
+				}
+			})
+			for runtime.NumGoroutine() > base {
+				runtime.Gosched()
+			}
+			if err := n.Close(context.Background()); err != nil {
+				t.Error(err)
+			}
+			wg.Wait()
 		})
 	}
 }
