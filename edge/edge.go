@@ -572,14 +572,18 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 
 // endConnection disconnects the transport. Over MQTT 5.0 Sparkplug requires
 // the DISCONNECT of an edge node to carry the reason code "Disconnect with
-// Will Message" (0x04; tck-id-payloads-ndeath-will-message-publisher-
-// disconnect-mqtt50), so that the broker publishes the will, the NDEATH, on
-// top of the one the node published: endConnection asks for it when the
-// transport can (mqtt.WillDisconnecter), and disconnects as before when it
-// cannot, which over MQTT 3.1.1 discards the will. Every DISCONNECT of the
-// node goes through it: Disconnect, Close, a walk, the end of a connection
-// after a runtime.Goexit, and a Connect that fails after the transport
-// connected.
+// Will Message" (0x04; Sparkplug B 3.0.0, 6.4.25, printed page 93,
+// tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50), so that
+// the broker publishes the will, the NDEATH, on top of the one the node
+// published: endConnection asks for it when the transport can
+// (mqtt.WillDisconnecter), and disconnects as before when it cannot, which
+// over MQTT 3.1.1 discards the will. Every DISCONNECT of the node goes
+// through it: Disconnect, Close, a walk, the end of a connection after a
+// runtime.Goexit, and a Connect that fails after the transport connected.
+// The requirement has no exception for a connection without an NBIRTH, so
+// the DISCONNECT carries 0x04 before the birth too, with no NDEATH of the
+// node before it: the broker publishes the will, whose bdSeq no NBIRTH used
+// (TestWillBeforeBirth).
 func (n *Node) endConnection(ctx context.Context) error {
 	if wd, ok := n.transport.(mqtt.WillDisconnecter); ok {
 		err := wd.DisconnectWithWill(ctx)
@@ -605,8 +609,9 @@ func (n *Node) PublishBirth(ctx context.Context, nodeMetrics []*pb.Payload_Metri
 func (n *Node) publishBirth(ctx context.Context, nodeMetrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || n.state != Online {
+		err := n.notConnected()
 		n.mu.Unlock()
-		return n.notConnected()
+		return err
 	}
 	// An NBIRTH starts a new session, so only its own metrics can collide.
 	if err := aliasConflict(nil, "", nodeMetrics); err != nil {
@@ -708,8 +713,9 @@ func checkDeviceID(deviceID string) error {
 func (n *Node) publishDeviceBirth(ctx context.Context, deviceID string, metrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if err := aliasConflict(n.owners, deviceID, metrics); err != nil {
 		n.mu.Unlock()
@@ -775,8 +781,9 @@ func (n *Node) PublishNodeData(ctx context.Context, metrics []*pb.Payload_Metric
 func (n *Node) publishNodeData(ctx context.Context, metrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if err := n.templates.Check(metrics, false); err != nil {
 		n.mu.Unlock()
@@ -807,8 +814,9 @@ func (n *Node) PublishDeviceData(ctx context.Context, deviceID string, metrics [
 func (n *Node) publishDeviceData(ctx context.Context, deviceID string, metrics []*pb.Payload_Metric) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if err := n.templates.Check(metrics, false); err != nil {
 		n.mu.Unlock()
@@ -841,8 +849,9 @@ func (n *Node) PublishDeviceDeath(ctx context.Context, deviceID string) error {
 func (n *Node) publishDeviceDeath(ctx context.Context, deviceID string) error {
 	n.mu.Lock()
 	if n.closed || !n.born {
+		err := n.noBirth()
 		n.mu.Unlock()
-		return n.noBirth()
+		return err
 	}
 	if dev, ok := n.devices[deviceID]; ok {
 		dev.Online = false
@@ -877,8 +886,9 @@ func (n *Node) rebirth(ctx context.Context, gen uint64) error {
 	defer n.unlockSeq()
 	n.mu.Lock()
 	if n.closed || n.state != Online {
+		err := n.notConnected()
 		n.mu.Unlock()
-		return n.notConnected()
+		return err
 	}
 	if gen != 0 && n.gen != gen {
 		n.mu.Unlock()

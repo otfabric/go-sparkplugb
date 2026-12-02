@@ -1,5 +1,31 @@
 # go-sparkplugb Releases
 
+## v0.10.1
+
+**Date:** 2026-12-02
+**Previous release:** v0.10.0
+
+Fixes a data race between `edge.Node.Close` and an operation of the edge node that fails at the same time on another goroutine. Also states, and adds a test that locks in, that the DISCONNECT of an edge node before its NBIRTH carries reason code 0x04 too. Nothing in the API changes.
+
+### Fixed
+
+- **`edge`: an operation that fails because the node is not connected or has no NBIRTH no longer races with `Close`.** This covers `PublishBirth`, `PublishDeviceBirth`, `PublishNodeData`, `PublishDeviceData`, `PublishDeviceDeath`, `Rebirth`, and the rebirth that an NCMD asks for. Each of them released the node's lock and only then read whether the node was closed, to build its error, while `Close` writes that under the lock. The race detector reported it, for example for the rebirth of an NCMD that arrives while the node waits for the primary host and `Close` is called. The error each operation returns is unchanged.
+
+### Documentation
+
+- The DISCONNECT of an edge node over MQTT 5.0 carries reason code 0x04 also before the NBIRTH of the connection, with no NDEATH of the node before it. The broker then publishes the will, whose bdSeq no NBIRTH used. Sparkplug B 3.0.0, 6.4.25, printed page 93, tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50, has no exception for it. This was the behaviour of v0.10.0 and does not change.
+  - The doc comment of `endConnection` now cites the requirement and page.
+  - INTEROPERABILITY.md ("Disconnect and the will"): the page number; the walk publishes an NDEATH only when born; a new row for a failed NBIRTH followed by `Disconnect` or `Close`, where the node publishes an NDEATH because it counts the session from the NBIRTH it handed to the transport.
+  - LIMITATIONS.md ("MQTT 5") and docs/CONFORMANCE.md say the same.
+
+### Tests
+
+- `edge`: `TestWillBeforeBirth` ends a connection with no NBIRTH along every path: `Disconnect`; `Close`; `Close` while the node waits for the primary host; a failed NBIRTH; the walk after an offline STATE; a callback that calls `runtime.Goexit`; a `Connect` that fails after the transport connected; an abandoned walk `Connect`; and a lost connection followed by a `Disconnect` of the next connection before its rebirth. It runs each path on a transport with `mqtt.WillDisconnecter` (expects 0x04) and on one without it (expects 0x00).
+- `edge`: `TestOperationErrorBeforeClose` runs each of the operations above to its end and then calls `Close`, with only the node's lock ordering the two, so that the race detector reports the race fixed above.
+- `mqtt5`: `TestE2E_edgeDisconnectBeforeBirth` runs an edge node that closes before its NBIRTH over the in-process MQTT 5 broker. It checks for a DISCONNECT with 0x04, no NDEATH or NBIRTH from the node, and the will delivered.
+
+---
+
 ## v0.10.0
 
 **Date:** 2026-12-01

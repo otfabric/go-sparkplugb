@@ -167,3 +167,42 @@ func TestE2E_edgeAndHost(t *testing.T) {
 		t.Errorf("the will observed as %+v", will)
 	}
 }
+
+// TestE2E_edgeDisconnectBeforeBirth: an edge node that closes before its
+// NBIRTH sends a DISCONNECT with reason code 0x04 and no NDEATH of its own,
+// and the broker publishes the will. Sparkplug B 3.0.0, 6.4.25 (printed page
+// 93), tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50,
+// makes no exception before the NBIRTH.
+func TestE2E_edgeDisconnectBeforeBirth(t *testing.T) {
+	b := startFakeBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var got received
+	sub := New()
+	connect(t, sub, opts(b, "sub", nil))
+	defer func() { _ = sub.Disconnect(ctx) }()
+	subscribe(t, sub, "spBv1.0/g/NDEATH/e", got.handler)
+
+	n, err := edge.New(New(), edge.Config{GroupID: "g", EdgeNodeID: "e", BrokerURL: b.url(), ClientID: "e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := len(b.disconnects())
+	if err := n.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the edge's DISCONNECT", func() bool { return len(b.disconnects()) == before+1 })
+	if d := b.disconnects(); d[len(d)-1] != 0x04 {
+		t.Errorf("DISCONNECT reason code 0x%02X, want 0x04", d[len(d)-1])
+	}
+	waitUntil(t, "the will", func() bool { return got.count() == 1 })
+	for _, p := range b.published() {
+		if p.Topic == "spBv1.0/g/NDEATH/e" || p.Topic == "spBv1.0/g/NBIRTH/e" {
+			t.Errorf("the edge node published %s", p.Topic)
+		}
+	}
+}

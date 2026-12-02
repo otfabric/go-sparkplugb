@@ -83,21 +83,24 @@ may then send a DISCONNECT (tck-id-operational-behavior-edge-node-intentional-di
 Over MQTT 3.1.1 that DISCONNECT makes the broker discard the will (6.4.25,
 tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt311). Over MQTT
 5.0, "if the Edge Node is using MQTT 5.0 and it sends an MQTT DISCONNECT
-packet", the reason code 0x04 "MUST be set" (6.4.25,
+packet", the reason code 0x04 "MUST be set" (6.4.25, printed page 93,
 tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50; MQTT 5.0,
 3.14.2.1), and the broker publishes the will, the NDEATH with the bdSeq of the
 connection, after the Will Delay Interval (MQTT 5.0, 3.1.3.2.2; `mqtt5` sets
-none). The requirement has no exception, so go-sparkplugb applies it to every
-DISCONNECT of the edge node, whatever ends the connection:
+none). The requirement has no exception, before the NBIRTH included, so
+go-sparkplugb applies it to every DISCONNECT of the edge node, whatever ends
+the connection and whether or not the node published an NBIRTH on it
+(`edge.TestWillBeforeBirth`):
 
 | Termination path | NDEATH published by the node | DISCONNECT, transport with `mqtt.WillDisconnecter` | DISCONNECT, other transport (MQTT 3.1.1) |
 |---|---|---|---|
 | `Disconnect`, `Close`, after the NBIRTH | Yes, then the DISCONNECT | 0x04: the broker publishes the will too, the same NDEATH | 0x00: the will is discarded |
 | The NDEATH publish failed | No | 0x04: the will is the only NDEATH | 0x00: no NDEATH reaches the hosts |
-| Walk after an offline STATE of the primary host | Yes | 0x04 | 0x00 |
+| Walk after an offline STATE of the primary host | Yes, when born | 0x04 | 0x00 |
 | A callback called `runtime.Goexit` on the transport's goroutine | Yes, when born | 0x04 | 0x00 |
 | `Disconnect` or `Close` before the NBIRTH of the connection | No: no session to end | 0x04: the will carries a bdSeq no NBIRTH used, which a host ignores or keeps for an edge node it does not track | 0x00 |
 | `Connect` fails after the transport connected | No | 0x04, as above | 0x00 |
+| The NBIRTH publish failed, then `Disconnect` or `Close` | Yes: the node counts the session from the NBIRTH it handed to the transport | 0x04 | 0x00 |
 | Lost connection | No: the node cannot publish | None: the broker publishes the will (MQTT 5.0, 3.1.2.5) | None: the broker publishes the will |
 
 A host that receives the NDEATH and then the will sees the same NDEATH twice:
