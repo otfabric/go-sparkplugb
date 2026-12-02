@@ -572,14 +572,18 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 
 // endConnection disconnects the transport. Over MQTT 5.0 Sparkplug requires
 // the DISCONNECT of an edge node to carry the reason code "Disconnect with
-// Will Message" (0x04; tck-id-payloads-ndeath-will-message-publisher-
-// disconnect-mqtt50), so that the broker publishes the will, the NDEATH, on
-// top of the one the node published: endConnection asks for it when the
-// transport can (mqtt.WillDisconnecter), and disconnects as before when it
-// cannot, which over MQTT 3.1.1 discards the will. Every DISCONNECT of the
-// node goes through it: Disconnect, Close, a walk, the end of a connection
-// after a runtime.Goexit, and a Connect that fails after the transport
-// connected.
+// Will Message" (0x04; Sparkplug B 3.0.0, 6.4.25, printed page 93,
+// tck-id-payloads-ndeath-will-message-publisher-disconnect-mqtt50), so that
+// the broker publishes the will, the NDEATH, on top of the one the node
+// published: endConnection asks for it when the transport can
+// (mqtt.WillDisconnecter), and disconnects as before when it cannot, which
+// over MQTT 3.1.1 discards the will. Every DISCONNECT of the node goes
+// through it: Disconnect, Close, a walk, the end of a connection after a
+// runtime.Goexit, and a Connect that fails after the transport connected.
+// The requirement has no exception for a connection without an NBIRTH, so
+// the DISCONNECT carries 0x04 before the birth too, with no NDEATH of the
+// node before it: the broker publishes the will, whose bdSeq no NBIRTH used
+// (TestWillBeforeBirth).
 func (n *Node) endConnection(ctx context.Context) error {
 	if wd, ok := n.transport.(mqtt.WillDisconnecter); ok {
 		err := wd.DisconnectWithWill(ctx)

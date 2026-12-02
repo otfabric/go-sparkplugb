@@ -86,9 +86,10 @@ MQTT 5.0. What it does not do:
   claim beyond [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 - DISCONNECT with reason code 0x04: the edge node sends it through
   `mqtt5.Transport` (since mqtt5/v0.2.0, `mqtt.WillDisconnecter`), after its
-  NDEATH. Asking for the will does not prove the broker published it: the
-  edge node cannot tell, and a host application learns it only by receiving
-  it. With mqtt5/v0.1.0 the DISCONNECT carries 0x00.
+  NDEATH, and before its NBIRTH too, without one (INTEROPERABILITY.md,
+  "Disconnect and the will"). Asking for the will does not prove the broker
+  published it: the edge node cannot tell, and a host application learns it
+  only by receiving it. With mqtt5/v0.1.0 the DISCONNECT carries 0x00.
 - No WebSocket brokers, no session that outlives the connection (Clean Start
   with Session Expiry Interval 0, which Sparkplug asks of MQTT 5 clients;
   `CleanSession: false` is refused), no enhanced authentication, no outbound
