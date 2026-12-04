@@ -1,5 +1,42 @@
 # go-sparkplugb Releases
 
+## v0.12.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.11.0
+
+`Close` of every runtime no longer runs application code on its caller's goroutine, and no callback runs once `Close` has returned. The callbacks that closing makes go to the delivery worker, which `Close` lets call what is queued for a bounded time (`sparkplugb.MaxCloseDrain`, 1 s) before it drops the rest, counted. A minor release: the goroutine of the callbacks of `Close`, and what `Close` delivers and drops, change ([docs/upgrading.md](docs/upgrading.md)). TESTING.md now has the full C1 to C12 matrix of otfabric/engineering `standards/concurrency.md`. The policy pin stays at 1.7.
+
+Consumers: sparkplugbctl (v0.10.1), sparkplugb-interop (v0.10.0) and this repository's `mqtt5` and `interop` modules (v0.10.0) do not yet require v0.11.0 or later. None of them calls a runtime's `Close` from a callback or relies on a callback running on `Close`'s caller: sparkplugbctl's `app` command calls `Close` and then writes to stderr, and its `Logger` writes to stderr, which the delivery worker reaches within `MaxCloseDrain`. Each takes the release in a pull request of its own.
+
+### Breaking
+
+- **`edge`, `host`, `app`: `Close` calls no callback on its caller's goroutine.** `OnState` and `Metrics.OnStateChange` with `Disconnected` and `Closed`, `Metrics.OnPublish` of the edge node's NDEATH, the facts for `OnNodeEvent` and the `Logger`'s entries that closing makes are queued for the delivery worker, behind what was queued before. `Close` waits for the worker for up to `sparkplugb.MaxCloseDrain`, within its `ctx`; a callback still running then is left running, counted as abandoned and logged at warn level (`close: N goroutines left running in application code`). Before, `Close` called them on its caller's goroutine and did not return while one blocked.
+- **`edge`, `host`, `app`: `Close` lets the delivery worker call what is queued for it before dropping it.** The callbacks, facts and log entries queued when `Close` is called are delivered, in order, until `MaxCloseDrain` has passed; what is left then is dropped and counted (`DeliveryStats().NotificationsDropped`, `DeliveryStats().LogEntriesDropped`, `NodeEventsDropped()`). Before, `Close` dropped the queued callbacks at once and wrote the queued log entries on its caller's goroutine.
+- **`edge`, `host`, `app`: once `Close` has returned, no goroutine of the runtime or of the transport calls a callback**, except one left running. A message the transport was handling when `Close` was called, a decision that returns late and a lost connection reported late have their callbacks, reports (`OnCommand`, `OnHostState`), facts and log entries dropped and counted. Before, they were called on the goroutine that reached them, the transport's included.
+- **`edge`, `host`, `app`: a decision whose connection or runtime has already ended is refused without being asked**, with the context's error. Before, it was asked and then refused.
+- **`edge`, `host`, `app`: a `Close` called from a callback on the delivery worker does not wait for the worker**, which is running that callback; it returns once the runtime's own work has ended.
+
+### Added
+
+- `sparkplugb.MaxCloseDrain`: how long `Close` waits for the delivery worker.
+
+### Documentation
+
+- docs/upgrading.md: "To v0.12.0".
+- API.md ("Lifecycle", "Callbacks"), ARCHITECTURE.md ("Goroutines"), OBSERVABILITY.md (the counters after `Close`), the doc comments of `Close` in the three runtimes and of `DeliveryStats`: the bounded drain of `Close`.
+- TESTING.md: the full C1 to C12 matrix, with C3 (a callback calls another API), C4 (a callback calls `Close`) and C8 (an observer blocks during a state change), each row with its tests.
+
+### Tests
+
+- C11: `TestCloseBoundsItsCallbacks` (edge, host, app): `OnState`, `Metrics.OnStateChange` and, edge, `Metrics.OnPublish` of the NDEATH blocked during `Close`: `Close` returns after `MaxCloseDrain`, the callback counted as abandoned, and once it returns no goroutine of the runtime remains. On v0.11.0 `Close` does not return.
+- C11: `TestCloseDrains` (edge, host, app): callbacks queued behind a slow one are delivered by `Close`, in order, followed by the transitions of `Close`, nothing dropped. On v0.11.0 they are dropped.
+- C7, C11: `TestNoCallbackOnTransportAfterClose` (edge, host, app): a message the transport is handling when `Close` is called calls nothing once `Close` has returned; what it would have delivered is counted. On v0.11.0 its callback runs on the transport's goroutine.
+- C4: `TestCloseFromCallbackDoesNotWaitForItself` (edge, host, app): `Close` from a callback on the delivery worker returns at once.
+- `internal/deliver`: `TestWorkerSettle`; `TestLoggerAfterStop` replaces `TestLoggerFlushWhileWriting`. `TestCommandAfterSessionEnd` (edge) and `TestAuthorizeNodeLate` (host, app) count what arrives after `Close`.
+
+---
+
 ## v0.11.0
 
 **Date:** 2026-12-04

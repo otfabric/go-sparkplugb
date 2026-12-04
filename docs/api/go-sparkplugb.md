@@ -23,6 +23,12 @@ const MaxAbandonedDecisions = 4
 MaxAbandonedDecisions is how many decisions that did not return within the DecisionTimeout a runtime lets run at once, over all its connections. While that many run, the next decision is not asked: it refuses at once with ErrDecisionBusy, so the transport's goroutine is never held by them.
 
 ```go
+const MaxCloseDrain = time.Second
+```
+
+MaxCloseDrain bounds how long the Close of a runtime waits for its delivery worker to call what is queued for it: the callbacks of the messages received before Close, the transitions Close makes (OnState, Metrics.OnStateChange with Disconnected and Closed), the facts for OnNodeEvent and the Logger's entries. What is still queued then is dropped and counted, and a callback still running is left running, counted (since v0.12.0). Close also returns when its context ends first.
+
+```go
 const MaxQueuedLogEntries = 1024
 ```
 
@@ -102,10 +108,12 @@ String returns "topic" or "user-property".
 ```go
 type DeliveryStats struct {
 	// NotificationsDropped counts the callbacks not called: the delivery
-	// worker held MaxQueuedNotifications, or Close dropped them.
+	// worker held MaxQueuedNotifications, or Close dropped them once
+	// MaxCloseDrain had passed, or they came after Close.
 	NotificationsDropped uint64
 	// LogEntriesDropped counts the log entries not written: the Logger's
-	// queue held MaxQueuedLogEntries.
+	// queue held MaxQueuedLogEntries, or Close dropped them once
+	// MaxCloseDrain had passed, or they were made after Close.
 	LogEntriesDropped uint64
 	// DecisionsAbandoned counts the decisions that did not return within
 	// the DecisionTimeout; DecisionsRunning those of them still running.

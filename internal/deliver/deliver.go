@@ -20,10 +20,12 @@
 // once nothing is left, so that a runtime that was disconnected and dropped
 // without Close leaves no goroutine. It runs each call as the application's
 // code of its run (routine.Run.App), so the runtime's Close does not wait
-// for a call that blocks; Stop drops what is still queued and ends it.
+// for a call that blocks. The runtime's Close waits for what is queued
+// within its bound (Settle), then Stop drops what is left and ends it.
 package deliver
 
 import (
+	"context"
 	"sync"
 
 	"github.com/otfabric/go-sparkplugb/internal/routine"
@@ -47,7 +49,9 @@ type Worker struct {
 	stopped    bool
 	keep       bool // the goroutine waits for the next delivery (Keep)
 	dropped    uint64
-	idle       sync.Cond // broadcast once nothing is queued or delivered (WaitIdle)
+	gid        uint64        // the worker's goroutine while it runs (routine.ID), 0 if unknown
+	idle       sync.Cond     // broadcast once nothing is queued or delivered (WaitIdle)
+	idled      chan struct{} // closed, and cleared, once nothing is queued or delivered (Settle)
 }
 
 type entry struct {
@@ -145,6 +149,10 @@ func (w *Worker) wakeLocked() {
 // of g. A call that ends the goroutine with runtime.Goexit cannot be
 // stopped: the rest is delivered on a new goroutine.
 func (w *Worker) deliver(r *routine.Run) {
+	id := routine.ID()
+	w.mu.Lock()
+	w.gid = id
+	w.mu.Unlock()
 	returned := false
 	defer func() {
 		if returned {
@@ -205,7 +213,43 @@ func (w *Worker) deliver(r *routine.Run) {
 	}
 }
 
-func (w *Worker) idleLocked() { w.idle.Broadcast() }
+func (w *Worker) idleLocked() {
+	w.idle.Broadcast()
+	if w.idled != nil {
+		close(w.idled)
+		w.idled = nil
+	}
+}
+
+// Settle waits until nothing is queued or being delivered, and reports
+// whether that came: false when ctx ended first, and at once, without
+// waiting, when it is called on the worker's goroutine (a callback that
+// called the runtime's Close), which cannot deliver while it waits.
+func (w *Worker) Settle(ctx context.Context) bool {
+	self := routine.ID()
+	w.mu.Lock()
+	for {
+		if w.stopped || !w.delivering && w.head == len(w.queue) {
+			w.mu.Unlock()
+			return true
+		}
+		if w.started && self != 0 && w.gid == self {
+			w.mu.Unlock()
+			return false
+		}
+		if w.idled == nil {
+			w.idled = make(chan struct{})
+		}
+		idled := w.idled
+		w.mu.Unlock()
+		select {
+		case <-idled:
+		case <-ctx.Done():
+			return false
+		}
+		w.mu.Lock()
+	}
+}
 
 // Stop drops what is queued, counted with the notifications dropped, queues
 // nothing more and ends the worker's goroutine. A call under way goes on:

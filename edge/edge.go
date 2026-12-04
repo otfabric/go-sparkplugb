@@ -1031,9 +1031,23 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 // node and ends (since v0.11.0; before, Close waited for it). So Close
 // called from such a callback, directly or through another goroutine, does
 // not wait for itself. When ctx ends before the node's own work, Close
-// stops waiting and returns an error that matches ctx's. A callback the
-// transport is running when Close is called (OnNodeCmd, OnDeviceCmd) may
-// finish after Close has returned.
+// stops waiting and returns an error that matches ctx's.
+//
+// Close calls no callback on its caller's goroutine. The delivery worker
+// calls what was queued before Close (the command handlers, OnCommand,
+// OnHostState) and what Close makes (OnState and Metrics.OnStateChange with
+// Disconnected and Closed, Metrics.OnPublish of the NDEATH, the Logger's
+// entries), in order, and Close waits for it for up to
+// sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery
+// worker that calls Close is not waited for. What is still queued then is
+// dropped and counted (DeliveryStats), and a callback still running is left
+// running and counted. Once Close has returned, neither the node's
+// goroutines nor the transport's call a callback, but one left running: a
+// command the transport delivers after that is reported to no one, and
+// counted (since v0.12.0; before, Close called
+// those callbacks on its caller's goroutine and waited for them without
+// bound, and dropped what was queued, and a late command's OnCommand was
+// called on the transport's goroutine).
 //
 // Close is safe to call more than once and from several goroutines: the
 // first call closes the node, the others return nil at once.
@@ -1047,18 +1061,26 @@ func (n *Node) Close(ctx context.Context) error {
 	n.mu.Unlock()
 	n.stop()
 
-	err := n.Disconnect(ctx)
+	// The application's code that closing makes (OnState with Disconnected
+	// and Closed, Metrics.OnPublish of the NDEATH, the Logger) goes to the
+	// delivery worker, not to the caller of Close: Close waits for it
+	// within MaxCloseDrain.
+	err := n.Disconnect(routine.Queued(ctx))
 	n.mu.Lock()
 	n.setState(Closed)
 	n.mu.Unlock()
-	n.deliverTransitions()
-	n.worker.Stop() // what it has not delivered is dropped, counted
+	drain, cancel := context.WithTimeout(ctx, sparkplugb.MaxCloseDrain)
+	defer cancel()
+	n.stateDrain.Kick()
+	n.worker.Settle(drain)
 	abandoned, werr := n.owned.Wait(ctx)
 	if abandoned > 0 {
 		n.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
 	}
+	n.worker.Settle(drain)
+	n.worker.Stop() // what it has not delivered is dropped, counted
 	if n.logq != nil {
-		n.logq.Flush()
+		n.logq.Discard()
 	}
 	if err == nil && werr != nil {
 		err = fmt.Errorf("sparkplugb: close: %w", werr)
@@ -1291,10 +1313,10 @@ func (n *Node) unlockSeq(ctx context.Context) {
 
 // reportPublish calls Metrics.OnPublish with p: on the caller's goroutine,
 // or through the delivery worker when ctx is of a goroutine of the node's
-// own (routine.Owned), a rebirth, which then goes on at once. Called with
-// none of the node's locks held.
+// own (routine.Owned), a rebirth, or of Close (routine.Queued), which then
+// goes on at once. Called with none of the node's locks held.
 func (n *Node) reportPublish(ctx context.Context, p publication) {
-	if routine.Owned(ctx) {
+	if routine.Queues(ctx) {
 		if !n.nopMetrics {
 			n.observe("Metrics.OnPublish", func() { n.cfg.Metrics.OnPublish(p.mt.String(), p.d, p.err) })
 		}

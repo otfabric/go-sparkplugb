@@ -80,6 +80,9 @@ type Application struct {
 	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
 	// held MaxQueuedNodeEvents (event).
 
+	// eventsOff is set once Close has stopped the delivery worker: a fact
+	// found after that is not queued, and counted in eventsDropped.
+
 	// The delivery worker (policy 1.8, internal/deliver): the callbacks of
 	// the messages, the facts, the transitions the transport's goroutine and
 	// the runtime's own goroutines make, and the Logger's entries (logq, nil
@@ -109,7 +112,9 @@ Close disconnects the application, as Disconnect does, and closes it: Connect th
 
 A command on its way to the transport when Close is called ends with it: once Close has disconnected the transport, the context the transport has for the command ends. An error the transport returns for it comes back wrapped, so that it matches ErrClosed as well as the transport's error (with PahoTransport, mqtt.ErrConnectionLost). Close does not wait for the command.
 
-Close returns once the work of the application on the goroutines it started has ended: the rebirth requests on their way, which end with Close, and the timers of the application, which it stops. It does not wait for the application's code those goroutines run (OnNodeEvent, the Logger): a goroutine in such a call when Close is ready to return is left running and counted, and once the call returns it sends nothing and ends (since v0.11.0; before, Close waited for it). When ctx ends before the application's own work, Close stops waiting and returns an error that matches ctx's. A callback the transport is running when Close is called (OnNodeData, say) may finish after Close has returned. A message the transport delivers after Close, or after Disconnect, is dropped: it changes nothing and reaches no callback.
+Close returns once the work of the application on the goroutines it started has ended: the rebirth requests on their way, which end with Close, and the timers of the application, which it stops. It does not wait for the application's code those goroutines run (OnNodeEvent, the Logger): a goroutine in such a call when Close is ready to return is left running and counted, and once the call returns it sends nothing and ends (since v0.11.0; before, Close waited for it). When ctx ends before the application's own work, Close stops waiting and returns an error that matches ctx's. A message the transport delivers after Close, or after Disconnect, is dropped: it changes nothing and reaches no callback.
+
+Close calls no callback on its caller's goroutine. The delivery worker calls what was queued before Close and what Close makes (OnState and Metrics.OnStateChange with Disconnected and Closed, the facts for OnNodeEvent, the Logger's entries), in order, and Close waits for it for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery worker that calls Close is not waited for. What is still queued then is dropped and counted (DeliveryStats, NodeEventsDropped), and a callback still running is left running and counted. Once Close has returned, neither the application's goroutines nor the transport's call a callback, but one left running: what they find is dropped and counted (since v0.12.0; before, Close called the transitions, the facts and the Logger on its caller's goroutine and waited for them without bound, and dropped what was queued, and the facts and log entries found after Close were delivered on the goroutine that found them).
 
 Close is safe to call more than once and from several goroutines: the first call closes the application, the others return nil at once.
 

@@ -59,19 +59,20 @@ func (a *App) observe(name string, f func()) {
 
 // kickEvents has the delivery worker deliver the facts queued for
 // Config.OnNodeEvent, from the transport's goroutine. Once Close has stopped
-// the worker, it delivers them itself: the connection has ended, and with it
-// the transport's need for its goroutine.
+// the worker, nothing delivers them: they are dropped and counted
+// (NodeEventsDropped), never delivered on the transport's goroutine.
 func (a *App) kickEvents() {
 	if a.cfg.OnNodeEvent != nil && !a.eventsDrain.Kick() {
-		a.deliverEvents()
+		a.eventsDropped.Add(uint64(a.events.Discard()))
 	}
 }
 
 // notifyFrom delivers the queued transitions: on the caller's goroutine, or
 // through the delivery worker when ctx is of a goroutine of the host's
-// own (routine.Owned), which runs no application code.
+// own (routine.Owned), which runs no application code, or of Close
+// (routine.Queued), which waits for it within MaxCloseDrain only.
 func (a *App) notifyFrom(ctx context.Context) {
-	if routine.Owned(ctx) {
+	if routine.Queues(ctx) {
 		a.stateDrain.Kick()
 		return
 	}

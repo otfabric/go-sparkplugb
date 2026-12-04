@@ -128,6 +128,23 @@ func Owned(ctx context.Context) bool {
 	return ok
 }
 
+type queuedKey struct{}
+
+// Queued returns parent marked for the code that takes it to queue the
+// application's code it would call for the runtime's delivery worker, as on
+// a goroutine of a group (Owned), instead of calling it on the caller's
+// goroutine: Close, which waits for that code only within its bound.
+func Queued(parent context.Context) context.Context {
+	return context.WithValue(parent, queuedKey{}, true)
+}
+
+// Queues reports whether the code that takes ctx queues the application's
+// code for the delivery worker: ctx carries a run (Owned) or was marked by
+// Queued.
+func Queues(ctx context.Context) bool {
+	return Owned(ctx) || ctx.Value(queuedKey{}) != nil
+}
+
 // App calls f, the application's code, as part of the run that ctx carries
 // (Run.Context). With none, it just calls f: a goroutine that is not one of
 // a group (the caller of Connect, say) is not waited for.

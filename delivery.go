@@ -32,6 +32,15 @@ const MaxAbandonedDecisions = 4
 // counted in DeliveryStats.NotificationsDropped.
 const MaxQueuedNotifications = 1024
 
+// MaxCloseDrain bounds how long the Close of a runtime waits for its
+// delivery worker to call what is queued for it: the callbacks of the
+// messages received before Close, the transitions Close makes (OnState,
+// Metrics.OnStateChange with Disconnected and Closed), the facts for
+// OnNodeEvent and the Logger's entries. What is still queued then is
+// dropped and counted, and a callback still running is left running,
+// counted (since v0.12.0). Close also returns when its context ends first.
+const MaxCloseDrain = time.Second
+
 // MaxQueuedLogEntries is how many entries a runtime holds for its Logger,
 // written by its delivery worker. An entry beyond it is dropped, and counted
 // in DeliveryStats.LogEntriesDropped.
@@ -41,10 +50,12 @@ const MaxQueuedLogEntries = 1024
 // application's code (since v0.11.0).
 type DeliveryStats struct {
 	// NotificationsDropped counts the callbacks not called: the delivery
-	// worker held MaxQueuedNotifications, or Close dropped them.
+	// worker held MaxQueuedNotifications, or Close dropped them once
+	// MaxCloseDrain had passed, or they came after Close.
 	NotificationsDropped uint64
 	// LogEntriesDropped counts the log entries not written: the Logger's
-	// queue held MaxQueuedLogEntries.
+	// queue held MaxQueuedLogEntries, or Close dropped them once
+	// MaxCloseDrain had passed, or they were made after Close.
 	LogEntriesDropped uint64
 	// DecisionsAbandoned counts the decisions that did not return within
 	// the DecisionTimeout; DecisionsRunning those of them still running.

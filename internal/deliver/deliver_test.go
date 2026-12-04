@@ -321,9 +321,9 @@ func (l *logRecorder) Errorf(f string, a ...any) { l.add("E " + fmt.Sprintf(f, a
 
 var _ sparkplugb.Logger = (*logRecorder)(nil)
 
-// The Logger's entries are written by the worker, in order, bounded; Close
-// (Flush) writes what is left on its caller, and an entry made after Stop is
-// written by the goroutine that made it.
+// The Logger's entries are written by the worker, in order, bounded. Once
+// the worker has stopped, the entries it did not write and those made after
+// are dropped and counted (Discard), never written by another goroutine.
 func TestLogger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
@@ -348,21 +348,26 @@ func TestLogger(t *testing.T) {
 			t.Errorf("Dropped %d", q.Dropped())
 		}
 		w.Stop() // the entries' drain is dropped with the queue
-		q.Flush()
-		q.Warnf("late") // after Stop: on this goroutine
+		q.Discard()
+		q.Warnf("late") // after Stop: dropped, not written on this goroutine
 		close(release)
 		synctest.Wait()
-		if got, want := l.get()[2:], []string{"I 1", "I 2", "W late"}; !slices.Equal(got, want) {
-			t.Errorf("written %v, want %v", got, want)
+		if got := l.get(); len(got) != 2 {
+			t.Errorf("written %v after Stop, want nothing more", got[2:])
+		}
+		if q.Dropped() != 4 {
+			t.Errorf("Dropped %d, want 4 (one over the bound, two discarded, one late)", q.Dropped())
 		}
 	})
 }
 
-// Flush, and an entry made after Stop, leave the entries to the worker while
-// it writes them, so the application's Logger is never called by two
-// goroutines at once; a Logger that ends its goroutine loses only its entry
-// (C10, C11).
-func TestLoggerFlushWhileWriting(t *testing.T) {
+// An entry made once the worker has stopped drops it and the entries still
+// queued, counted, on the goroutine that made it, which does not call the
+// Logger; the worker, abandoned in the Logger, writes nothing more once it
+// returns. The application's Logger is never called by two goroutines at
+// once, nor by a goroutine that is not the worker's; a Logger that ends its
+// goroutine loses only its entry (C10, C11).
+func TestLoggerAfterStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
 		w := New(&g, 4, guard)
@@ -373,13 +378,62 @@ func TestLoggerFlushWhileWriting(t *testing.T) {
 		q.Infof("2")
 		synctest.Wait()
 		w.Stop()
-		q.Flush()       // returns at once: the worker writes them
-		q.Infof("late") // after Stop, while the worker writes: left to it, not written beside it
+		q.Infof("late") // returns at once: dropped, with "2"
+		if q.Dropped() != 2 {
+			t.Errorf("Dropped %d after the late entry, want 2", q.Dropped())
+		}
 		close(l.block)
 		synctest.Wait()
-		if got := l.get(); !slices.Equal(got, []string{"I 1", "I 2", "I late"}) {
+		if got := l.get(); !slices.Equal(got, []string{"I 1"}) {
 			t.Errorf("written %v", got)
 		}
+		if g.Len() != 0 {
+			t.Errorf("%d goroutines left", g.Len())
+		}
+	})
+}
+
+// Settle waits for what is queued and delivered, within its context, and
+// does not wait when called by a callback of the worker (C4, C11).
+func TestWorkerSettle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, guard)
+		if !w.Settle(context.Background()) {
+			t.Error("Settle false on an idle worker")
+		}
+		var got record
+		w.Push("a", func() { got.add("a") })
+		w.Push("b", func() { got.add("b") })
+		if !w.Settle(context.Background()) || !slices.Equal(got.get(), []string{"a", "b"}) {
+			t.Errorf("Settle returned before the queue was delivered: %v", got.get())
+		}
+
+		entered, release := make(chan struct{}), make(chan struct{})
+		w.Push("block", func() { close(entered); <-release })
+		<-entered
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		start := time.Now()
+		if w.Settle(ctx) {
+			t.Error("Settle true while a callback blocks")
+		}
+		if d := time.Since(start); d != time.Second {
+			t.Errorf("Settle returned after %v, want its context's 1s", d)
+		}
+		cancel()
+		close(release)
+
+		// Called by a callback of the worker: it does not wait for itself.
+		self := make(chan bool, 1)
+		w.Push("self", func() { self <- w.Settle(context.Background()) })
+		if <-self {
+			t.Error("Settle true on the worker's goroutine while it delivers")
+		}
+		w.Stop()
+		if !w.Settle(context.Background()) {
+			t.Error("Settle false once stopped")
+		}
+		synctest.Wait()
 		if g.Len() != 0 {
 			t.Errorf("%d goroutines left", g.Len())
 		}

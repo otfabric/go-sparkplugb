@@ -14,10 +14,9 @@ import (
 // the runtime's own make their entries and go on.
 //
 // The entries are bounded at max; an entry beyond it is dropped and counted.
-// The runtime's Close writes what is left on its caller's goroutine once
-// the worker has stopped (Flush), and an entry made after that is written on
-// the goroutine that made it, as before v0.11.0, unless another goroutine is
-// writing entries: one goroutine at a time calls the application's Logger.
+// Only the worker writes them, one goroutine at a time: once it has stopped
+// (the runtime's Close), the entries it did not write and those made after
+// are dropped and counted, never written on another goroutine.
 type Logger struct {
 	l     sparkplugb.Logger
 	max   int
@@ -26,6 +25,7 @@ type Logger struct {
 	mu      sync.Mutex
 	entries []logEntry
 	writing bool // a goroutine writes the entries (writeAll)
+	stopped bool // the worker has stopped: nothing writes entries any more (Discard)
 	dropped uint64
 }
 
@@ -54,15 +54,15 @@ func NewLogger(w *Worker, l sparkplugb.Logger, max int) *Logger {
 
 func (q *Logger) add(level logLevel, format string, args []any) {
 	q.mu.Lock()
-	if len(q.entries) >= q.max {
+	if q.stopped || len(q.entries) >= q.max {
 		q.dropped++
 		q.mu.Unlock()
 		return
 	}
 	q.entries = append(q.entries, logEntry{level, format, args})
 	q.mu.Unlock()
-	if !q.drain.Kick() { // the worker was stopped
-		q.writeAll()
+	if !q.drain.Kick() { // the worker was stopped: nothing will write it
+		q.Discard()
 	}
 }
 
@@ -74,12 +74,12 @@ func (q *Logger) Errorf(format string, args ...any) { q.add(levelError, format, 
 // write is the worker's drain: it writes the queued entries (writeAll).
 func (q *Logger) write() { q.writeAll() }
 
-// writeAll writes the queued entries on the calling goroutine, one at a
-// time, in order, unless another goroutine writes them: one goroutine at a
-// time calls the application's Logger, which writes the entries added
-// meanwhile too. A Logger that ends the goroutine with runtime.Goexit loses
-// its entry; the rest are written by the next goroutine of the worker, or,
-// once it was stopped, by the next goroutine that logs or flushes.
+// writeAll writes the queued entries on the worker's goroutine, one at a
+// time, in order, unless another goroutine of the worker writes them: one
+// goroutine at a time calls the application's Logger, which writes the
+// entries added meanwhile too. A Logger that ends the goroutine with
+// runtime.Goexit loses its entry; the rest are written by the next goroutine
+// of the worker.
 func (q *Logger) writeAll() {
 	q.mu.Lock()
 	if q.writing {
@@ -123,10 +123,15 @@ func (q *Logger) writeAll() {
 	}
 }
 
-// Flush writes the queued entries on the calling goroutine: the runtime's
-// Close, once the worker was stopped. While another goroutine writes
-// entries, it writes these too, and Flush leaves them to it.
-func (q *Logger) Flush() { q.writeAll() }
+// Discard drops the queued entries and every entry made from now on,
+// counted: the runtime's Close, once the worker has stopped.
+func (q *Logger) Discard() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopped = true
+	q.dropped += uint64(len(q.entries))
+	q.entries = nil
+}
 
 // Dropped returns the number of entries not written.
 func (q *Logger) Dropped() uint64 {

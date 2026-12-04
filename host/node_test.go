@@ -305,8 +305,13 @@ func TestAuthorizeNodeLate(t *testing.T) {
 			if handled, _, _ := r.snapshot(); len(handled) != 0 || r.a.GetNode("g1", "n1") != nil {
 				t.Errorf("handled %q", handled)
 			}
-			if e, ok := r.has(sparkplugb.EventNodeDecisionEnded); !ok || !errors.Is(e.Err, sparkplugb.ErrDecisionEnded) {
-				t.Errorf("events %v", r.kinds())
+			// Close ends the decision, and its fact can come once Close has
+			// stopped the delivery worker: then it is dropped and counted,
+			// not delivered on the transport's goroutine (since v0.12.0).
+			e, ok := r.has(sparkplugb.EventNodeDecisionEnded)
+			dropped := end == "close" && !ok && r.a.NodeEventsDropped() == 1
+			if !dropped && (!ok || !errors.Is(e.Err, sparkplugb.ErrDecisionEnded)) {
+				t.Errorf("events %v, %d dropped", r.kinds(), r.a.NodeEventsDropped())
 			}
 			if ctxErr.Load() != context.Canceled.Error() {
 				t.Errorf("decision context %v", ctxErr.Load())

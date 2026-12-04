@@ -45,9 +45,13 @@ func NewDecider(g *routine.Group, budget int) *Decider { return &Decider{g: g, b
 // long. It returns nil once f returned; ErrExited when f ended its goroutine;
 // ctx's error (context.DeadlineExceeded after timeout), f abandoned, when
 // the wait ended first; and ErrBusy, without calling f, while budget
-// abandoned decisions run. f must not panic: it guards the application's
+// abandoned decisions run, and ctx's error, without calling f, when ctx
+// has ended already. f must not panic: it guards the application's
 // code (callback.Try). The caller reads what f sets only after nil.
 func (d *Decider) Decide(ctx context.Context, timeout time.Duration, f func(ctx context.Context)) error {
+	if err := ctx.Err(); err != nil { // the connection or the runtime ended: f is not asked
+		return err
+	}
 	d.mu.Lock()
 	if d.abandoned >= d.budget {
 		d.busy++
