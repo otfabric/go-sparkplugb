@@ -14,7 +14,7 @@ Set `Config.Logger` (`sparkplugb.Logger`). `sparkplugb.NewSlogLogger` adapts an 
 
 `host` and `app` quote the group, edge node and device IDs of a received topic in their entries (`"group/node"`, Go syntax), since the IDs may hold control characters.
 
-A `Logger` is called from many goroutines, sometimes with a lock of the runtime held: it must not block or call the runtime. A `Logger` method that does not return normally loses its entry, and is reported once through the `Logger`'s `Errorf`. Credentials are never logged (`TestE2E_brokerLogin` checks that). Broker URLs are, so keep credentials out of them.
+A `Logger` is called from many goroutines, with no lock of the runtime held (since v0.10.2): it must not block, and it may call the runtime. An entry made while the runtime holds a lock is written by the same goroutine once it has released it; a state transition is logged after `OnState` has been called with it. A `Logger` method that does not return normally loses its entry, and is reported once through the `Logger`'s `Errorf`. Credentials are never logged (`TestE2E_brokerLogin` checks that). Broker URLs are, so keep credentials out of them.
 
 The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error); not User Properties or credentials.
 `mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, on the transport's goroutine before the runtime's handler: [mqtt5/README.md](mqtt5/README.md).

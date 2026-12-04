@@ -327,9 +327,17 @@ func TestNodeEvents(t *testing.T) {
 	r.tr.deliver("spBv1.0/g1", nil)                                       // topic that does not parse
 	r.tr.deliver(nodeMsgTopic(topic.NDEATH, "n1", ""), sessDeath(9))      // another bdSeq
 	r.tr.deliver(nodeMsgTopic(topic.NDATA, "n2", ""), sessMsg(1, 50))     // unknown node
+	// Both requests reported: each goroutine reports its request after the
+	// transport took the NCMD, so two NCMDs do not mean two events yet.
 	waitFor(t, func() bool {
-		_, ok := r.has(sparkplugb.EventRebirthRequested)
-		return ok && ncmds(r.tr) >= 2
+		_, _, events := r.snapshot()
+		requested := 0
+		for _, e := range events {
+			if e.Kind == sparkplugb.EventRebirthRequested {
+				requested++
+			}
+		}
+		return requested >= 2 && ncmds(r.tr) >= 2
 	})
 	gap, ok := r.has(sparkplugb.EventSeqGap)
 	if !ok || gap.Seq != 5 || gap.Expected != 1 || gap.BdSeq != 3 || !gap.HasBdSeq || gap.Type != topic.NDATA || gap.EdgeNodeID != "n1" {

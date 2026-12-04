@@ -65,6 +65,18 @@ Allocation budgets: `TestDecodeLimitsAllocationBudget` (`MaxArrayElements`, `Max
 | An observation that panics changes nothing | `TestNodeEventPanicChangesNothing`; the edge's reports through `callback.Run` |
 | Nothing more allocated unset | `TestCommandPathAllocsUnset` (NCMD 10, `PublishNodeData` 11), `TestDataPathAllocsUnset` in `host` and `app` (NDATA 30): the counts of v0.8.0, go1.27.4 |
 
+## Application code isolation (policy 1.8)
+
+The rows of otfabric/engineering `standards/concurrency.md` (C1 to C12) that this module covers so far. The others are open with the findings of the policy 1.8 gap assessment (SPB-1 to SPB-10).
+
+| Row | What | Tests |
+|---|---|---|
+| C1 A callback blocks | A blocking `Logger` holds no lock of the runtime | `TestBlockedLoggerHoldsNoLock` (edge), `TestLoggerOutsideLocks/block` (host, app) |
+| C2 A callback re-enters | A `Logger` that calls the runtime | `TestLoggerCallsNode` (edge), `TestLoggerOutsideLocks/reenter` (host, app) |
+| C7 A result after the end of its session | A message delivered after `Disconnect`, `Close` or a lost connection is dropped | `TestCommandAfterSessionEnd` (edge), `TestHostDropsMessagesAfterSessionEnd`, `TestApplicationDropsMessagesAfterSessionEnd` |
+| C10 Panic or `runtime.Goexit` | A `Logger` that calls `runtime.Goexit` leaves no lock held and loses no transition | `TestLoggerGoexitLeavesNoLockHeld` (edge), `TestLoggerOutsideLocks/goexit` (host, app); the callbacks: the tests of "Decision points and facts" |
+| C12 No callback configured | Nothing more allocated | `TestCommandPathAllocsUnset`, `TestDataPathAllocsUnset` |
+
 ## Lifecycle matrix
 
 The long-lived types: `edge.Node`, `host.App`, `app.Application` and `mqtt.PahoTransport`. A row is covered by the tests named, n/a with the reason, or a gap.

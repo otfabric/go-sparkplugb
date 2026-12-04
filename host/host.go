@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
@@ -178,6 +179,7 @@ type App struct {
 	transport mqtt.Transport
 
 	mu            sync.RWMutex
+	logs          callback.Held // log entries made with mu held, written by unlock
 	state         State
 	closed        bool // Close was called: Connect refuses, and one in progress ends with ErrClosed
 	nodes         map[string]*EdgeNodeState
@@ -228,6 +230,10 @@ type App struct {
 	connCtx context.Context
 	connEnd context.CancelFunc
 	events  callback.Queue[sparkplugb.NodeEvent] // facts not yet delivered (deliverEvents)
+
+	// lateDropped counts the messages dropped because their connection had
+	// ended or been replaced when they arrived (makeHandler).
+	lateDropped atomic.Uint64
 }
 
 // transition is a change of the host's state, for StateHandler.
@@ -277,7 +283,7 @@ func New(transport mqtt.Transport, cfg Config) (*App, error) {
 func (a *App) Connect(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
-		a.mu.Unlock()
+		a.unlock()
 		return ErrClosed
 	}
 	a.setState(Connecting)
@@ -287,7 +293,7 @@ func (a *App) Connect(ctx context.Context) error {
 		a.connEnd()
 	}
 	a.connCtx, a.connEnd = context.WithCancel(a.life)
-	a.mu.Unlock()
+	a.unlock()
 	a.notify()
 	handler := a.makeHandler(gen)
 
@@ -352,7 +358,7 @@ func (a *App) Connect(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	if a.connEndedLocked(gen) {
-		a.mu.Unlock()
+		a.unlock()
 		// Close or Disconnect came while the birth was on its way: they
 		// wait for stateMu, so the death goes out here, after the birth.
 		err := a.abortConnect(ctx, gen, true, errConnectEnded)
@@ -361,7 +367,7 @@ func (a *App) Connect(ctx context.Context) error {
 		return err
 	}
 	a.setState(Connected)
-	a.mu.Unlock()
+	a.unlock()
 	a.stateMu.Unlock()
 	a.notify()
 
@@ -385,7 +391,7 @@ func (a *App) connectFailed(gen uint64, err error) error {
 	if !closed && a.gen == gen {
 		a.setState(Disconnected)
 	}
-	a.mu.Unlock()
+	a.unlock()
 	a.notify()
 	if closed {
 		return ErrClosed
@@ -436,7 +442,7 @@ func (a *App) abortConnect(ctx context.Context, gen uint64, birthSent bool, err 
 	if current {
 		w = a.gens.Begin(gen)
 	}
-	a.mu.Unlock()
+	a.unlock()
 
 	if current {
 		func() {
@@ -473,14 +479,14 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 	a.stateMu.Lock()
 	a.mu.Lock()
 	if a.state == Closed || a.state == Disconnected || gen != 0 && a.gen != gen {
-		a.mu.Unlock()
+		a.unlock()
 		a.stateMu.Unlock()
 		return nil
 	}
 	a.setState(Disconnected)
 	a.stopTimers()
 	w := a.gens.Begin(a.gen)
-	a.mu.Unlock()
+	a.unlock()
 
 	var err error
 	func() {
@@ -511,14 +517,16 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 // Close returns once the goroutines the host started have ended: the
 // rebirth requests on their way, which end with Close, and the timers of
 // the host, which it stops. A callback the transport is running when Close
-// is called (OnNodeData, say) may finish after Close has returned.
+// is called (OnNodeData, say) may finish after Close has returned. A message
+// the transport delivers after Close, or after Disconnect, is dropped: it
+// changes nothing and reaches no callback.
 //
 // Close is safe to call more than once and from several goroutines: the
 // first call closes the host, the others return nil at once.
 func (a *App) Close(ctx context.Context) error {
 	a.mu.Lock()
 	if a.closed {
-		a.mu.Unlock()
+		a.unlock()
 		return nil
 	}
 	a.closed = true
@@ -526,7 +534,7 @@ func (a *App) Close(ctx context.Context) error {
 		a.sweepTimer.Stop()
 		a.sweepTimer = nil
 	}
-	a.mu.Unlock()
+	a.unlock()
 	a.stop()
 
 	err := a.Disconnect(ctx)
@@ -536,7 +544,7 @@ func (a *App) Close(ctx context.Context) error {
 	a.mu.Lock()
 	a.setState(Closed)
 	a.stopTimers() // also those armed after the connection was lost
-	a.mu.Unlock()
+	a.unlock()
 	a.notify()
 	a.owned.Wait()
 	return err
@@ -708,14 +716,16 @@ func (a *App) makeConnLostHandler(gen uint64) func(error) {
 	return func(err error) {
 		a.mu.Lock()
 		if a.gen != gen || a.state == Closed || a.state == Disconnected {
-			a.mu.Unlock()
+			a.unlock()
 			return
 		}
-		a.cfg.Logger.Warnf("transport lost: %v", err)
 		a.stopTimers()
 		a.setState(Disconnected)
-		a.mu.Unlock()
+		a.unlock()
 		a.notify()
+		// Logged last, with no lock held: a Logger that ends this goroutine
+		// loses only its entry.
+		a.cfg.Logger.Warnf("transport lost: %v", err)
 	}
 }
 
@@ -729,20 +739,22 @@ func (a *App) setState(s State) {
 		a.connEnd() // the decisions of the connection end
 	}
 	if old != s {
-		a.cfg.Logger.Infof("host state: %s -> %s", old, s)
 		a.transitions.Push(transition{old, s})
 		a.gens.Kick() // WaitDisconnected
 	}
 }
 
 // notify delivers the queued state transitions to Metrics.OnStateChange and
-// OnState, in order. Called with none of the host's locks held.
+// OnState, in order, and logs each one after them: a Logger that ends its
+// goroutine with runtime.Goexit loses only its entry. Called with none of the
+// host's locks held, which the Logger, application code too, needs as well.
 func (a *App) notify() {
 	a.transitions.Deliver(func(tr transition) {
 		callback.Run(a.cfg.Logger, "Metrics.OnStateChange", func() { a.cfg.Metrics.OnStateChange(tr.old, tr.new) })
 		if a.cfg.OnState != nil {
 			callback.Run(a.cfg.Logger, "Config.OnState", func() { a.cfg.OnState(tr.old, tr.new) })
 		}
+		a.cfg.Logger.Infof("host state: %s -> %s", tr.old, tr.new)
 	})
 }
 
@@ -873,7 +885,7 @@ func (a *App) hold(t topic.Topic, data []byte) bool {
 func (a *App) holdLocked(t topic.Topic, data []byte, seq, ts uint64, checks sparkplugb.SessionChecks) (held, dropped bool, trimmed []topic.Topic) {
 	key := nodeKey(t.GroupID, t.EdgeNodeID)
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	now := time.Now()
 	a.sweep(now)
 	ns := a.nodes[key]
@@ -882,7 +894,7 @@ func (a *App) holdLocked(t topic.Topic, data []byte, seq, ts uint64, checks spar
 		expected := (ns.LastSeq + 1) % 256
 		if seq == expected {
 			if checks&sparkplugb.CheckOlderInSequence != 0 && isData(t.Type) && a.superseded(key, ts) {
-				a.cfg.Logger.Debugf("%s: dropped %s, seq %d: in sequence, published before the NBIRTH (CheckOlderInSequence)",
+				a.logs.Debugf("%s: dropped %s, seq %d: in sequence, published before the NBIRTH (CheckOlderInSequence)",
 					logNode(t), t.Type, seq)
 				return true, true, nil
 			}
@@ -890,7 +902,7 @@ func (a *App) holdLocked(t topic.Topic, data []byte, seq, ts uint64, checks spar
 			return false, false, nil
 		}
 		if a.superseded(key, ts) {
-			a.cfg.Logger.Debugf("%s: dropped %s, seq %d: published before the NBIRTH",
+			a.logs.Debugf("%s: dropped %s, seq %d: published before the NBIRTH",
 				logNode(t), t.Type, seq)
 			return true, true, nil
 		}
@@ -1048,7 +1060,7 @@ func (a *App) trimHeld(n, size int) (dropped []topic.Topic) {
 		drop[r.key][r.i] = true
 		a.heldDropped++
 		dropped = append(dropped, m.t)
-		a.cfg.Logger.Debugf("%q: dropped a held %s, seq %d: %d messages, %d bytes held",
+		a.logs.Debugf("%q: dropped a held %s, seq %d: %d messages, %d bytes held",
 			r.key, m.t.Type, m.seq, count, bytes)
 	}
 	for key, idx := range drop {
@@ -1114,7 +1126,7 @@ func (a *App) armSweep() {
 // sweepHeld is the sweep armSweep schedules.
 func (a *App) sweepHeld() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	a.lastSweep = time.Time{}
 	a.sweep(time.Now()) // with sweepTimer set, setHeld does not arm another
 	a.sweepTimer = nil
@@ -1191,7 +1203,7 @@ func (a *App) expectSession(t topic.Topic) {
 	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func() {
 		defer a.deliverEvents()
 		a.mu.Lock()
-		defer a.mu.Unlock()
+		defer a.unlock()
 		if _, pending := a.sessionTimers[key]; !pending {
 			return
 		}
@@ -1221,7 +1233,7 @@ func (a *App) drain(t topic.Topic) {
 		a.mu.Lock()
 		ns, held := a.nodes[key], a.held[key]
 		if ns == nil || len(held) == 0 {
-			a.mu.Unlock()
+			a.unlock()
 			return
 		}
 		expected := (ns.LastSeq + 1) % 256
@@ -1254,7 +1266,7 @@ func (a *App) drain(t topic.Topic) {
 				}
 			}
 		}
-		a.mu.Unlock()
+		a.unlock()
 		if !found {
 			return
 		}
@@ -1346,7 +1358,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 		e.BdSeq, e.HasBdSeq = bdSeqOf(p)
 		e.Seq = p.GetSeq()
 		a.event(e)
-		a.mu.Unlock()
+		a.unlock()
 		a.cfg.Logger.Debugf("%s: dropped NBIRTH: its session has ended", logNode(t))
 		if died {
 			a.nodeDied(t)
@@ -1414,7 +1426,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 			switch {
 			case a.superseded(key, m.ts): // of a session that has ended
 			case birthMs && isData(m.t.Type) && birthTS != 0 && m.ts == birthTS:
-				a.cfg.Logger.Debugf("%s: dropped %s, seq %d: in the NBIRTH's millisecond, before it (CheckBirthMillisecond)",
+				a.logs.Debugf("%s: dropped %s, seq %d: in the NBIRTH's millisecond, before it (CheckBirthMillisecond)",
 					logNode(t), m.t.Type, m.seq)
 			default:
 				m.nextSession = false // this NBIRTH starts their session
@@ -1429,7 +1441,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 		timer.Stop()
 		delete(a.reorderTimers, key)
 	}
-	a.mu.Unlock()
+	a.unlock()
 	a.sessionDropped(dropped)
 	a.heldDrops(trimmed)
 
@@ -1473,7 +1485,7 @@ func (a *App) handleNDEATH(t topic.Topic, data []byte) {
 					e := a.nodeEvent(sparkplugb.EventBdSeqMismatch, t)
 					e.BdSeq, e.Expected, e.Seq = m.GetLongValue(), ns.BdSeq, p.GetSeq()
 					a.event(e)
-					a.mu.Unlock()
+					a.unlock()
 					a.logWarn("NDEATH bdSeq mismatch for %s: got %d, expected %d",
 						logNode(t), m.GetLongValue(), ns.BdSeq)
 					return
@@ -1485,7 +1497,7 @@ func (a *App) handleNDEATH(t topic.Topic, data []byte) {
 			// published its NDEATH and then disconnected with reason code
 			// 0x04 (MQTT 5.0), as Sparkplug requires of it, or one delivered
 			// twice. It died once.
-			a.mu.Unlock()
+			a.unlock()
 			a.cfg.Logger.Debugf("NDEATH of %s, already offline: ignored", logNode(t))
 			return
 		}
@@ -1494,7 +1506,7 @@ func (a *App) handleNDEATH(t topic.Topic, data []byte) {
 			s.applied = nil // the next NBIRTH takes back nothing of a dead session
 		}
 	}
-	a.mu.Unlock()
+	a.unlock()
 
 	if ns != nil { // a node never born did not die
 		a.nodeDied(t)
@@ -1519,7 +1531,7 @@ func (a *App) handleDBIRTH(t topic.Topic, data []byte) {
 	var defs payload.TemplateDefs
 	if ns != nil {
 		if !a.validateSeq(ns, p.GetSeq(), t) {
-			a.mu.Unlock()
+			a.unlock()
 			return
 		}
 		defs = a.templates[nodeKey(t.GroupID, t.EdgeNodeID)]
@@ -1538,7 +1550,7 @@ func (a *App) handleDBIRTH(t topic.Topic, data []byte) {
 		}
 		ns.Devices[t.DeviceID] = ds
 	}
-	a.mu.Unlock()
+	a.unlock()
 
 	// The definitions of an NBIRTH are not changed once stored: they are
 	// checked against without the lock.
@@ -1568,7 +1580,7 @@ func (a *App) handleDDEATH(t topic.Topic, data []byte) {
 	}
 	if ns != nil {
 		if !a.validateSeq(ns, p.GetSeq(), t) {
-			a.mu.Unlock()
+			a.unlock()
 			return
 		}
 		if ds, ok := ns.Devices[t.DeviceID]; ok {
@@ -1576,7 +1588,7 @@ func (a *App) handleDDEATH(t topic.Topic, data []byte) {
 			ds.Stale = true
 		}
 	}
-	a.mu.Unlock()
+	a.unlock()
 
 	if a.cfg.OnDeviceDeath != nil {
 		callback.Run(a.cfg.Logger, "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
@@ -1599,7 +1611,7 @@ func (a *App) handleNDATA(t topic.Topic, data []byte) {
 	var defs payload.TemplateDefs
 	if ns != nil {
 		if !a.validateSeq(ns, p.GetSeq(), t) {
-			a.mu.Unlock()
+			a.unlock()
 			return
 		}
 		defs = a.templates[nodeKey(t.GroupID, t.EdgeNodeID)]
@@ -1610,7 +1622,7 @@ func (a *App) handleNDATA(t topic.Topic, data []byte) {
 			}
 		}
 	}
-	a.mu.Unlock()
+	a.unlock()
 
 	if ns != nil {
 		if err := defs.Check(p.Metrics, false); err != nil {
@@ -1639,7 +1651,7 @@ func (a *App) handleDDATA(t topic.Topic, data []byte) {
 	var defs payload.TemplateDefs
 	if ns != nil {
 		if !a.validateSeq(ns, p.GetSeq(), t) {
-			a.mu.Unlock()
+			a.unlock()
 			return
 		}
 		defs = a.templates[nodeKey(t.GroupID, t.EdgeNodeID)]
@@ -1652,7 +1664,7 @@ func (a *App) handleDDATA(t topic.Topic, data []byte) {
 			}
 		}
 	}
-	a.mu.Unlock()
+	a.unlock()
 
 	if ns != nil {
 		if err := defs.Check(p.Metrics, false); err != nil {
@@ -1702,20 +1714,20 @@ func (a *App) validateSeq(ns *EdgeNodeState, seq uint64, t topic.Topic) bool {
 		key := nodeKey(t.GroupID, t.EdgeNodeID)
 		if a.cfg.ReorderTimeout > 0 {
 			if _, pending := a.reorderTimers[key]; !pending && !a.closed {
-				a.logWarn("seq gap on %s: got %d, expected %d — waiting %v for reorder",
+				a.logs.Warnf("seq gap on %s: got %d, expected %d — waiting %v for reorder",
 					logNode(t), seq, expected, a.cfg.ReorderTimeout)
 				a.reorderTimers[key] = a.owned.AfterFunc(a.cfg.ReorderTimeout, func() {
 					defer a.deliverEvents()
 					a.mu.Lock()
 					_, stillPending := a.reorderTimers[key]
 					delete(a.reorderTimers, key)
-					a.mu.Unlock()
+					a.unlock()
 					if !stillPending {
 						return
 					}
 					a.mu.Lock()
 					a.askRebirth(t, sparkplugb.RebirthReorderTimeout, "reorder timeout")
-					a.mu.Unlock()
+					a.unlock()
 				})
 			}
 		} else {
@@ -1732,6 +1744,18 @@ func (a *App) validateSeq(ns *EdgeNodeState, seq uint64, t topic.Topic) bool {
 	return true
 }
 
+// unlock releases a.mu, then writes the log entries made while it was held
+// (a.logs): the Logger is application code, and runs with none of the
+// runtime's locks held. Every release of a.mu taken for writing goes through
+// unlock, so the entries are written by the goroutine that made them.
+func (a *App) unlock() {
+	logs := a.logs.Take()
+	a.mu.Unlock()
+	logs.Write(a.cfg.Logger)
+}
+
+// logWarn logs a warning. Called with none of the runtime's locks held; with
+// a.mu held, a.logs.Warnf keeps it for unlock.
 func (a *App) logWarn(format string, args ...any) {
 	a.cfg.Logger.Warnf(format, args...)
 }
@@ -1849,7 +1873,7 @@ func (a *App) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, reason str
 		return
 	}
 	if a.rebirthsInFlight >= maxRebirthRequests {
-		a.cfg.Logger.Debugf("%s: %s — rebirth not requested: %d requests on their way",
+		a.logs.Debugf("%s: %s — rebirth not requested: %d requests on their way",
 			logNode(t), reason, a.rebirthsInFlight)
 		if a.cfg.OnNodeEvent != nil {
 			e := a.nodeEvent(sparkplugb.EventRebirthNotRequested, rt)
@@ -1860,13 +1884,13 @@ func (a *App) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, reason str
 	}
 	a.rebirthAsked[key] = time.Now()
 	a.rebirthsInFlight++
-	a.logWarn("%s: %s — requesting rebirth", logNode(t), reason)
+	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
 	a.owned.Go(func() {
 		defer a.deliverEvents()
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--
-			a.mu.Unlock()
+			a.unlock()
 		}()
 		ctx, cancel := context.WithTimeout(a.life, 5*time.Second)
 		defer cancel()

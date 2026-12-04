@@ -27,6 +27,8 @@ var (
 ```go
 type App struct {
 
+	// log entries made with mu held, written by unlock
+
 	// Close was called: Connect refuses, and one in progress ends with ErrClosed
 
 	// state transitions not yet delivered (notify)
@@ -69,6 +71,9 @@ type App struct {
 
 	// facts not yet delivered (deliverEvents)
 
+	// lateDropped counts the messages dropped because their connection had
+	// ended or been replaced when they arrived (makeHandler).
+
 }
 ```
 
@@ -88,7 +93,7 @@ Close disconnects the host, as Disconnect does, and closes it: Connect then retu
 
 A command on its way to the transport when Close is called ends with it: once Close has disconnected the transport, the context the transport has for the command ends. An error the transport returns for it comes back wrapped, so that it matches ErrClosed as well as the transport's error (with PahoTransport, mqtt.ErrConnectionLost). Close does not wait for the command.
 
-Close returns once the goroutines the host started have ended: the rebirth requests on their way, which end with Close, and the timers of the host, which it stops. A callback the transport is running when Close is called (OnNodeData, say) may finish after Close has returned.
+Close returns once the goroutines the host started have ended: the rebirth requests on their way, which end with Close, and the timers of the host, which it stops. A callback the transport is running when Close is called (OnNodeData, say) may finish after Close has returned. A message the transport delivers after Close, or after Disconnect, is dropped: it changes nothing and reaches no callback.
 
 Close is safe to call more than once and from several goroutines: the first call closes the host, the others return nil at once.
 

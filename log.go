@@ -17,7 +17,10 @@ import (
 // subscribe; Info, what changes (a state transition, a rebirth); Warn,
 // what failed and is retried; Error, what fails a call or stops work.
 //
-// A Logger is called from many goroutines, and must not block.
+// A Logger is called from many goroutines, and must not block. The runtimes
+// call it with none of their locks held (since v0.10.2), so it may call
+// them; an entry made while a runtime holds a lock is written once it has
+// released it.
 type Logger interface {
 	Debugf(format string, args ...any)
 	Infof(format string, args ...any)

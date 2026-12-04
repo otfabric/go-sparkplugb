@@ -8,7 +8,9 @@
 // error of that code, or as if the call had returned.
 //
 // Queue delivers the state transitions of a runtime after its lock is
-// released, in the order they were made.
+// released, in the order they were made; Held keeps the log entries a
+// runtime makes with its lock held for the same goroutine to write once it
+// has released it.
 package callback
 
 import (
@@ -185,4 +187,51 @@ func Exits(f func(), onExit func()) {
 	}()
 	f()
 	returned = true
+}
+
+// Held keeps the log entries a runtime makes while it holds its lock, for
+// the goroutine that made them to write once it has released that lock
+// (Take, then Write): a Logger is application code, and runs with none of
+// the runtime's locks held. Held is guarded by the runtime's lock, taken
+// for writing; its zero value is ready to use. The arguments of an entry
+// are plain values (strings, numbers, errors), not state the lock guards.
+type Held struct{ entries []heldEntry }
+
+type heldEntry struct {
+	warn   bool // Warnf, else Debugf
+	format string
+	args   []any
+}
+
+// Debugf keeps a debug entry.
+func (h *Held) Debugf(format string, args ...any) {
+	h.entries = append(h.entries, heldEntry{format: format, args: args})
+}
+
+// Warnf keeps a warning.
+func (h *Held) Warnf(format string, args ...any) {
+	h.entries = append(h.entries, heldEntry{warn: true, format: format, args: args})
+}
+
+// Take returns the entries kept and forgets them; nil, without allocating,
+// when there are none. Called with the runtime's lock held.
+func (h *Held) Take() Entries {
+	e := h.entries
+	h.entries = nil
+	return Entries(e)
+}
+
+// Entries are log entries taken from a Held.
+type Entries []heldEntry
+
+// Write writes the entries through l, in the order they were made. Called
+// with none of the runtime's locks held.
+func (e Entries) Write(l sparkplugb.Logger) {
+	for _, x := range e {
+		if x.warn {
+			l.Warnf(x.format, x.args...)
+		} else {
+			l.Debugf(x.format, x.args...)
+		}
+	}
 }
