@@ -3,13 +3,13 @@
 ## v0.11.0
 
 **Date:** 2026-12-04
-**Previous release:** v0.10.1
+**Previous release:** v0.10.2
 
-Policy 1.8 (CONC-R01, CONC-R02), the findings to fix at once: the edge node stores its `bdSeq` outside its lock, fenced and within `Connect`'s context; `Close` of every runtime no longer waits for application code and returns at its context; no runtime calls the `Logger` with one of its locks held; and the host and the application drop the messages a transport delivers after their connection ended. This takes in the changes prepared as v0.10.2, which was not released. A minor release: `Close` and the `BdSeqStore` change behaviour ([docs/upgrading.md](docs/upgrading.md)).
+Policy 1.8 (CONC-R01, CONC-R02), the findings to fix at once: the edge node stores its `bdSeq` outside its lock, fenced and within `Connect`'s context, and `Close` of every runtime no longer waits for application code and returns at its context. A minor release: `Close` and the `BdSeqStore` change behaviour ([docs/upgrading.md](docs/upgrading.md)).
 
 Policy 1.8 status of this release, by the findings of the gap assessment (otfabric/engineering `audit/reviews/policy-1.8/go-sparkplugb.md`):
 
-- **Closed:** SPB-1 (the `BdSeqStore` under the node's lock: fenced persistence); SPB-3, the part to fix at once (the bound on `Close`: application code on the runtime's goroutines is accounted, and abandoned, counted); SPB-4, the part that logs under locks (`edge.Node.mu`, `host.App.mu` and `stateMu`, `app.Application.mu`); SPB-5.
+- **Closed:** SPB-1 (the `BdSeqStore` under the node's lock: fenced persistence); SPB-3, the part to fix at once (the bound on `Close`: application code on the runtime's goroutines is accounted, and abandoned, counted); SPB-4 (the part that logs under locks) and SPB-5 were closed in v0.10.2.
 - **Mitigated:** none.
 - **Open:** SPB-2 (the callbacks on Paho's router; this release documents the keep-alive consequence, LIMITATIONS.md, and changes nothing of it); SPB-4, the part on the router, which moves with SPB-2; SPB-3, the later part in which the runtime's goroutines run library code only and notify through the SPB-2 worker; SPB-6, SPB-7, SPB-8, SPB-9 and SPB-10. The policy pin stays at 1.7.
 
@@ -26,18 +26,12 @@ Policy 1.8 status of this release, by the findings of the gap assessment (otfabr
 - `edge.ConditionalBdSeqStore`: `StoreBdSeqIf(ctx, old, bdSeq)` writes only if the store holds the value loaded.
 - `edge.ErrBdSeqUncertain` and `edge.ErrBdSeqChanged` ([ERRORS.md](ERRORS.md)).
 
-### Fixed
-
-- **`edge`, `host`, `app`: the `Logger` is called with none of the runtime's locks held.** A state transition is logged where it is delivered, after `OnState` and `Metrics.OnStateChange`, and a lost connection after the transition. The other entries that `host` and `app` made with their lock held (a seq gap, a rebirth request or one not made, a held message dropped, a message dropped by a session check) are kept and written by the same goroutine once it has released the lock. Before, a `Logger` that blocked froze `State`, `Close` and message handling; one that called the runtime deadlocked; and one that ended its goroutine with `runtime.Goexit`, as a test logger calling `t.FailNow` does, left the lock held for good. The entries and their levels are unchanged; a transition's entry now comes after its `OnState` call.
-- **`host`, `app`: a message that the transport delivers after its connection ended is dropped.** This covers `Disconnect`, `Close` and a lost connection; a connection that a later one replaced was already covered. Before, `PahoTransport` could deliver, after `Close` returned, the messages it had queued behind a slow callback, and the runtime applied them: `OnNodeBirth` and `OnNodeData` were called and `GetNode` returned the node. Now they change no state and reach neither `Metrics.OnMessage` nor a callback, as the edge node already does with a late command (`CommandIgnored`). The drops are counted inside the runtime; no counter is exported.
-
 ### Documentation
 
 - docs/upgrading.md (new): what to do for each breaking change.
+- TESTING.md: the rows of policy 1.8 that this release adds: C9 and C11, and the store in C2.
 - API.md ("Lifecycle", "Callbacks"), ARCHITECTURE.md ("Goroutines"), ERRORS.md, OBSERVABILITY.md, LIMITATIONS.md, and the doc comments of `edge.BdSeqStore` and of `Close` in the three runtimes: the bound on `Close`, the fenced `bdSeq` store, and the new errors.
 - LIMITATIONS.md, ARCHITECTURE.md and API.md: a callback that blocks on `PahoTransport`'s ordered delivery goroutine long enough makes Paho's keep-alive fail, and the broker publishes the runtime's will while `State()` still reports connected (SPB-2, open).
-- API.md ("Callbacks"), OBSERVABILITY.md, LIMITATIONS.md and the doc comment of `sparkplugb.Logger`: the `Logger` runs with no lock held and may call the runtime. The doc comments of `host.App.Close` and `app.Application.Close`: late messages are dropped.
-- TESTING.md: the C rows of policy 1.8 that this release covers.
 
 ### Tests
 
@@ -46,6 +40,34 @@ Policy 1.8 status of this release, by the findings of the gap assessment (otfabr
 - `edge`: `TestConnectEndedDuringStore` (a `Disconnect` during `Load` or `Store`: no `Store` after the `Load`, nothing to the transport), `TestConnectEndedWhileWaitingForTransport` (a `Disconnect` while `Connect` waits for the previous connection: the transport is not connected), `TestCloseWhileConnectWaitsForStore` (`ErrClosed`, the store not called again), `TestOwnedGoroutinesLogAsApplicationCode` (the entries of a failed rebirth and of a walk its `RetryPolicy` ends).
 - C11, a callback blocked when `Close` is called: `Close` returns, the goroutine is counted as abandoned, and once the callback returns nothing more is sent and no goroutine remains. `edge`: `TestCloseWithBlockedStore`, `TestCloseWithBlockedOnPublish` (a rebirth an NCMD asked for), `TestCloseWithBlockedWalkCallbacks` (`OnState`, `Metrics.OnConnect`, `RetryPolicy`). `host`, `app`: `TestCloseWithBlockedCallback` (`OnNodeEvent` in a rebirth request, the `Logger` in the wait for a session and, `host`, for a reorder). `TestCloseContext` in all three; `internal/routine`: `TestWaitAbandonsApplicationCode`, `TestWaitContext`. With `Close` waiting for application code, each of them deadlocks.
 - `edge`: `TestBdSeqStoreThatEndsItsGoroutine` checks that `Connect` returns `ErrCallbackExited`.
+- `edge`: `TestCloseDuringWalk` and `TestCloseEndsTheRebirth` check that the walk's and the rebirth's own work has ended when `Close` returns, and that they end once their callbacks return; `host`, `app`: `TestHostCloseEndsRebirthRequests` and its twin count the goroutines once the abandoned `Logger` call has returned. Before, they required `Close` to wait for those callbacks.
+
+---
+
+## v0.10.2
+
+**Date:** 2026-12-04
+**Previous release:** v0.10.1
+
+Policy 1.8 (CONC-R01, CONC-R02), first part: no runtime calls the `Logger` with one of its locks held any more, and the host and the application drop the messages a transport delivers after their connection ended. Nothing in the API changes.
+
+Policy 1.8 status of this release, by the findings of the gap assessment (otfabric/engineering `audit/reviews/policy-1.8/go-sparkplugb.md`):
+
+- **Closed:** SPB-4, the part that logs under locks (`edge.Node.mu`, `host.App.mu` and `stateMu`, `app.Application.mu`); SPB-5.
+- **Open:** SPB-4, the part on Paho's router goroutine, which moves with SPB-2; SPB-1 and SPB-3 (the next minor release); SPB-2, SPB-6, SPB-7, SPB-8, SPB-9 and SPB-10. The policy pin stays at 1.7.
+
+### Fixed
+
+- **`edge`, `host`, `app`: the `Logger` is called with none of the runtime's locks held.** A state transition is logged where it is delivered, after `OnState` and `Metrics.OnStateChange`, and a lost connection after the transition. The other entries that `host` and `app` made with their lock held (a seq gap, a rebirth request or one not made, a held message dropped, a message dropped by a session check) are kept and written by the same goroutine once it has released the lock. Before, a `Logger` that blocked froze `State`, `Close` and message handling; one that called the runtime deadlocked; and one that ended its goroutine with `runtime.Goexit`, as a test logger calling `t.FailNow` does, left the lock held for good. The entries and their levels are unchanged; a transition's entry now comes after its `OnState` call.
+- **`host`, `app`: a message that the transport delivers after its connection ended is dropped.** This covers `Disconnect`, `Close` and a lost connection; a connection that a later one replaced was already covered. Before, `PahoTransport` could deliver, after `Close` returned, the messages it had queued behind a slow callback, and the runtime applied them: `OnNodeBirth` and `OnNodeData` were called and `GetNode` returned the node. Now they change no state and reach neither `Metrics.OnMessage` nor a callback, as the edge node already does with a late command (`CommandIgnored`). The drops are counted inside the runtime; no counter is exported.
+
+### Documentation
+
+- API.md ("Callbacks"), OBSERVABILITY.md, LIMITATIONS.md and the doc comment of `sparkplugb.Logger`: the `Logger` runs with no lock held and may call the runtime. The doc comments of `host.App.Close` and `app.Application.Close`: late messages are dropped.
+- TESTING.md: the C rows of policy 1.8 that this release covers.
+
+### Tests
+
 - `edge`: `TestLoggerCallsNode` (C2), `TestLoggerGoexitLeavesNoLockHeld` (C10) and `TestBlockedLoggerHoldsNoLock` (C1), for the transitions and the lost connection.
 - `host`, `app`: `TestLoggerOutsideLocks` runs every entry that was made under a lock with a `Logger` that blocks in it (C1), calls the runtime (C2) or calls `runtime.Goexit` (C10). In each case the runtime holds none of its locks meanwhile or afterwards, its state is read, and `Close` completes. With the previous code each of the blocking cases fails.
 - `host`, `app`: `TestHostDropsMessagesAfterSessionEnd` and `TestApplicationDropsMessagesAfterSessionEnd` (C7) deliver an NBIRTH and an NDATA on the handler of a connection that `Close`, `Disconnect` or its loss ended.

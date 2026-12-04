@@ -257,8 +257,15 @@ func TestCloseEndsTheRebirth(t *testing.T) {
 		if d := time.Since(start); d != 0 {
 			t.Errorf("Close took %v on the clock of the bubble, want it to end the rebirth at once", d)
 		}
+		// The rebirth's own work has ended; it may still be in application
+		// code (Metrics.OnPublish of the NBIRTH, the Logger), which Close
+		// does not wait for (C11), and ends with it.
+		if running, _ := n.owned.Abandoned(); n.owned.Len() > running {
+			t.Error("the rebirth's own work still runs after Close returned")
+		}
+		synctest.Wait()
 		if !rebirthDone(n) {
-			t.Error("the rebirth still runs after Close returned")
+			t.Error("the rebirth still runs once its callbacks returned")
 		}
 		if c := log.count("rebirth"); c != 0 {
 			t.Errorf("%d errors logged for the rebirth that Close ended, want none", c)

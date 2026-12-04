@@ -1156,7 +1156,7 @@ func (a *Application) expectSession(t topic.Topic) {
 		a.sessionTimers = make(map[string]*routine.Timer)
 	}
 	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func(r *routine.Run) {
-		defer r.App(a.deliverEvents)
+		defer a.deliverEventsIn(r)
 		a.mu.Lock()
 		defer a.unlockIn(r)
 		if _, pending := a.sessionTimers[key]; !pending {
@@ -1814,7 +1814,7 @@ func (a *Application) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, re
 	a.rebirthsInFlight++
 	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
 	a.owned.Go(func(r *routine.Run) {
-		defer r.App(a.deliverEvents)
+		defer a.deliverEventsIn(r)
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--

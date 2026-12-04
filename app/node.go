@@ -58,7 +58,7 @@ func (a *Application) callbackExited(gen uint64) {
 		ctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
 		defer cancel()
 		_ = a.disconnect(ctx, gen)
-		r.App(a.deliverEvents)
+		a.deliverEventsIn(r)
 	})
 }
 
@@ -68,6 +68,14 @@ func (a *Application) callbackExited(gen uint64) {
 func (a *Application) event(e sparkplugb.NodeEvent) {
 	if a.cfg.OnNodeEvent != nil {
 		a.events.Push(e)
+	}
+}
+
+// deliverEventsIn is deliverEvents on run r of the owned group: OnNodeEvent
+// is the application's code of r (routine), which Close does not wait for.
+func (a *Application) deliverEventsIn(r *routine.Run) {
+	if a.cfg.OnNodeEvent != nil {
+		r.App(a.deliverEvents)
 	}
 }
 

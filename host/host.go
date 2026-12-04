@@ -1213,7 +1213,7 @@ func (a *App) expectSession(t topic.Topic) {
 		a.sessionTimers = make(map[string]*routine.Timer)
 	}
 	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func(r *routine.Run) {
-		defer r.App(a.deliverEvents)
+		defer a.deliverEventsIn(r)
 		a.mu.Lock()
 		defer a.unlockIn(r)
 		if _, pending := a.sessionTimers[key]; !pending {
@@ -1729,7 +1729,7 @@ func (a *App) validateSeq(ns *EdgeNodeState, seq uint64, t topic.Topic) bool {
 				a.logs.Warnf("seq gap on %s: got %d, expected %d — waiting %v for reorder",
 					logNode(t), seq, expected, a.cfg.ReorderTimeout)
 				a.reorderTimers[key] = a.owned.AfterFunc(a.cfg.ReorderTimeout, func(r *routine.Run) {
-					defer r.App(a.deliverEvents)
+					defer a.deliverEventsIn(r)
 					a.mu.Lock()
 					_, stillPending := a.reorderTimers[key]
 					delete(a.reorderTimers, key)
@@ -1908,7 +1908,7 @@ func (a *App) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, reason str
 	a.rebirthsInFlight++
 	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
 	a.owned.Go(func(r *routine.Run) {
-		defer r.App(a.deliverEvents)
+		defer a.deliverEventsIn(r)
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--

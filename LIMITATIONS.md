@@ -60,7 +60,7 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   connection, whether or not the transport goes on delivering: the runtime
   cannot tell, and `PahoTransport` does not. A `Logger` that calls
   `runtime.Goexit` ends the call it was made in; the runtime holds none of its
-  locks then (since v0.11.0).
+  locks then (since v0.10.2).
 - `Close` does not wait for application code (since v0.11.0): a callback
   running on a goroutine of the runtime when `Close` returns, and a `BdSeqStore`
   call that ignores its context, go on until they return; Go cannot stop them.
