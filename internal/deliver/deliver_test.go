@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MIT
+
+package deliver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	sparkplugb "github.com/otfabric/go-sparkplugb"
+	"github.com/otfabric/go-sparkplugb/internal/routine"
+)
+
+// guard calls f as callback.Run would, without the Logger.
+func guard(_ string, f func()) { f() }
+
+// record is a list of what the worker delivered, in order.
+type record struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (r *record) add(s string) {
+	r.mu.Lock()
+	r.seen = append(r.seen, s)
+	r.mu.Unlock()
+}
+
+func (r *record) get() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.seen)
+}
+
+// The worker delivers in the order queued, drains included, and a drain
+// kicked while queued is queued once (C2 order, C5 coalescing).
+func TestWorkerOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 8, guard)
+		var r record
+		d := w.Drain(func() { r.add("drain") })
+		w.Push("a", func() { r.add("a") })
+		d.Kick()
+		d.Kick() // queued already
+		w.Push("b", func() { r.add("b") })
+		w.WaitIdle()
+		if got, want := r.get(), []string{"a", "drain", "b"}; !slices.Equal(got, want) {
+			t.Errorf("delivered %v, want %v", got, want)
+		}
+		w.Stop()
+		if _, err := g.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// While a notification blocks the worker, the next are queued up to the
+// bound and the rest dropped and counted; the caller never waits (C1, C5).
+// PushReport has a bound of its own.
+func TestWorkerBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 2, guard)
+		w.Keep(true)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var r record
+		w.Push("block", func() { close(entered); <-release })
+		<-entered
+		for i := range 4 {
+			if ok := w.Push("n", func() { r.add(fmt.Sprint("n", i)) }); ok != (i < 2) {
+				t.Errorf("Push %d: %v", i, ok)
+			}
+		}
+		for i := range 3 {
+			if ok := w.PushReport("r", func() { r.add(fmt.Sprint("r", i)) }); ok != (i < 2) {
+				t.Errorf("PushReport %d: %v", i, ok)
+			}
+		}
+		if got := w.Dropped(); got != 3 {
+			t.Errorf("Dropped %d, want 3", got)
+		}
+		close(release)
+		w.WaitIdle()
+		if got, want := r.get(), []string{"n0", "n1", "r0", "r1"}; !slices.Equal(got, want) {
+			t.Errorf("delivered %v, want %v", got, want)
+		}
+		w.Stop()
+		if _, err := g.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// The worker kept waits for the next delivery without a new goroutine; let
+// go, it ends once nothing is left, and a delivery starts it again.
+func TestWorkerKeep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, guard)
+		w.Keep(true)
+		w.Keep(true) // no change
+		var r record
+		w.Push("a", func() { r.add("a") })
+		synctest.Wait()
+		if g.Len() != 1 || !w.Running() {
+			t.Errorf("%d goroutines kept, running %v; want 1", g.Len(), w.Running())
+		}
+		w.Keep(false)
+		synctest.Wait()
+		if g.Len() != 0 || w.Running() {
+			t.Errorf("%d goroutines once let go, running %v; want 0", g.Len(), w.Running())
+		}
+		w.Push("b", func() { r.add("b") })
+		synctest.Wait()
+		if got := r.get(); !slices.Equal(got, []string{"a", "b"}) || g.Len() != 0 {
+			t.Errorf("delivered %v, %d goroutines", got, g.Len())
+		}
+	})
+}
+
+// A notification that ends its goroutine with runtime.Goexit loses only its
+// own call: the rest are delivered on a new goroutine (C10).
+func TestWorkerGoexit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, guard)
+		var r record
+		w.Push("exit", func() { runtime.Goexit() })
+		w.Push("a", func() { r.add("a") })
+		w.WaitIdle()
+		synctest.Wait()
+		if got := r.get(); !slices.Equal(got, []string{"a"}) {
+			t.Errorf("delivered %v", got)
+		}
+		if g.Len() != 0 {
+			t.Errorf("%d goroutines left", g.Len())
+		}
+		// Stopped during the call that exits: no goroutine more.
+		entered, release := make(chan struct{}), make(chan struct{})
+		w.Push("exit", func() { close(entered); <-release; runtime.Goexit() })
+		<-entered
+		w.Stop()
+		close(release)
+		synctest.Wait()
+		if g.Len() != 0 {
+			t.Errorf("%d goroutines left after Stop", g.Len())
+		}
+	})
+}
+
+// Stop drops what is queued, counted, ends the worker's goroutine, and does
+// not wait for a call under way, which the group's Wait abandons (C11).
+func TestWorkerStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, guard)
+		w.Keep(true)
+		entered, release := make(chan struct{}), make(chan struct{})
+		d := w.Drain(func() { t.Error("drain delivered after Stop") })
+		w.Push("block", func() { close(entered); <-release })
+		<-entered
+		w.Push("n", func() { t.Error("delivered after Stop") })
+		d.Kick()
+		if w.Stopped() {
+			t.Error("stopped before Stop")
+		}
+		w.Stop()
+		w.Stop() // once
+		if !w.Stopped() || w.Push("late", func() {}) || d.Kick() {
+			t.Error("queued after Stop")
+		}
+		if got := w.Dropped(); got != 2 {
+			t.Errorf("Dropped %d, want 2 (one queued, one late)", got)
+		}
+		abandoned, err := g.Wait(context.Background())
+		if err != nil || abandoned != 1 {
+			t.Errorf("Wait: %d abandoned, %v; want the blocked call", abandoned, err)
+		}
+		close(release)
+		w.WaitIdle()
+		synctest.Wait()
+		if g.Len() != 0 {
+			t.Errorf("%d goroutines left", g.Len())
+		}
+		// Stopped while idle and kept: the goroutine ends too.
+		var g2 routine.Group
+		w2 := New(&g2, 4, guard)
+		w2.Keep(true)
+		w2.Push("a", func() {})
+		synctest.Wait()
+		w2.Stop()
+		synctest.Wait()
+		if g2.Len() != 0 {
+			t.Errorf("%d goroutines left after the idle Stop", g.Len())
+		}
+	})
+}
+
+// A decision that returns in time is waited for; one that does not is
+// abandoned at the deadline and counted until it returns; one that calls
+// runtime.Goexit is reported (C6, C7, C10).
+func TestDecide(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		d := NewDecider(&g, 2)
+		ran := false
+		if err := d.Decide(context.Background(), time.Second, func(context.Context) { ran = true }); err != nil || !ran {
+			t.Errorf("Decide: %v, ran %v", err, ran)
+		}
+		if err := d.Decide(context.Background(), time.Second, func(context.Context) { runtime.Goexit() }); !errors.Is(err, ErrExited) {
+			t.Errorf("Goexit: %v", err)
+		}
+		release := make(chan struct{})
+		var ctxErr error
+		start := time.Now()
+		err := d.Decide(context.Background(), time.Second, func(ctx context.Context) {
+			<-ctx.Done()
+			ctxErr = ctx.Err()
+			<-release
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+			t.Errorf("late decision: %v after %v", err, time.Since(start))
+		}
+		if running, abandoned, _ := d.Stats(); running != 1 || abandoned != 1 {
+			t.Errorf("Stats: %d running, %d abandoned", running, abandoned)
+		}
+		close(release)
+		synctest.Wait()
+		if running, _, _ := d.Stats(); running != 0 || !errors.Is(ctxErr, context.DeadlineExceeded) {
+			t.Errorf("Stats: %d running once returned; its context %v", running, ctxErr)
+		}
+	})
+}
+
+// A decision that returns is never taken for one that ended: not when it
+// returns at once (its return does not end its context), and not when it
+// returns at its deadline, where either outcome is consistent and an
+// abandoned one is no longer counted once it returned.
+func TestDecideReturnAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		d := NewDecider(&g, 1)
+		for i := range 200 {
+			if err := d.Decide(context.Background(), time.Second, func(context.Context) {}); err != nil {
+				t.Fatalf("%d: a decision that returned at once: %v", i, err)
+			}
+			err := d.Decide(context.Background(), time.Second, func(context.Context) { time.Sleep(time.Second) })
+			synctest.Wait()
+			running, abandoned, _ := d.Stats()
+			if running != 0 || (err == nil) != (abandoned == 0) || (err != nil && !errors.Is(err, context.DeadlineExceeded)) {
+				t.Fatalf("%d: %v, %d running, %d abandoned", i, err, running, abandoned)
+			}
+			d.mu.Lock()
+			d.timedOut = 0
+			d.mu.Unlock()
+		}
+	})
+}
+
+// While the budget of abandoned decisions run, the next is not asked: the
+// caller is refused at once, whatever its context (SPB-7: the budget holds
+// across the connections, whose contexts differ). Once one returns, the
+// next is asked again.
+func TestDecideBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		d := NewDecider(&g, 2)
+		release := make(chan struct{})
+		for conn := range 2 {
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() { time.Sleep(time.Millisecond); cancel() }() // the connection ends
+			if err := d.Decide(ctx, time.Hour, func(context.Context) { <-release }); !errors.Is(err, context.Canceled) {
+				t.Errorf("connection %d: %v", conn, err)
+			}
+		}
+		asked := false
+		start := time.Now()
+		if err := d.Decide(context.Background(), time.Hour, func(context.Context) { asked = true }); !errors.Is(err, ErrBusy) || asked || time.Since(start) != 0 {
+			t.Errorf("over budget: %v, asked %v, after %v", err, asked, time.Since(start))
+		}
+		if _, abandoned, notAsked := d.Stats(); abandoned != 2 || notAsked != 1 {
+			t.Errorf("Stats: %d abandoned, %d not asked", abandoned, notAsked)
+		}
+		close(release)
+		synctest.Wait()
+		if err := d.Decide(context.Background(), time.Hour, func(context.Context) { asked = true }); err != nil || !asked {
+			t.Errorf("after the abandoned returned: %v, asked %v", err, asked)
+		}
+	})
+}
+
+// logRecorder is a sparkplugb.Logger that records its entries.
+type logRecorder struct {
+	record
+	block chan struct{} // if set, Infof waits for it
+	exit  bool          // Warnf calls runtime.Goexit
+}
+
+func (l *logRecorder) Debugf(f string, a ...any) { l.add("D " + fmt.Sprintf(f, a...)) }
+func (l *logRecorder) Infof(f string, a ...any) {
+	if l.block != nil {
+		<-l.block
+	}
+	l.add("I " + fmt.Sprintf(f, a...))
+}
+
+func (l *logRecorder) Warnf(f string, a ...any) {
+	if l.exit {
+		runtime.Goexit()
+	}
+	l.add("W " + fmt.Sprintf(f, a...))
+}
+func (l *logRecorder) Errorf(f string, a ...any) { l.add("E " + fmt.Sprintf(f, a...)) }
+
+var _ sparkplugb.Logger = (*logRecorder)(nil)
+
+// The Logger's entries are written by the worker, in order, bounded; Close
+// (Flush) writes what is left on its caller, and an entry made after Stop is
+// written by the goroutine that made it.
+func TestLogger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, guard)
+		l := &logRecorder{}
+		q := NewLogger(w, l, 2)
+		q.Debugf("d%d", 1)
+		q.Errorf("e")
+		w.WaitIdle()
+		if got := l.get(); !slices.Equal(got, []string{"D d1", "E e"}) {
+			t.Errorf("written %v", got)
+		}
+
+		// Over the bound while the worker is held.
+		entered, release := make(chan struct{}), make(chan struct{})
+		w.Push("block", func() { close(entered); <-release })
+		<-entered
+		q.Infof("1")
+		q.Infof("2")
+		q.Infof("3") // dropped
+		if q.Dropped() != 1 {
+			t.Errorf("Dropped %d", q.Dropped())
+		}
+		w.Stop() // the entries' drain is dropped with the queue
+		q.Flush()
+		q.Warnf("late") // after Stop: on this goroutine
+		close(release)
+		synctest.Wait()
+		if got, want := l.get()[2:], []string{"I 1", "I 2", "W late"}; !slices.Equal(got, want) {
+			t.Errorf("written %v, want %v", got, want)
+		}
+	})
+}
+
+// Flush, and an entry made after Stop, leave the entries to the worker while
+// it writes them, so the application's Logger is never called by two
+// goroutines at once; a Logger that ends its goroutine loses only its entry
+// (C10, C11).
+func TestLoggerFlushWhileWriting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, guard)
+		l := &logRecorder{block: make(chan struct{}), exit: true}
+		q := NewLogger(w, l, 8)
+		q.Warnf("exits")
+		q.Infof("1") // the worker blocks in it
+		q.Infof("2")
+		synctest.Wait()
+		w.Stop()
+		q.Flush()       // returns at once: the worker writes them
+		q.Infof("late") // after Stop, while the worker writes: left to it, not written beside it
+		close(l.block)
+		synctest.Wait()
+		if got := l.get(); !slices.Equal(got, []string{"I 1", "I 2", "I late"}) {
+			t.Errorf("written %v", got)
+		}
+		if g.Len() != 0 {
+			t.Errorf("%d goroutines left", g.Len())
+		}
+	})
+}

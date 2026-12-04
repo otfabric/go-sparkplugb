@@ -5,11 +5,13 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
@@ -41,13 +43,18 @@ import (
 //
 // It grants one command: what the handler does with it, and the rebirth.
 //
-// It is called on the transport's goroutine, with none of the node's locks
-// held, and every message of the connection waits for it: it must return
-// quickly, and may call the node. ctx ends when Close is called or the
-// connection ends (Disconnect, a lost connection, a walk to another server);
-// it has no deadline. A decision that returns nil after that has refused
-// (sparkplugb.ErrDecisionEnded), and so has one that panics or calls
-// runtime.Goexit; Goexit also ends the connection (see Config).
+// It is called on a goroutine of its own, with none of the node's locks
+// held, and the transport's goroutine, every message of the connection,
+// waits for it up to Config.DecisionTimeout: it should return quickly, and
+// may call the node. ctx ends when Close is called, the connection ends
+// (Disconnect, a lost connection, a walk to another server) or the
+// DecisionTimeout has passed. A decision that has not returned by then has
+// refused (CommandDecisionEnded, sparkplugb.ErrDecisionEnded), and goes on
+// unwaited for; while sparkplugb.MaxAbandonedDecisions of them run, the next
+// is not asked and refuses (CommandDecisionFailed,
+// sparkplugb.ErrDecisionBusy). A decision that panics or calls
+// runtime.Goexit has refused too; since v0.11.0 Goexit no longer ends the
+// connection, and the deadline is new.
 type CommandAuthorizer func(ctx context.Context, cmd Command) error
 
 // Command describes an NCMD or DCMD for a CommandAuthorizer. It is a copy:
@@ -119,11 +126,14 @@ const (
 	// rebirth nor the handler ran.
 	CommandRefused
 	// CommandDecisionFailed: Config.AuthorizeCommand panicked or called
-	// runtime.Goexit (Err). Neither the rebirth nor the handler ran.
+	// runtime.Goexit (Err), or was not asked because earlier decisions that
+	// did not return in time still run (Err is sparkplugb.ErrDecisionBusy).
+	// Neither the rebirth nor the handler ran.
 	CommandDecisionFailed
 	// CommandDecisionEnded: Config.AuthorizeCommand allowed after Close or the
-	// end of the connection (Err is sparkplugb.ErrDecisionEnded). Neither the
-	// rebirth nor the handler ran.
+	// end of the connection, or did not return within Config.DecisionTimeout
+	// (Err matches sparkplugb.ErrDecisionEnded). Neither the rebirth nor the
+	// handler ran.
 	CommandDecisionEnded
 	// CommandIgnored: the command arrived after the session of its
 	// connection ended (Disconnect, Close, a lost connection), and was
@@ -132,11 +142,16 @@ const (
 	// CommandMalformed: the payload did not decode (Err); the command was
 	// dropped.
 	CommandMalformed
+	// CommandDropped: the handler was not called: the node's delivery worker
+	// held sparkplugb.MaxQueuedNotifications callbacks that waited for
+	// earlier ones (see Node.DeliveryStats). The rebirth, when the command
+	// asked for one, was started (since v0.11.0).
+	CommandDropped
 )
 
 var commandOutcomeStrings = [...]string{
 	"", "handled", "no_handler", "handler_failed", "refused",
-	"decision_failed", "decision_ended", "ignored", "malformed",
+	"decision_failed", "decision_ended", "ignored", "malformed", "dropped",
 }
 
 func (o CommandOutcome) String() string {
@@ -218,16 +233,6 @@ type HostStateReport struct {
 	Publisher sparkplugb.PublisherIdentity
 }
 
-// commandStage is how far a command got, for the report of one that a
-// callback ended with runtime.Goexit.
-type commandStage uint8
-
-const (
-	stageResolving commandStage = iota
-	stageDeciding
-	stageHandling
-)
-
 // handleCommand handles an NCMD or DCMD that arrived on connection connGen,
 // and reports it to Config.OnCommand.
 func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve mqtt.ResolveFunc) {
@@ -247,7 +252,9 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 		return
 	}
 	rep.Metrics = len(p.Metrics)
-	callback.Run(n.cfg.Logger, "Metrics.OnMessage", func() { n.cfg.Metrics.OnMessage(t.Type.String()) })
+	if !n.nopMetrics {
+		n.observe("Metrics.OnMessage", func() { n.cfg.Metrics.OnMessage(t.Type.String()) })
+	}
 	if ended {
 		// The session of this connection has ended: a command for it has
 		// nothing to act on.
@@ -256,26 +263,13 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 		return
 	}
 
-	stage := stageResolving
 	returned := false
 	defer func() {
-		if returned {
-			return
+		if !returned { // the resolver ended this goroutine (runtime.Goexit)
+			rep.Outcome = CommandDecisionFailed
+			rep.Err = fmt.Errorf("sparkplugb: mqtt.ResolveFunc: %w", sparkplugb.ErrCallbackExited)
+			n.reportCommand(rep)
 		}
-		// A callback ended this goroutine (runtime.Goexit).
-		name := "Config.AuthorizeCommand"
-		rep.Outcome = CommandDecisionFailed
-		if stage == stageResolving {
-			name = "mqtt.ResolveFunc"
-		}
-		if stage == stageHandling {
-			name, rep.Outcome = "Config.OnNodeCmd", CommandHandlerFailed
-			if t.Type == topic.DCMD {
-				name = "Config.OnDeviceCmd"
-			}
-		}
-		rep.Err = fmt.Errorf("sparkplugb: %s: %w", name, sparkplugb.ErrCallbackExited)
-		n.reportCommand(rep)
 	}()
 
 	metrics := p.Metrics
@@ -294,14 +288,12 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 
 	// Receive, validate (the payload decoded), resolve, authorize, dispatch.
 	rep.Publisher = ident.Resolve(n.cfg.Logger, resolve)
-	stage = stageDeciding
+	returned = true
 	if n.cfg.AuthorizeCommand != nil && !n.authorize(connGen, t, p, &rep) {
-		returned = true
 		n.reportCommand(rep)
 		return
 	}
 
-	stage = stageHandling
 	if rep.Rebirth {
 		n.cfg.Logger.Infof("rebirth requested")
 		rep.RebirthStarted = n.startRebirth(connGen)
@@ -310,23 +302,45 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 	if t.Type == topic.DCMD {
 		handler = n.cfg.OnDeviceCmd
 	}
-	switch {
-	case handler == nil || rep.Rebirth && len(metrics) == 0:
+	if handler == nil || rep.Rebirth && len(metrics) == 0 {
 		rep.Outcome = CommandNoHandler
-	default:
-		name := "Config.OnNodeCmd"
-		if t.Type == topic.DCMD {
-			name = "Config.OnDeviceCmd"
-		}
-		fail := callback.Try(name, func() { handler(t.DeviceID, metrics) })
-		callback.Report(n.cfg.Logger, fail)
-		rep.Outcome = CommandHandled
-		if fail != nil {
-			rep.Outcome, rep.Err = CommandHandlerFailed, fail
-		}
+		n.reportCommand(rep)
+		return
 	}
+	// The handler and the report run on the delivery worker, in the order
+	// the commands arrived; the transport's goroutine goes on.
+	name := "Config.OnNodeCmd"
+	if t.Type == topic.DCMD {
+		name = "Config.OnDeviceCmd"
+	}
+	queued := rep // a copy the closure holds: rep itself stays on the stack
+	if n.worker.Push(name, func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
+		return
+	}
+	rep.Outcome = CommandDropped
+	n.cfg.Logger.Warnf("%s %d dropped: the delivery worker is full", t.Type, rep.ID)
+	n.reportDropped(rep)
+}
+
+// runHandler calls handler, the command handler name, with deviceID and
+// metrics, and reports rep with the outcome. On the delivery worker.
+func (n *Node) runHandler(name string, handler CommandHandler, deviceID string, metrics []*pb.Payload_Metric, rep CommandReport) {
+	returned := false
+	defer func() {
+		if !returned { // the handler ended this goroutine (runtime.Goexit)
+			rep.Outcome = CommandHandlerFailed
+			rep.Err = fmt.Errorf("sparkplugb: %s: %w", name, sparkplugb.ErrCallbackExited)
+			n.callReport(rep)
+		}
+	}()
+	fail := callback.Try(name, func() { handler(deviceID, metrics) })
 	returned = true
-	n.reportCommand(rep)
+	callback.Report(n.cfg.Logger, fail)
+	rep.Outcome = CommandHandled
+	if fail != nil {
+		rep.Outcome, rep.Err = CommandHandlerFailed, fail
+	}
+	n.callReport(rep)
 }
 
 // authorize asks Config.AuthorizeCommand about the command p, and reports
@@ -337,10 +351,21 @@ func (n *Node) authorize(connGen uint64, t topic.Topic, p *pb.Payload, rep *Comm
 	ctx := n.connCtx // set by Connect before it subscribes
 	n.mu.Unlock()
 	var err error
-	fail := callback.Try("Config.AuthorizeCommand", func() { err = n.cfg.AuthorizeCommand(ctx, cmd) })
-	callback.Report(n.cfg.Logger, fail)
+	var fail *callback.Failure
+	// On a goroutine of its own, within the DecisionTimeout: the transport's
+	// goroutine waits for it that long at most (policy 1.8).
+	derr := n.decider.Decide(ctx, n.decisionTimeout, func(dctx context.Context) {
+		fail = callback.Try("Config.AuthorizeCommand", func() { err = n.cfg.AuthorizeCommand(dctx, cmd) })
+	})
 	switch {
+	case errors.Is(derr, deliver.ErrBusy):
+		rep.Outcome, rep.Err = CommandDecisionFailed, sparkplugb.ErrDecisionBusy
+	case errors.Is(derr, deliver.ErrExited):
+		rep.Outcome, rep.Err = CommandDecisionFailed, fmt.Errorf("sparkplugb: Config.AuthorizeCommand: %w", sparkplugb.ErrCallbackExited)
+	case derr != nil:
+		rep.Outcome, rep.Err = CommandDecisionEnded, fmt.Errorf("%w: %w", sparkplugb.ErrDecisionEnded, derr)
 	case fail != nil:
+		callback.Report(n.cfg.Logger, fail)
 		rep.Outcome, rep.Err = CommandDecisionFailed, fail
 	case err != nil:
 		rep.Outcome, rep.Err = CommandRefused, err
@@ -401,8 +426,42 @@ func (n *Node) describe(connGen uint64, t topic.Topic, p *pb.Payload, rep *Comma
 	return cmd
 }
 
-// reportCommand calls Config.OnCommand with rep.
+// reportCommand has the delivery worker call Config.OnCommand with rep, in
+// order with the handlers.
 func (n *Node) reportCommand(rep CommandReport) {
+	if n.cfg.OnCommand != nil {
+		n.report("Config.OnCommand", func() { n.callReport(rep) }, false)
+	}
+}
+
+// reportDropped is reportCommand for the report of a command whose handler
+// did not fit.
+func (n *Node) reportDropped(rep CommandReport) {
+	if n.cfg.OnCommand != nil {
+		n.report("Config.OnCommand", func() { n.callReport(rep) }, true)
+	}
+}
+
+// report queues f, the report name, for the delivery worker, unless dropped
+// says that the worker is full already. A report that does not fit is
+// queued as one of what was dropped, within the worker's bound for those
+// (deliver.Worker.PushReport); beyond it, it is counted only. Once Close has
+// stopped the worker, f is called on the transport's goroutine, as before
+// v0.11.0: the connection has ended, and with it the transport's need for
+// its goroutine.
+func (n *Node) report(name string, f func(), dropped bool) {
+	if !dropped && n.worker.Push(name, f) {
+		return
+	}
+	if n.worker.Stopped() {
+		callback.Run(n.cfg.Logger, name, f)
+		return
+	}
+	n.worker.PushReport(name, f)
+}
+
+// callReport calls Config.OnCommand with rep. On the delivery worker.
+func (n *Node) callReport(rep CommandReport) {
 	if n.cfg.OnCommand != nil {
 		callback.Run(n.cfg.Logger, "Config.OnCommand", func() { n.cfg.OnCommand(rep) })
 	}
@@ -458,20 +517,23 @@ func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc
 		rep.Outcome = HostStateIgnored
 	}
 	n.mu.Unlock()
-	n.notify(context.Background())
+	// The transport's goroutine: OnState is the delivery worker's.
+	n.stateDrain.Kick()
 	n.reportHostState(rep)
 }
 
-// reportHostState calls Config.OnHostState with rep.
+// reportHostState has the delivery worker call Config.OnHostState with rep,
+// after the transitions queued before it (report).
 func (n *Node) reportHostState(rep HostStateReport) {
 	if n.cfg.OnHostState != nil {
-		callback.Run(n.cfg.Logger, "Config.OnHostState", func() { n.cfg.OnHostState(rep) })
+		n.report("Config.OnHostState", func() { n.cfg.OnHostState(rep) }, false)
 	}
 }
 
 // guard runs f, the handling of a message of connection connGen on the
-// transport's goroutine. When a callback that f calls ends that goroutine
-// with runtime.Goexit, the transport's delivery ends with it, as far as the
+// transport's goroutine. When the transport's resolver (mqtt.ResolveFunc),
+// the one code not the node's that f calls, ends that goroutine with
+// runtime.Goexit, the transport's delivery ends with it, as far as the
 // node can tell (Paho delivers the messages of a connection on one
 // goroutine), and the node would stay online without receiving its
 // commands: it ends that connection instead, with its NDEATH, and the

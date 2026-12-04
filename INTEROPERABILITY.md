@@ -97,7 +97,7 @@ the connection and whether or not the node published an NBIRTH on it
 | `Disconnect`, `Close`, after the NBIRTH | Yes, then the DISCONNECT | 0x04: the broker publishes the will too, the same NDEATH | 0x00: the will is discarded |
 | The NDEATH publish failed | No | 0x04: the will is the only NDEATH | 0x00: no NDEATH reaches the hosts |
 | Walk after an offline STATE of the primary host | Yes, when born | 0x04 | 0x00 |
-| A callback called `runtime.Goexit` on the transport's goroutine | Yes, when born | 0x04 | 0x00 |
+| The transport's resolver (`mqtt.ResolveFunc`) called `runtime.Goexit` on the transport's goroutine (since v0.11.0 the runtime's callbacks run elsewhere, and their `Goexit` keeps the connection) | Yes, when born | 0x04 | 0x00 |
 | `Disconnect` or `Close` before the NBIRTH of the connection | No: no session to end | 0x04: the will carries a bdSeq no NBIRTH used, which a host ignores or keeps for an edge node it does not track | 0x00 |
 | `Connect` fails after the transport connected | No | 0x04, as above | 0x00 |
 | The NBIRTH publish failed, then `Disconnect` or `Close` | Yes: the node counts the session from the NBIRTH it handed to the transport | 0x04 | 0x00 |

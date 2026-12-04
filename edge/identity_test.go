@@ -161,6 +161,13 @@ func TestCommandPublisherUnresolved(t *testing.T) {
 // an MQTT 3.1.1 transport.
 type plainTransport struct{ mqtt.Transport }
 
+// AddSettle forwards to the transport it wraps (settle_test.go).
+func (p plainTransport) AddSettle(f func()) {
+	if s, ok := p.Transport.(interface{ AddSettle(func()) }); ok {
+		s.AddSettle(f)
+	}
+}
+
 // Over a transport without the capability, the node subscribes with
 // Subscribe and every publisher is unresolved.
 func TestCommandPublisherPlainTransport(t *testing.T) {

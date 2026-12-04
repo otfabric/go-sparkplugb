@@ -34,19 +34,7 @@ type pushBroker struct {
 	mu        sync.Mutex
 	conn      net.Conn
 	published []string
-	held      chan struct{} // while set, a PUBLISH whose topic has holdPart waits for it to close
-	holdPart  string
 	ended     int // DISCONNECTs received
-}
-
-// hold makes the broker wait, before it records a PUBLISH whose topic
-// contains part, until the returned function is called.
-func (b *pushBroker) hold(part string) (release func()) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.held, b.holdPart = make(chan struct{}), part
-	ch := b.held
-	return sync.OnceFunc(func() { close(ch) })
 }
 
 func (b *pushBroker) disconnects() int {
@@ -103,11 +91,6 @@ func (b *pushBroker) serve(c net.Conn) {
 		case 3: // PUBLISH
 			n := int(binary.BigEndian.Uint16(body))
 			b.mu.Lock()
-			if held := b.held; held != nil && strings.Contains(string(body[2:2+n]), b.holdPart) {
-				b.mu.Unlock()
-				<-held
-				b.mu.Lock()
-			}
 			b.published = append(b.published, string(body[2:2+n]))
 			b.mu.Unlock()
 			if first&0x06 != 0 {
@@ -241,15 +224,11 @@ func TestE2E_edgeAuthorizeCommand(t *testing.T) {
 	}
 }
 
-// TestE2E_edgeGoexitEndsConnection: over Paho, whose delivery a Goexit in
-// a handler ends, the node ends that connection with its NDEATH instead of
-// staying online deaf, and on its next connection receives commands again.
-//
-// The node is Disconnected before its NDEATH goes out, on a goroutine of the
-// node: the broker holds the NDEATH until the test has seen the state, so
-// every run takes the order that made the test flaky when it counted the
-// NDEATHs right after the state.
-func TestE2E_edgeGoexitEndsConnection(t *testing.T) {
+// TestE2E_edgeGoexitKeepsConnection (C10): over Paho, a handler that ends
+// its goroutine with runtime.Goexit ends the node's delivery worker, not
+// Paho's delivery: the node stays online on the same connection, sends no
+// NDEATH and handles the next command.
+func TestE2E_edgeGoexitKeepsConnection(t *testing.T) {
 	b := startPushBroker(t)
 	var calls atomic.Int32
 	n, err := edge.New(mqtt.NewPahoTransport(), edge.Config{
@@ -269,24 +248,108 @@ func TestE2E_edgeGoexitEndsConnection(t *testing.T) {
 	}
 	defer n.Close(ctx)
 	b.waitSubs(t, 2)
-	_ = n.PublishBirth(ctx, nil)
-	release := b.hold("/NDEATH/")
-	defer release()
+	if err := n.PublishBirth(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 	sp, _ := payload.NewMetric("setpoint", pb.DataType_Int32, int32(1))
 	b.push(t, "spBv1.0/g/NCMD/n", encodeCmd(t, sp))
-	waitUntil(t, "disconnected", func() bool { return n.State() == edge.Disconnected })
-	release()
-	// The NDEATH, then the DISCONNECT, before the node connects again: a
-	// Connect before the transport's Disconnect would have that Disconnect
-	// end the new connection.
-	waitUntil(t, "the NDEATH", func() bool { return b.count("/NDEATH/") == 1 })
-	waitUntil(t, "the DISCONNECT", func() bool { return b.disconnects() == 1 })
+	b.push(t, "spBv1.0/g/NCMD/n", encodeCmd(t, sp))
+	waitUntil(t, "the second command", func() bool { return calls.Load() == 2 })
+	if n.State() != edge.Online || b.count("/NDEATH/") != 0 || b.disconnects() != 0 {
+		t.Errorf("state %s, %d NDEATHs, %d DISCONNECTs: want the connection kept", n.State(), b.count("/NDEATH/"), b.disconnects())
+	}
+}
+
+// TestE2E_edgeBlockedHandlerHoldsNoDelivery (C1, SPB-2): over Paho, while a
+// command handler blocks, Paho's delivery goes on: the next command, which
+// asks for a rebirth, is decided and its NBIRTH published, and its handler
+// runs once the first returns.
+func TestE2E_edgeBlockedHandlerHoldsNoDelivery(t *testing.T) {
+	b := startPushBroker(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var calls atomic.Int32
+	n, err := edge.New(mqtt.NewPahoTransport(), edge.Config{
+		GroupID: "g", EdgeNodeID: "n", BrokerURL: b.url(),
+		OnNodeCmd: func(string, []*pb.Payload_Metric) {
+			calls.Add(1)
+			once.Do(func() { close(entered); <-release })
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
+	defer n.Close(ctx)
+	defer close(release)
 	b.waitSubs(t, 2)
+	if err := n.PublishBirth(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	sp, _ := payload.NewMetric("setpoint", pb.DataType_Int32, int32(1))
 	b.push(t, "spBv1.0/g/NCMD/n", encodeCmd(t, sp))
-	waitUntil(t, "the command of the next connection", func() bool { return calls.Load() == 2 })
+	<-entered
+	b.push(t, "spBv1.0/g/NCMD/n", encodeCmd(t, payload.RebirthMetric(true), sp))
+	waitUntil(t, "the rebirth while the handler blocks", func() bool { return b.count("/NBIRTH/") == 2 })
+	if n.State() != edge.Online || calls.Load() != 1 {
+		t.Errorf("state %s, %d calls while the first blocks", n.State(), calls.Load())
+	}
+	release <- struct{}{}
+	waitUntil(t, "the second handler", func() bool { return calls.Load() == 2 })
+}
+
+// TestE2E_hostBlockedCallbackHoldsNoDelivery (C1, SPB-2, the scenario of
+// the gap assessment's probe): over Paho, while the host's OnNodeData blocks,
+// Paho's delivery goes on and the host applies the next messages; their
+// callbacks run once the first returns.
+func TestE2E_hostBlockedCallbackHoldsNoDelivery(t *testing.T) {
+	b := startPushBroker(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var calls atomic.Int32
+	h, err := host.New(mqtt.NewPahoTransport(), host.Config{
+		HostID: "h", BrokerURL: b.url(),
+		OnNodeData: func(string, string, []*pb.Payload_Metric) {
+			calls.Add(1)
+			once.Do(func() { close(entered); <-release })
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := h.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close(ctx)
+	defer close(release)
+	msg := func(seq uint64, metrics ...*pb.Payload_Metric) []byte {
+		p := payload.NewPayload(seq)
+		p.Metrics = metrics
+		b, err := payload.Encode(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	b.push(t, "spBv1.0/g/NBIRTH/n", msg(0, payload.BdSeqMetric(0)))
+	b.push(t, "spBv1.0/g/NDATA/n", msg(1))
+	<-entered
+	for seq := uint64(2); seq < 6; seq++ {
+		b.push(t, "spBv1.0/g/NDATA/n", msg(seq))
+	}
+	waitUntil(t, "the messages after the blocked callback", func() bool {
+		ns := h.GetNode("g", "n")
+		return ns != nil && ns.LastSeq == 5
+	})
+	if h.State() != host.Connected || calls.Load() != 1 {
+		t.Errorf("state %s, %d calls while the first blocks", h.State(), calls.Load())
+	}
+	release <- struct{}{}
+	waitUntil(t, "the callbacks after it", func() bool { return calls.Load() == 5 })
 }
 
 // TestE2E_hostAuthorizeNode: over Paho, the host refuses the messages of an

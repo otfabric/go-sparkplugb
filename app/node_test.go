@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -237,7 +238,7 @@ func TestAuthorizeNodeRefusedBirthForgets(t *testing.T) {
 }
 
 // TestAuthorizeNodeFailures: a decision that panics or calls
-// runtime.Goexit refuses; Goexit also ends the connection.
+// runtime.Goexit refuses; the connection goes on.
 func TestAuthorizeNodeFailures(t *testing.T) {
 	t.Run("panic", func(t *testing.T) {
 		r := newNodeRig(t, func(context.Context, sparkplugb.NodeRequest) error { panic("decide") }, nil)
@@ -254,14 +255,7 @@ func TestAuthorizeNodeFailures(t *testing.T) {
 	})
 	t.Run("goexit", func(t *testing.T) {
 		r := newNodeRig(t, func(context.Context, sparkplugb.NodeRequest) error { runtime.Goexit(); return nil }, nil)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			r.tr.deliver(nodeMsgTopic(topic.NDATA, "n1", ""), sessMsg(1, 100))
-		}()
-		<-done
-		waitFor(t, func() bool { return r.a.State() == Disconnected })
-		r.a.owned.Wait(context.Background())
+		r.tr.deliver(nodeMsgTopic(topic.NDATA, "n1", ""), sessMsg(1, 100))
 		if handled, _, _ := r.snapshot(); len(handled) != 0 || ncmds(r.tr) != 0 {
 			t.Errorf("handled %q, %d NCMDs", handled, ncmds(r.tr))
 		}
@@ -269,8 +263,10 @@ func TestAuthorizeNodeFailures(t *testing.T) {
 		if !ok || !errors.Is(e.Err, sparkplugb.ErrCallbackExited) {
 			t.Errorf("events %+v", e)
 		}
-		if err := r.a.Connect(context.Background()); err != nil {
-			t.Fatal(err)
+		// The decision ran on a goroutine of its own: the connection, and
+		// the transport's goroutine, go on.
+		if r.a.State() != Connected {
+			t.Errorf("state %s, want connected", r.a.State())
 		}
 	})
 }
@@ -280,12 +276,13 @@ func TestAuthorizeNodeFailures(t *testing.T) {
 func TestAuthorizeNodeLate(t *testing.T) {
 	for _, end := range []string{"disconnect", "close", "lost"} {
 		t.Run(end, func(t *testing.T) {
-			entered, release := make(chan struct{}), make(chan struct{})
+			entered, release, decided := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var ctxErr atomic.Value
 			r := newNodeRig(t, func(ctx context.Context, _ sparkplugb.NodeRequest) error {
 				close(entered)
 				<-release
 				ctxErr.Store(fmt.Sprint(ctx.Err()))
+				close(decided)
 				return nil
 			}, nil)
 			done := make(chan struct{})
@@ -304,6 +301,7 @@ func TestAuthorizeNodeLate(t *testing.T) {
 			}
 			close(release)
 			<-done
+			<-decided // the decision runs on a goroutine of its own
 			if handled, _, _ := r.snapshot(); len(handled) != 0 || r.a.GetNode("g1", "n1") != nil {
 				t.Errorf("handled %q", handled)
 			}
@@ -445,10 +443,11 @@ func TestNodeEventPanicChangesNothing(t *testing.T) {
 	}
 }
 
-// TestHandlerGoexitEndsConnection: a handler or a Metrics method that calls
-// runtime.Goexit on the transport's goroutine ends the connection, and the
-// application connects again.
-func TestHandlerGoexitEndsConnection(t *testing.T) {
+// TestHandlerGoexitKeepsConnection: a handler or a Metrics method that calls
+// runtime.Goexit ends a goroutine of the delivery worker, not the
+// transport's: the connection goes on, and the callbacks after it are
+// called (policy 1.8, C10).
+func TestHandlerGoexitKeepsConnection(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		edit func(*Config)
@@ -459,23 +458,17 @@ func TestHandlerGoexitEndsConnection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newNodeRig(t, nil, tc.edit)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				r.tr.deliver(nodeMsgTopic(topic.NBIRTH, "n1", ""), sessMsg(0, 100, payload.BdSeqMetric(5), sessInt(t, "x", 1)))
-				r.tr.deliver(nodeMsgTopic(topic.NDATA, "n1", ""), []byte{0xff}) // an event for OnNodeEvent
-			}()
-			<-done
-			waitFor(t, func() bool { return r.a.State() == Disconnected })
-			r.a.owned.Wait(context.Background())
+			r.tr.deliver(nodeMsgTopic(topic.NBIRTH, "n1", ""), sessMsg(0, 100, payload.BdSeqMetric(5), sessInt(t, "x", 1)))
+			r.tr.deliver(nodeMsgTopic(topic.NDATA, "n1", ""), []byte{0xff}) // an event for OnNodeEvent
+			r.tr.deliver(nodeMsgTopic(topic.NDATA, "n1", ""), sessMsg(1, 101, sessInt(t, "x", 2)))
 			r.tr.mu.Lock()
 			connected := r.tr.connected
 			r.tr.mu.Unlock()
-			if connected {
-				t.Error("the transport is still connected")
+			if r.a.State() != Connected || !connected {
+				t.Errorf("state %s, transport connected %v: the connection ended", r.a.State(), connected)
 			}
-			if err := r.a.Connect(context.Background()); err != nil {
-				t.Fatal(err)
+			if handled, _, _ := r.snapshot(); !slices.Contains(handled, "NDATA n1") {
+				t.Errorf("handled %q: the callbacks after the Goexit were not called", handled)
 			}
 		})
 	}
@@ -501,12 +494,22 @@ func TestCallbackExitedOnStaleConnection(t *testing.T) {
 }
 
 // TestDataPathAllocsUnset pins the allocations of an NDATA of a tracked
-// edge node with a handler and no decision or observation: what this
-// release added costs nothing unset (allocsNDATA, the count of v0.8.0).
+// edge node with no decision or observation: what the releases since v0.8.0
+// added costs nothing unset (allocsNDATA, the count of v0.8.0), but for the
+// handoff of a handler to the delivery worker (allocsNDATAHandedOff).
 func TestDataPathAllocsUnset(t *testing.T) {
+	t.Run("handler", func(t *testing.T) {
+		dataPathAllocs(t, func(string, string, []*pb.Payload_Metric) {}, allocsNDATAHandedOff)
+	})
+	t.Run("none", func(t *testing.T) { dataPathAllocs(t, nil, allocsNDATA) })
+}
+
+// dataPathAllocs checks the allocations of an NDATA of a tracked edge node
+// with handler as OnNodeData against budget.
+func dataPathAllocs(t *testing.T, handler func(string, string, []*pb.Payload_Metric), budget int) {
 	tr := newMockTransport()
 	cfg := testConfig()
-	cfg.OnNodeData = func(string, string, []*pb.Payload_Metric) {}
+	cfg.OnNodeData = handler
 	a, err := New(tr, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -527,8 +530,8 @@ func TestDataPathAllocsUnset(t *testing.T) {
 		tr.deliver(dt, msgs[seq%256])
 		seq++
 	})
-	if got > allocsNDATA {
-		t.Errorf("NDATA: %.0f allocations, budget %d", got, allocsNDATA)
+	if got > float64(budget) {
+		t.Errorf("NDATA: %.0f allocations, budget %d", got, budget)
 	}
 }
 
@@ -548,8 +551,13 @@ func TestConfigFormatRedactsPassword(t *testing.T) {
 }
 
 // The allocations of an NDATA on the unset path at v0.8.0, go1.27.4
-// darwin/arm64, which the change keeps (TestDataPathAllocsUnset).
-const allocsNDATA = 30
+// darwin/arm64 (TestDataPathAllocsUnset), and the one more that hands
+// OnNodeData to the delivery worker since v0.11.0 (policy 1.8, C12): none
+// without a handler.
+const (
+	allocsNDATA          = 30
+	allocsNDATAHandedOff = allocsNDATA + 1
+)
 
 func ptrTo[T any](v T) *T { return &v }
 

@@ -5,9 +5,10 @@ package app
 import "time"
 
 // Metrics receives the events of an application, to count and time them:
-// set it as Config.Metrics. Each method is called synchronously from the
-// goroutines of the application: they must be safe for concurrent use,
-// quick, and must not block. Embed NopMetrics to implement only some.
+// set it as Config.Metrics. Each method is called on the application's
+// delivery worker, in order, or on the goroutine of a call of the application
+// (Connect, Disconnect, Close) for what that call does (since v0.11.0):
+// they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 type Metrics interface {
 	OnConnect(brokerURL string, d time.Duration, err error)
 	OnMessage(messageType string)

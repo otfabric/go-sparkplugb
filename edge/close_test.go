@@ -325,7 +325,7 @@ func TestCloseFromTheWalk(t *testing.T) {
 			if err := wait(t, "Close called from "+from+" during the walk", closed); err != nil {
 				t.Errorf("Close: %v", err)
 			}
-			eventually(t, "the end of the walk", func() bool { return n.owned.Len() == 0 })
+			eventually(t, "the end of the walk", func() bool { return n.ownWork() == 0 })
 			if s := n.State(); s != Closed {
 				t.Errorf("state %s, want closed", s)
 			}
@@ -394,10 +394,12 @@ func TestCommandHandlerRunningAtClose(t *testing.T) {
 }
 
 // L11: while a command callback is slow, the node is not held: its state,
-// data and rebirth go on from other goroutines. The next message waits for
-// the callback, on the transport's goroutine.
+// data and rebirth go on from other goroutines, and the transport's
+// goroutine delivers the next message (SPB-2, since v0.11.0), whose
+// callback waits for the slow one on the delivery worker.
 func TestSlowCommandHandler(t *testing.T) {
 	tr := newMockTransport()
+	tr.unsettle()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var mu sync.Mutex
 	var handled []string
@@ -456,8 +458,9 @@ func TestSlowCommandHandler(t *testing.T) {
 		t.Errorf("handled %v while the slow callback runs, want nothing", handled)
 	}
 	mu.Unlock()
+	wait(t, "the message after the slow one, delivered while it runs", delivered)
 	close(release)
-	wait(t, "the messages after the slow one", delivered)
+	n.settle()
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(handled, " ") != "slow next" {

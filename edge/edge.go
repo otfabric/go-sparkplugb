@@ -11,6 +11,7 @@ import (
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
@@ -99,9 +100,10 @@ func (s State) String() string {
 type StateHandler func(old, new State)
 
 // CommandHandler is called with the metrics of an NCMD (deviceID "") or a
-// DCMD, on the transport's goroutine and without a lock of the node held,
-// so it may call the node; the next message waits until it returns, so it
-// should not block. The metrics are the handler's. A handler that does not
+// DCMD, on the node's delivery worker and without a lock of the node held,
+// so it may call the node; the next message does not wait for it, the next
+// handler does (since v0.11.0; before, it ran on the transport's goroutine,
+// which waited for it). See API.md, "Callbacks". The metrics are the handler's. A handler that does not
 // return normally is logged with its stack, and the node goes on.
 //
 // An NCMD that sets "Node Control/Rebirth" to true, by name or by the alias
@@ -137,17 +139,22 @@ type Config struct {
 	// acts on it: a refused command neither rebirths the node nor reaches
 	// OnNodeCmd or OnDeviceCmd. See CommandAuthorizer.
 	AuthorizeCommand CommandAuthorizer
+	// DecisionTimeout bounds the wait of the transport's goroutine for
+	// AuthorizeCommand. Zero is sparkplugb.DefaultDecisionTimeout. A command
+	// whose decision does not return in time is not acted on
+	// (CommandDecisionEnded); see sparkplugb.MaxAbandonedDecisions (since
+	// v0.11.0).
+	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
-	// with it: on the transport's goroutine, with none of the node's locks
-	// held, after the handler returned. It must return quickly; it may call
-	// the node. What it does changes nothing the node does.
+	// with it: on the node's delivery worker, with none of the node's locks
+	// held, after the handler returned. It may call the node. What it does
+	// changes nothing the node does.
 	OnCommand func(CommandReport)
 	// OnHostState, if set, is called with the report of every STATE of the
 	// primary host the node received, after the node acted on it: on the
-	// transport's goroutine, with none of the node's locks held, after the
-	// transitions it made were delivered to OnState. It must return quickly;
-	// it may call the node.
+	// node's delivery worker, with none of the node's locks held, after the
+	// transitions it made were delivered to OnState. It may call the node.
 	OnHostState func(HostStateReport)
 
 	BdSeqStore BdSeqStore
@@ -276,6 +283,18 @@ type Node struct {
 	// storeAbandoned counts the calls a Connect stopped waiting for.
 	storing        *storeCall
 	storeAbandoned uint64
+
+	// The delivery worker (policy 1.8, internal/deliver): the handlers of
+	// the commands, the reports, the transitions the transport's goroutine
+	// and the node's own goroutines make, Metrics, and the Logger's entries
+	// (logq, nil without a Logger), run on it. AuthorizeCommand runs on
+	// decider, within decisionTimeout.
+	worker          *deliver.Worker
+	stateDrain      *deliver.Drain
+	logq            *deliver.Logger
+	decider         *deliver.Decider
+	decisionTimeout time.Duration
+	nopMetrics      bool // Metrics is NopMetrics: nothing to observe
 }
 
 // transition is a change of the node's state, for StateHandler.
@@ -330,7 +349,7 @@ func New(transport mqtt.Transport, cfg Config) (*Node, error) {
 	}
 
 	life, stop := context.WithCancel(context.Background())
-	return &Node{
+	n := &Node{
 		cfg:       cfg,
 		transport: transport,
 		devices:   make(map[string]*Device),
@@ -339,7 +358,12 @@ func New(transport mqtt.Transport, cfg Config) (*Node, error) {
 		life:      life,
 		stop:      stop,
 		now:       time.Now,
-	}, nil
+	}
+	n.initDelivery()
+	if testNew != nil {
+		testNew(n)
+	}
+	return n, nil
 }
 
 // Connect connects the node to its broker, or to the current server of
@@ -1027,10 +1051,14 @@ func (n *Node) Close(ctx context.Context) error {
 	n.mu.Lock()
 	n.setState(Closed)
 	n.mu.Unlock()
-	n.notify(ctx)
+	n.deliverTransitions()
+	n.worker.Stop() // what it has not delivered is dropped, counted
 	abandoned, werr := n.owned.Wait(ctx)
 	if abandoned > 0 {
 		n.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
+	}
+	if n.logq != nil {
+		n.logq.Flush()
 	}
 	if err == nil && werr != nil {
 		err = fmt.Errorf("sparkplugb: close: %w", werr)
@@ -1130,9 +1158,8 @@ func (n *Node) makeConnLostHandler(connGen uint64) func(error) {
 		n.endSession()
 		n.setState(Disconnected)
 		n.mu.Unlock()
-		n.notify(context.Background())
-		// Logged last, with no lock held: a Logger that ends this goroutine
-		// loses only its entry.
+		// The transport's goroutine: OnState is the delivery worker's.
+		n.stateDrain.Kick()
 		n.cfg.Logger.Warnf("transport lost: %v", err)
 	}
 }
@@ -1159,20 +1186,17 @@ func (n *Node) setState(s State) {
 		n.connEnd() // the decisions on the commands of the connection end
 	}
 	if old != s {
+		n.worker.Keep(s != Disconnected && s != Closed)
 		n.transitions.Push(transition{old, s})
 		n.gens.Kick() // WaitDisconnected
 	}
 }
 
-// notify delivers the queued state transitions to Metrics.OnStateChange and
-// OnState, in order, and logs each one after them: a Logger that ends its
-// goroutine with runtime.Goexit loses only its entry. Called with none of the
-// node's locks held, which the Logger, application code too, needs as well.
-func (n *Node) notify(ctx context.Context) {
-	routine.App(ctx, n.deliverTransitions)
-}
-
-// deliverTransitions is notify's delivery, application code all of it.
+// deliverTransitions delivers the queued state transitions to
+// Metrics.OnStateChange and OnState, in order, and logs each one after
+// them: a Logger that ends its goroutine with runtime.Goexit loses only its
+// entry (notify). Called with none of the node's locks held, which the
+// Logger, application code too, needs as well.
 func (n *Node) deliverTransitions() {
 	n.transitions.Deliver(func(tr transition) {
 		callback.Run(n.cfg.Logger, "Metrics.OnStateChange", func() { n.cfg.Metrics.OnStateChange(tr.old, tr.new) })
@@ -1265,12 +1289,18 @@ func (n *Node) unlockSeq(ctx context.Context) {
 	}
 }
 
-// reportPublish calls Metrics.OnPublish with p. Called with none of the
-// node's locks held.
+// reportPublish calls Metrics.OnPublish with p: on the caller's goroutine,
+// or through the delivery worker when ctx is of a goroutine of the node's
+// own (routine.Owned), a rebirth, which then goes on at once. Called with
+// none of the node's locks held.
 func (n *Node) reportPublish(ctx context.Context, p publication) {
-	routine.App(ctx, func() {
-		callback.Run(n.cfg.Logger, "Metrics.OnPublish", func() { n.cfg.Metrics.OnPublish(p.mt.String(), p.d, p.err) })
-	})
+	if routine.Owned(ctx) {
+		if !n.nopMetrics {
+			n.observe("Metrics.OnPublish", func() { n.cfg.Metrics.OnPublish(p.mt.String(), p.d, p.err) })
+		}
+		return
+	}
+	callback.Run(n.cfg.Logger, "Metrics.OnPublish", func() { n.cfg.Metrics.OnPublish(p.mt.String(), p.d, p.err) })
 }
 
 // unpublished gives back the seq of p, a message after the NBIRTH that was
@@ -1524,9 +1554,10 @@ func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.Can
 		if errors.Is(err, ErrAlreadyConnected) {
 			return // the StateHandler connected meanwhile
 		}
-		r.App(func() {
-			callback.Run(n.cfg.Logger, "Metrics.OnConnect", func() { n.cfg.Metrics.OnConnect(url, time.Since(start), err) })
-		})
+		d := time.Since(start)
+		if !n.nopMetrics {
+			n.observe("Metrics.OnConnect", func() { n.cfg.Metrics.OnConnect(url, d, err) })
+		}
 		if err == nil || errors.Is(err, ErrClosed) || ctx.Err() != nil {
 			return
 		}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
+	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	pb "github.com/otfabric/go-sparkplugb/proto"
 	"github.com/otfabric/go-sparkplugb/topic"
@@ -140,6 +141,7 @@ func (r *cmdRig) send(device string, data []byte) {
 	h := r.tr.handlers[dcmdFilter]
 	r.tr.mu.Unlock()
 	h(topic.Topic{GroupID: "testGroup", Type: topic.DCMD, EdgeNodeID: "testNode", DeviceID: device}.String(), data)
+	r.tr.settleAll()
 }
 
 func (r *cmdRig) births() int {
@@ -299,7 +301,7 @@ func TestAuthorizeCommandBeforeBirth(t *testing.T) {
 }
 
 // TestAuthorizeCommandFailures: a decision that panics or calls
-// runtime.Goexit refuses; Goexit also ends the connection, with the NDEATH.
+// runtime.Goexit refuses; the connection goes on.
 func TestAuthorizeCommandFailures(t *testing.T) {
 	t.Run("panic", func(t *testing.T) {
 		r := newCmdRig(t, func(context.Context, Command) error { panic("decide") }, nil)
@@ -323,19 +325,7 @@ func TestAuthorizeCommandFailures(t *testing.T) {
 		for _, device := range []string{"", "dev1"} {
 			r := newCmdRig(t, func(context.Context, Command) error { runtime.Goexit(); return nil }, nil)
 			births := r.births()
-			// The node is Disconnected before its NDEATH reaches the
-			// transport (TestHandlerGoexit): the transport holds it until
-			// the test has seen the state.
-			release := r.tr.hold("/NDEATH/")
-			defer release()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				r.send(device, command(t, boolMetric("Node Control/Rebirth", true), boolMetric("valve", true)))
-			}()
-			<-done
-			waitState(t, r.n, Disconnected)
-			release()
+			r.send(device, command(t, boolMetric("Node Control/Rebirth", true), boolMetric("valve", true)))
 			handled, reports, _ := r.snapshot()
 			if len(handled) != 0 || len(reports) != 1 {
 				t.Fatalf("handled %q, reports %+v", handled, reports)
@@ -343,16 +333,13 @@ func TestAuthorizeCommandFailures(t *testing.T) {
 			if rep := reports[0]; rep.Outcome != CommandDecisionFailed || !errors.Is(rep.Err, sparkplugb.ErrCallbackExited) {
 				t.Errorf("report %+v", rep)
 			}
-			// The NDEATH, then the end of the connection, before the node
-			// connects again.
-			eventually(t, "the NDEATH", func() bool { return publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") })
-			eventually(t, "the end of the connection", func() bool { return !r.tr.isConnected() })
+			// The decision ran on a goroutine of its own: the connection,
+			// and the transport's goroutine, go on (since v0.11.0).
+			if r.n.State() != Online || publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") {
+				t.Errorf("state %s: the connection ended", r.n.State())
+			}
 			if r.births() != births {
 				t.Error("want no rebirth")
-			}
-			// The node connects again.
-			if err := r.n.Connect(context.Background()); err != nil {
-				t.Fatal(err)
 			}
 		}
 	})
@@ -363,12 +350,13 @@ func TestAuthorizeCommandFailures(t *testing.T) {
 func TestAuthorizeCommandLate(t *testing.T) {
 	for _, end := range []string{"disconnect", "close", "lost"} {
 		t.Run(end, func(t *testing.T) {
-			entered, release := make(chan struct{}), make(chan struct{})
+			entered, release, decided := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var ctxErr atomic.Value
 			r := newCmdRig(t, func(ctx context.Context, _ Command) error {
 				close(entered)
 				<-release
 				ctxErr.Store(fmt.Sprint(ctx.Err()))
+				close(decided)
 				return nil
 			}, nil)
 			done := make(chan struct{})
@@ -395,12 +383,19 @@ func TestAuthorizeCommandLate(t *testing.T) {
 			births := r.births()
 			close(release)
 			<-done
+			<-decided // the decision runs on a goroutine of its own
 			handled, reports, _ := r.snapshot()
-			if len(handled) != 0 || len(reports) != 1 {
-				t.Fatalf("handled %q, reports %+v", handled, reports)
+			// Close ends the decision, and its report can be queued for the
+			// delivery worker before Close stops it: then it is dropped and
+			// counted.
+			dropped := end == "close" && len(reports) == 0 && r.n.DeliveryStats().NotificationsDropped == 1
+			if len(handled) != 0 || (len(reports) != 1 && !dropped) {
+				t.Fatalf("handled %q, reports %+v, stats %+v", handled, reports, r.n.DeliveryStats())
 			}
-			if rep := reports[0]; rep.Outcome != CommandDecisionEnded || !errors.Is(rep.Err, sparkplugb.ErrDecisionEnded) || rep.RebirthStarted {
-				t.Errorf("report %+v", rep)
+			for _, rep := range reports {
+				if rep.Outcome != CommandDecisionEnded || !errors.Is(rep.Err, sparkplugb.ErrDecisionEnded) || rep.RebirthStarted {
+					t.Errorf("report %+v", rep)
+				}
 			}
 			if ctxErr.Load() != context.Canceled.Error() {
 				t.Errorf("decision context: %v, want canceled", ctxErr.Load())
@@ -474,60 +469,42 @@ func TestCommandWithoutHandlers(t *testing.T) {
 	}
 }
 
-// TestHandlerGoexit: a handler, a Metrics method or an observation that
-// calls runtime.Goexit on the transport's goroutine ends the connection with
-// its NDEATH; the command is reported, and the node connects again.
-//
-// The node is Disconnected before the NDEATH reaches the transport, which
-// happens on a goroutine of the node: the transport holds the NDEATH until
-// the test has seen the state, so every run takes the order that made the
-// test flaky when it checked for the NDEATH right after the state.
+// TestHandlerGoexit: a handler, OnCommand or a Metrics method that calls
+// runtime.Goexit ends a goroutine of the delivery worker, not the
+// transport's: the connection goes on, the command is reported, and the
+// callbacks of the next command are called (policy 1.8, C10).
 func TestHandlerGoexit(t *testing.T) {
 	cases := []struct {
-		name  string
-		edit  func(*Config)
-		want  CommandOutcome
-		calls bool // the report comes
+		name string
+		edit func(*Config)
+		want CommandOutcome
 	}{
-		{"OnNodeCmd", func(c *Config) { c.OnNodeCmd = func(string, []*pb.Payload_Metric) { runtime.Goexit() } }, CommandHandlerFailed, true},
+		{"OnNodeCmd", func(c *Config) { c.OnNodeCmd = func(string, []*pb.Payload_Metric) { runtime.Goexit() } }, CommandHandlerFailed},
 		{"OnCommand", func(c *Config) {
 			on := c.OnCommand
 			c.OnCommand = func(rep CommandReport) { on(rep); runtime.Goexit() }
-		}, CommandHandled, true},
-		{"OnDeviceCmd", func(c *Config) { c.OnDeviceCmd = func(string, []*pb.Payload_Metric) { runtime.Goexit() } }, CommandHandlerFailed, true},
-		{"Metrics.OnMessage", func(c *Config) { c.Metrics = goexitMessage{} }, 0, false},
+		}, CommandHandled},
+		{"OnDeviceCmd", func(c *Config) { c.OnDeviceCmd = func(string, []*pb.Payload_Metric) { runtime.Goexit() } }, CommandHandlerFailed},
+		{"Metrics.OnMessage", func(c *Config) { c.Metrics = goexitMessage{} }, CommandHandled},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newCmdRig(t, nil, tc.edit)
-			release := r.tr.hold("/NDEATH/")
-			defer release()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				device := ""
-				if tc.name == "OnDeviceCmd" {
-					device = "dev1"
-				}
-				r.send(device, command(t, boolMetric("x", true)))
-			}()
-			<-done
-			waitState(t, r.n, Disconnected)
-			release()
-			// The NDEATH, then the end of the connection, before the node
-			// connects again: a Connect before the transport's Disconnect
-			// would have that Disconnect end the new connection.
-			eventually(t, "the NDEATH", func() bool { return publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") })
-			eventually(t, "the end of the connection", func() bool { return !r.tr.isConnected() })
+			device := ""
+			if tc.name == "OnDeviceCmd" {
+				device = "dev1"
+			}
+			r.send(device, command(t, boolMetric("x", true)))
+			r.send(device, command(t, boolMetric("y", true)))
+			if r.n.State() != Online || publishedTo(r.tr, "spBv1.0/testGroup/NDEATH/testNode") {
+				t.Errorf("state %s: the connection ended", r.n.State())
+			}
 			_, reports, _ := r.snapshot()
-			if tc.calls && (len(reports) != 1 || reports[0].Outcome != tc.want) {
-				t.Errorf("reports %+v, want %s", reports, tc.want)
+			if len(reports) != 2 || reports[0].Outcome != tc.want || reports[1].ID != 2 {
+				t.Fatalf("reports %+v, want %s and the next command's", reports, tc.want)
 			}
 			if tc.want == CommandHandlerFailed && !errors.Is(reports[0].Err, sparkplugb.ErrCallbackExited) {
 				t.Errorf("err %v", reports[0].Err)
-			}
-			if err := r.n.Connect(context.Background()); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}
@@ -549,7 +526,7 @@ func TestCallbackExitedOnStaleConnection(t *testing.T) {
 	if ended, err := r.n.disconnect(context.Background(), 1); ended || err != nil {
 		t.Fatalf("disconnect of the first connection: %v, %v", ended, err)
 	}
-	r.n.owned.Wait(context.Background())
+	eventually(t, "the node's goroutines", func() bool { return r.n.ownWork() == 0 })
 	if r.n.State() != Online {
 		t.Errorf("state %s, want the second connection online", r.n.State())
 	}
@@ -683,14 +660,24 @@ func TestOnStateGoexit(t *testing.T) {
 	}
 }
 
-// TestCommandPathAllocsUnset pins the allocations of an NCMD with a handler
-// and no decision or observation, and of PublishNodeData: what this release
-// added costs nothing unset (allocsNCMD and allocsPublish, the counts of
-// v0.8.0).
+// TestCommandPathAllocsUnset pins the allocations of an NCMD with no
+// decision or observation, and of PublishNodeData: what the releases since
+// v0.8.0 added costs nothing unset (allocsNCMD and allocsPublish, the counts
+// of v0.8.0), but for the handoff of a handler to the delivery worker
+// (allocsNCMDHandedOff).
 func TestCommandPathAllocsUnset(t *testing.T) {
+	t.Run("handler", func(t *testing.T) {
+		commandPathAllocs(t, func(string, []*pb.Payload_Metric) {}, allocsNCMDHandedOff)
+	})
+	t.Run("none", func(t *testing.T) { commandPathAllocs(t, nil, allocsNCMD) })
+}
+
+// commandPathAllocs checks the allocations of an NCMD with handler as
+// OnNodeCmd against budget, and those of PublishNodeData.
+func commandPathAllocs(t *testing.T, handler CommandHandler, budget int) {
 	tr := newMockTransport()
 	cfg := testConfig()
-	cfg.OnNodeCmd = func(string, []*pb.Payload_Metric) {}
+	cfg.OnNodeCmd = handler
 	n, err := New(tr, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -706,7 +693,7 @@ func TestCommandPathAllocsUnset(t *testing.T) {
 	tr.mu.Lock()
 	h := tr.handlers[ncmdTopic]
 	tr.mu.Unlock()
-	cmd := testing.AllocsPerRun(200, func() { h(ncmdTopic, data) })
+	cmd := testing.AllocsPerRun(200, func() { h(ncmdTopic, data); n.settle() })
 	m, _ := payload.NewMetric("x", pb.DataType_Int32, int32(1))
 	ts := uint64(1)
 	m.Timestamp = &ts
@@ -717,8 +704,8 @@ func TestCommandPathAllocsUnset(t *testing.T) {
 		tr.published = tr.published[:0]
 		tr.mu.Unlock()
 	})
-	if cmd > allocsNCMD || pub > allocsPublish {
-		t.Errorf("allocations: NCMD %.0f (budget %d), PublishNodeData %.0f (budget %d)", cmd, allocsNCMD, pub, allocsPublish)
+	if cmd > float64(budget) || pub > allocsPublish {
+		t.Errorf("allocations: NCMD %.0f (budget %d), PublishNodeData %.0f (budget %d)", cmd, budget, pub, allocsPublish)
 	}
 }
 
@@ -750,53 +737,31 @@ func TestOutcomeStrings(t *testing.T) {
 	}
 }
 
-// The allocations of the unset paths at v0.8.0, go1.27.4 darwin/arm64, which
-// the change keeps (TestCommandPathAllocsUnset).
+// The allocations of the unset paths at v0.8.0, go1.27.4 darwin/arm64
+// (TestCommandPathAllocsUnset), and the one more that hands OnNodeCmd to the
+// delivery worker since v0.11.0 (policy 1.8, C12): none without a handler.
 const (
-	allocsNCMD    = 10
-	allocsPublish = 11
+	allocsNCMD          = 10
+	allocsNCMDHandedOff = allocsNCMD + 1
+	allocsPublish       = 11
 )
 
-// TestWalkOnStateGoexit: an OnState that calls runtime.Goexit while the walk
-// connects to the next server leaves the node Disconnected, its connection
-// ended, rather than between states with no goroutine to go on.
-func TestWalkOnStateGoexit(t *testing.T) {
-	for _, at := range []State{Connecting, Subscribing, WaitingForPrimaryHost} {
-		t.Run(at.String(), func(t *testing.T) {
-			tr := newMockTransport()
-			cfg := testConfig()
-			cfg.BrokerURL = ""
-			cfg.ServerURLs = []string{"tcp://a:1883", "tcp://b:1883"}
-			cfg.PrimaryHostID = "h"
-			cfg.RetryPolicy = sparkplugb.NoRetry()
-			var armed atomic.Bool
-			cfg.OnState = func(_, s State) {
-				if s == at && armed.CompareAndSwap(true, false) {
-					runtime.Goexit()
-				}
-			}
-			n, err := New(tr, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer n.Close(context.Background())
-			if err := n.Connect(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			st := topic.ForState("h")
-			on, _ := json.Marshal(statePayload{Online: true, Timestamp: 1})
-			off, _ := json.Marshal(statePayload{Online: false, Timestamp: 2})
-			tr.deliver(st, on)
-			armed.Store(true)
-			tr.deliver(st, off)
-			eventually(t, "the walk", func() bool { return n.owned.Len() == 0 })
+// TestWalkTransportGoexit: a transport whose Connect or Subscribe calls
+// runtime.Goexit while the walk connects to the next server leaves the node
+// Disconnected, its connection ended, rather than between states with no
+// goroutine to go on.
+func TestWalkTransportGoexit(t *testing.T) {
+	for _, at := range []string{"connect", "subscribe"} {
+		t.Run(at, func(t *testing.T) {
+			tr := &goexitTransport{mockTransport: newMockTransport(), at: at}
+			n := walkingNode(t, tr, nil)
+			tr.armed.Store(true)
+			tr.deliver(topic.ForState("h"), stateJSON(t, false, 2))
+			eventually(t, "the walk", func() bool { return n.ownWork() == 0 })
 			if s := n.State(); s != Disconnected {
 				t.Fatalf("state %s, want disconnected", s)
 			}
-			tr.mu.Lock()
-			connected := tr.connected
-			tr.mu.Unlock()
-			if connected {
+			if tr.isConnected() {
 				t.Error("the connection of the walk is still up")
 			}
 			if err := n.Connect(context.Background()); err != nil {
@@ -804,4 +769,91 @@ func TestWalkOnStateGoexit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWalkOnStateGoexit: an OnState that calls runtime.Goexit during a walk
+// ends a goroutine of the delivery worker, not the walk's: the walk connects
+// to the next server, and the transitions after it are delivered (since
+// v0.11.0).
+func TestWalkOnStateGoexit(t *testing.T) {
+	var armed atomic.Bool
+	var mu sync.Mutex
+	var seen []State
+	tr := newMockTransport()
+	n := walkingNode(t, tr, func(_, s State) {
+		if s == Connecting && armed.CompareAndSwap(true, false) {
+			runtime.Goexit()
+		}
+		mu.Lock()
+		seen = append(seen, s)
+		mu.Unlock()
+	})
+	armed.Store(true)
+	tr.deliver(topic.ForState("h"), stateJSON(t, false, 2))
+	eventually(t, "the walk", func() bool { return n.State() == WaitingForPrimaryHost })
+	n.settle()
+	mu.Lock()
+	defer mu.Unlock()
+	names := make([]string, 0, len(seen))
+	for _, s := range seen {
+		names = append(names, s.String())
+	}
+	if got := strings.Join(names, " "); !strings.HasSuffix(got, "disconnected subscribing waiting_for_primary_host") {
+		t.Errorf("transitions delivered %s, want those after the Goexit", got)
+	}
+}
+
+// walkingNode connects a node with two servers and primary host "h", which is
+// online; onState, if not nil, is its OnState.
+func walkingNode(t *testing.T, tr mqtt.Transport, onState StateHandler) *Node {
+	t.Helper()
+	cfg := testConfig()
+	cfg.BrokerURL = ""
+	cfg.ServerURLs = []string{"tcp://a:1883", "tcp://b:1883"}
+	cfg.PrimaryHostID = "h"
+	cfg.RetryPolicy = sparkplugb.NoRetry()
+	cfg.OnState = onState
+	n, err := New(tr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close(context.Background()) })
+	if err := n.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := tr.(interface{ deliver(string, []byte) }); ok {
+		m.deliver(topic.ForState("h"), stateJSON(t, true, 1))
+	}
+	return n
+}
+
+func stateJSON(t *testing.T, online bool, ts int64) []byte {
+	t.Helper()
+	b, err := json.Marshal(statePayload{Online: online, Timestamp: ts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// goexitTransport is the mock transport whose Connect or Subscribe (at)
+// calls runtime.Goexit once armed.
+type goexitTransport struct {
+	*mockTransport
+	at    string
+	armed atomic.Bool
+}
+
+func (g *goexitTransport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
+	if g.at == "connect" && g.armed.CompareAndSwap(true, false) {
+		runtime.Goexit()
+	}
+	return g.mockTransport.Connect(ctx, opts)
+}
+
+func (g *goexitTransport) Subscribe(ctx context.Context, t string, qos byte, h mqtt.MessageHandler) error {
+	if g.at == "subscribe" && g.armed.CompareAndSwap(true, false) {
+		runtime.Goexit()
+	}
+	return g.mockTransport.Subscribe(ctx, t, qos, h)
 }

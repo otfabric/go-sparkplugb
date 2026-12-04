@@ -18,6 +18,7 @@ import (
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
@@ -133,15 +134,20 @@ type Config struct {
 	// handler or requests a rebirth from it. See sparkplugb.NodeAuthorizer
 	// and sparkplugb.NodeRequest.
 	AuthorizeNode sparkplugb.NodeAuthorizer
+	// DecisionTimeout bounds the wait of the transport's goroutine for a
+	// decision of the application: AuthorizeNode and SessionChecksFor.
+	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
+	// return in time has refused, and SessionChecksFor gives SessionChecks;
+	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).
+	DecisionTimeout time.Duration
 	// OnNodeEvent, if set, is called with each sparkplugb.NodeEvent: the
 	// decisions of AuthorizeNode, messages that do not decode, breaks of
 	// sequence, bdSeq and templates, dropped messages and the rebirth requests
-	// the application makes. It is called on the goroutine that found the
-	// fact, or on one delivering earlier facts, with none of the
-	// application's locks held: the transport's for a message, a timer's or
-	// the application's own for a rebirth request. It must return quickly, and
-	// may call the application; what it does changes nothing the application
-	// does.
+	// the application makes. It is called on the application's delivery
+	// worker, in order, with none of the application's locks held (since
+	// v0.11.0; before, on the goroutine that found the fact); Close delivers
+	// the facts left on its caller. It may call the application; what it does
+	// changes nothing the application does.
 	OnNodeEvent func(sparkplugb.NodeEvent)
 }
 
@@ -236,6 +242,19 @@ type Application struct {
 	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
 	// held MaxQueuedNodeEvents (event).
 	eventsDropped atomic.Uint64
+
+	// The delivery worker (policy 1.8, internal/deliver): the callbacks of
+	// the messages, the facts, the transitions the transport's goroutine and
+	// the runtime's own goroutines make, and the Logger's entries (logq, nil
+	// without a Logger), run on it. The decisions run on decider, within
+	// decisionTimeout.
+	worker          *deliver.Worker
+	eventsDrain     *deliver.Drain
+	stateDrain      *deliver.Drain
+	logq            *deliver.Logger
+	decider         *deliver.Decider
+	decisionTimeout time.Duration
+	nopMetrics      bool // Metrics is NopMetrics: nothing to observe
 }
 
 // transition is a change of the application's state, for StateHandler.
@@ -261,7 +280,7 @@ func New(transport mqtt.Transport, cfg Config) (*Application, error) {
 
 	life, stop := context.WithCancel(context.Background())
 	ended, end := context.WithCancel(context.Background())
-	return &Application{
+	a := &Application{
 		cfg:       cfg,
 		transport: transport,
 		nodes:     make(map[string]*EdgeNodeState),
@@ -272,7 +291,12 @@ func New(transport mqtt.Transport, cfg Config) (*Application, error) {
 
 		sessionWait:   sessionWait,
 		lateBirthWait: lateBirthWait,
-	}, nil
+	}
+	a.initDelivery()
+	if testNew != nil {
+		testNew(a)
+	}
+	return a, nil
 }
 
 // randomClientID returns the client ID of an application that names none:
@@ -451,7 +475,7 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 		defer w.End()
 		err = a.transport.Disconnect(ctx)
 	}()
-	routine.App(ctx, a.notify) // once the connection has ended, as in abortConnect
+	a.notifyFrom(ctx) // once the connection has ended, as in abortConnect
 	return err
 }
 
@@ -505,9 +529,14 @@ func (a *Application) Close(ctx context.Context) error {
 	a.stopSessionTimers() // also those armed after the connection was lost
 	a.unlock()
 	a.notify()
+	a.worker.Stop() // what it has not delivered is dropped, counted
 	abandoned, werr := a.owned.Wait(ctx)
+	a.deliverEvents() // the facts found meanwhile, unless the worker delivers them
 	if abandoned > 0 {
 		a.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
+	}
+	if a.logq != nil {
+		a.logq.Flush()
 	}
 	if err == nil && werr != nil {
 		err = fmt.Errorf("sparkplugb: close: %w", werr)
@@ -685,9 +714,8 @@ func (a *Application) makeConnLostHandler(gen uint64) func(error) {
 		a.stopSessionTimers()
 		a.setState(Disconnected)
 		a.unlock()
-		a.notify()
-		// Logged last, with no lock held: a Logger that ends this goroutine
-		// loses only its entry.
+		// The transport's goroutine: OnState is the delivery worker's.
+		a.stateDrain.Kick()
 		a.cfg.Logger.Warnf("transport lost: %v", err)
 	}
 }
@@ -702,6 +730,7 @@ func (a *Application) setState(s State) {
 		a.connEnd() // the decisions of the connection end
 	}
 	if old != s {
+		a.worker.Keep(s != Disconnected && s != Closed)
 		a.transitions.Push(transition{old, s})
 		a.gens.Kick() // WaitDisconnected
 	}
@@ -727,7 +756,9 @@ func (a *Application) handleMessage(gen uint64, topicStr string, data []byte, re
 		a.event(sparkplugb.NodeEvent{Kind: sparkplugb.EventMalformed, Err: err})
 		return
 	}
-	callback.Run(a.cfg.Logger, "Metrics.OnMessage", func() { a.cfg.Metrics.OnMessage(t.Type.String()) })
+	if !a.nopMetrics {
+		a.observe("Metrics.OnMessage", func() { a.cfg.Metrics.OnMessage(t.Type.String()) })
+	}
 	if a.cfg.AuthorizeNode != nil && !a.admits(gen, t, data, resolve) {
 		return
 	}
@@ -893,8 +924,17 @@ func isData(mt topic.MessageType) bool {
 func (a *Application) sessionChecks(t topic.Topic) sparkplugb.SessionChecks {
 	checks := a.cfg.SessionChecks
 	if f := a.cfg.SessionChecksFor; f != nil {
-		c := checks
-		if callback.Run(a.cfg.Logger, "Config.SessionChecksFor", func() { c = f(t.GroupID, t.EdgeNodeID) }) {
+		var c sparkplugb.SessionChecks
+		var fail *callback.Failure
+		err := a.decider.Decide(a.life, a.decisionTimeout, func(context.Context) {
+			fail = callback.Try("Config.SessionChecksFor", func() { c = f(t.GroupID, t.EdgeNodeID) })
+		})
+		switch {
+		case err != nil:
+			a.logWarn("Config.SessionChecksFor for %s did not return: %v: the default SessionChecks apply", logNode(t), err)
+		case fail != nil:
+			callback.Report(a.cfg.Logger, fail)
+		default:
 			checks = c
 		}
 	}
@@ -915,7 +955,9 @@ func (a *Application) sessionDropped(ts []topic.Topic) {
 		return
 	}
 	for _, t := range ts {
-		callback.Run(a.cfg.Logger, "Metrics.OnSessionDrop", func() { m.OnSessionDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
+		if !a.nopMetrics {
+			a.observe("Metrics.OnSessionDrop", func() { m.OnSessionDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
+		}
 	}
 }
 
@@ -936,7 +978,9 @@ func (a *Application) heldDrops(ts []topic.Topic) {
 		return
 	}
 	for _, t := range ts {
-		callback.Run(a.cfg.Logger, "Metrics.OnHeldDrop", func() { m.OnHeldDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
+		if !a.nopMetrics {
+			a.observe("Metrics.OnHeldDrop", func() { m.OnHeldDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
+		}
 	}
 }
 
@@ -1084,7 +1128,7 @@ func (a *Application) armSweep() {
 // sweepHeld is the sweep armSweep schedules.
 func (a *Application) sweepHeld(r *routine.Run) {
 	a.mu.Lock()
-	defer a.unlockIn(r)
+	defer a.unlock()
 	a.lastSweep = time.Time{}
 	a.sweep(time.Now()) // with sweepTimer set, setHeld does not arm another
 	a.sweepTimer = nil
@@ -1159,9 +1203,9 @@ func (a *Application) expectSession(t topic.Topic) {
 		a.sessionTimers = make(map[string]*routine.Timer)
 	}
 	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func(r *routine.Run) {
-		defer a.deliverEventsIn(r)
+		defer a.eventsDrain.Kick()
 		a.mu.Lock()
-		defer a.unlockIn(r)
+		defer a.unlock()
 		if _, pending := a.sessionTimers[key]; !pending {
 			return
 		}
@@ -1394,18 +1438,22 @@ func (a *Application) handleNBIRTH(t topic.Topic, data []byte) {
 	a.sessionDropped(dropped)
 	a.heldDrops(trimmed)
 
-	callback.Run(a.cfg.Logger, "Metrics.OnNodeBirth", func() { a.cfg.Metrics.OnNodeBirth(t.GroupID, t.EdgeNodeID) })
+	if !a.nopMetrics {
+		a.observe("Metrics.OnNodeBirth", func() { a.cfg.Metrics.OnNodeBirth(t.GroupID, t.EdgeNodeID) })
+	}
 	if a.cfg.OnNodeBirth != nil {
-		callback.Run(a.cfg.Logger, "Config.OnNodeBirth", func() { a.cfg.OnNodeBirth(t.GroupID, t.EdgeNodeID, p.Metrics) })
+		a.post(t, "Config.OnNodeBirth", func() { a.cfg.OnNodeBirth(t.GroupID, t.EdgeNodeID, p.Metrics) })
 	}
 }
 
 // nodeDied reports the death of the edge node of t to Metrics.OnNodeDeath
 // and OnNodeDeath. Called with none of the application's locks held.
 func (a *Application) nodeDied(t topic.Topic) {
-	callback.Run(a.cfg.Logger, "Metrics.OnNodeDeath", func() { a.cfg.Metrics.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
+	if !a.nopMetrics {
+		a.observe("Metrics.OnNodeDeath", func() { a.cfg.Metrics.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
+	}
 	if a.cfg.OnNodeDeath != nil {
-		callback.Run(a.cfg.Logger, "Config.OnNodeDeath", func() { a.cfg.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
+		a.post(t, "Config.OnNodeDeath", func() { a.cfg.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
 	}
 }
 
@@ -1510,7 +1558,7 @@ func (a *Application) handleDBIRTH(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnDeviceBirth != nil {
-		callback.Run(a.cfg.Logger, "Config.OnDeviceBirth", func() { a.cfg.OnDeviceBirth(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
+		a.post(t, "Config.OnDeviceBirth", func() { a.cfg.OnDeviceBirth(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
 	}
 }
 
@@ -1540,7 +1588,7 @@ func (a *Application) handleDDEATH(t topic.Topic, data []byte) {
 	a.unlock()
 
 	if a.cfg.OnDeviceDeath != nil {
-		callback.Run(a.cfg.Logger, "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
+		a.post(t, "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
 	}
 }
 
@@ -1580,7 +1628,7 @@ func (a *Application) handleNDATA(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnNodeData != nil {
-		callback.Run(a.cfg.Logger, "Config.OnNodeData", func() { a.cfg.OnNodeData(t.GroupID, t.EdgeNodeID, p.Metrics) })
+		a.post(t, "Config.OnNodeData", func() { a.cfg.OnNodeData(t.GroupID, t.EdgeNodeID, p.Metrics) })
 	}
 }
 
@@ -1622,7 +1670,7 @@ func (a *Application) handleDDATA(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnDeviceData != nil {
-		callback.Run(a.cfg.Logger, "Config.OnDeviceData", func() { a.cfg.OnDeviceData(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
+		a.post(t, "Config.OnDeviceData", func() { a.cfg.OnDeviceData(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
 	}
 }
 
@@ -1673,16 +1721,6 @@ func (a *Application) unlock() {
 	logs := a.logs.Take()
 	a.mu.Unlock()
 	logs.Write(a.cfg.Logger)
-}
-
-// unlockIn is unlock on run r of the owned group: the entries are written
-// as the application's code of r (routine), which Close does not wait for.
-func (a *Application) unlockIn(r *routine.Run) {
-	logs := a.logs.Take()
-	a.mu.Unlock()
-	if len(logs) > 0 {
-		r.App(func() { logs.Write(a.cfg.Logger) })
-	}
 }
 
 // logWarn logs a warning. Called with none of the runtime's locks held; with
@@ -1817,11 +1855,11 @@ func (a *Application) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, re
 	a.rebirthsInFlight++
 	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
 	a.owned.Go(func(r *routine.Run) {
-		defer a.deliverEventsIn(r)
+		defer a.eventsDrain.Kick()
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--
-			a.unlockIn(r)
+			a.unlock()
 		}()
 		ctx, cancel := context.WithTimeout(a.life, 5*time.Second)
 		defer cancel()

@@ -120,7 +120,7 @@ It is supplemental: it comes after what the node checks itself, and the broker's
 
 It grants one command: what the handler does with it, and the rebirth.
 
-It is called on the transport's goroutine, with none of the node's locks held, and every message of the connection waits for it: it must return quickly, and may call the node. ctx ends when Close is called or the connection ends (Disconnect, a lost connection, a walk to another server); it has no deadline. A decision that returns nil after that has refused (sparkplugb.ErrDecisionEnded), and so has one that panics or calls runtime.Goexit; Goexit also ends the connection (see Config).
+It is called on a goroutine of its own, with none of the node's locks held, and the transport's goroutine, every message of the connection, waits for it up to Config.DecisionTimeout: it should return quickly, and may call the node. ctx ends when Close is called, the connection ends (Disconnect, a lost connection, a walk to another server) or the DecisionTimeout has passed. A decision that has not returned by then has refused (CommandDecisionEnded, sparkplugb.ErrDecisionEnded), and goes on unwaited for; while sparkplugb.MaxAbandonedDecisions of them run, the next is not asked and refuses (CommandDecisionFailed, sparkplugb.ErrDecisionBusy). A decision that panics or calls runtime.Goexit has refused too; since v0.11.0 Goexit no longer ends the connection, and the deadline is new.
 
 ### type CommandHandler
 
@@ -128,7 +128,7 @@ It is called on the transport's goroutine, with none of the node's locks held, a
 type CommandHandler func(deviceID string, metrics []*pb.Payload_Metric)
 ```
 
-CommandHandler is called with the metrics of an NCMD (deviceID "") or a DCMD, on the transport's goroutine and without a lock of the node held, so it may call the node; the next message waits until it returns, so it should not block. The metrics are the handler's. A handler that does not return normally is logged with its stack, and the node goes on.
+CommandHandler is called with the metrics of an NCMD (deviceID "") or a DCMD, on the node's delivery worker and without a lock of the node held, so it may call the node; the next message does not wait for it, the next handler does (since v0.11.0; before, it ran on the transport's goroutine, which waited for it). See API.md, "Callbacks". The metrics are the handler's. A handler that does not return normally is logged with its stack, and the node goes on.
 
 An NCMD that sets "Node Control/Rebirth" to true, by name or by the alias the node's birth gave it, starts a rebirth (see Rebirth); its other metrics, if any, go to OnNodeCmd without that one. A DCMD is passed on with the device ID of its topic as it is, whether or not the node published a DBIRTH for that device: the handler checks the ID.
 
@@ -179,11 +179,14 @@ const (
 	// rebirth nor the handler ran.
 	CommandRefused
 	// CommandDecisionFailed: Config.AuthorizeCommand panicked or called
-	// runtime.Goexit (Err). Neither the rebirth nor the handler ran.
+	// runtime.Goexit (Err), or was not asked because earlier decisions that
+	// did not return in time still run (Err is sparkplugb.ErrDecisionBusy).
+	// Neither the rebirth nor the handler ran.
 	CommandDecisionFailed
 	// CommandDecisionEnded: Config.AuthorizeCommand allowed after Close or the
-	// end of the connection (Err is sparkplugb.ErrDecisionEnded). Neither the
-	// rebirth nor the handler ran.
+	// end of the connection, or did not return within Config.DecisionTimeout
+	// (Err matches sparkplugb.ErrDecisionEnded). Neither the rebirth nor the
+	// handler ran.
 	CommandDecisionEnded
 	// CommandIgnored: the command arrived after the session of its
 	// connection ended (Disconnect, Close, a lost connection), and was
@@ -192,6 +195,11 @@ const (
 	// CommandMalformed: the payload did not decode (Err); the command was
 	// dropped.
 	CommandMalformed
+	// CommandDropped: the handler was not called: the node's delivery worker
+	// held sparkplugb.MaxQueuedNotifications callbacks that waited for
+	// earlier ones (see Node.DeliveryStats). The rebirth, when the command
+	// asked for one, was started (since v0.11.0).
+	CommandDropped
 )
 ```
 
@@ -271,17 +279,22 @@ type Config struct {
 	// acts on it: a refused command neither rebirths the node nor reaches
 	// OnNodeCmd or OnDeviceCmd. See CommandAuthorizer.
 	AuthorizeCommand CommandAuthorizer
+	// DecisionTimeout bounds the wait of the transport's goroutine for
+	// AuthorizeCommand. Zero is sparkplugb.DefaultDecisionTimeout. A command
+	// whose decision does not return in time is not acted on
+	// (CommandDecisionEnded); see sparkplugb.MaxAbandonedDecisions (since
+	// v0.11.0).
+	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
-	// with it: on the transport's goroutine, with none of the node's locks
-	// held, after the handler returned. It must return quickly; it may call
-	// the node. What it does changes nothing the node does.
+	// with it: on the node's delivery worker, with none of the node's locks
+	// held, after the handler returned. It may call the node. What it does
+	// changes nothing the node does.
 	OnCommand func(CommandReport)
 	// OnHostState, if set, is called with the report of every STATE of the
 	// primary host the node received, after the node acted on it: on the
-	// transport's goroutine, with none of the node's locks held, after the
-	// transitions it made were delivered to OnState. It must return quickly;
-	// it may call the node.
+	// node's delivery worker, with none of the node's locks held, after the
+	// transitions it made were delivered to OnState. It may call the node.
 	OnHostState func(HostStateReport)
 
 	BdSeqStore BdSeqStore
@@ -375,7 +388,7 @@ type Metrics interface {
 }
 ```
 
-Metrics receives the events of an edge node, to count and time them: set it as Config.Metrics. Each method is called synchronously from the goroutines of the node: they must be safe for concurrent use, quick, and must not block. Embed NopMetrics to implement only some.
+Metrics receives the events of an edge node, to count and time them: set it as Config.Metrics. Each method is called on the node's delivery worker, in order, or on the goroutine of a call of the node (Connect, Disconnect, Close, a publish) for what that call does (since v0.11.0): they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 
 ### type Node
 
@@ -437,6 +450,14 @@ type Node struct {
 	// at a time per node, also once a Connect abandoned it (bdseq.go).
 	// storeAbandoned counts the calls a Connect stopped waiting for.
 
+	// The delivery worker (policy 1.8, internal/deliver): the handlers of
+	// the commands, the reports, the transitions the transport's goroutine
+	// and the node's own goroutines make, Metrics, and the Logger's entries
+	// (logq, nil without a Logger), run on it. AuthorizeCommand runs on
+	// decider, within decisionTimeout.
+
+	// Metrics is NopMetrics: nothing to observe
+
 }
 ```
 
@@ -473,6 +494,14 @@ func (n *Node) Connect(ctx context.Context) error
 ```
 
 Connect connects the node to its broker, or to the current server of ServerURLs. It returns ErrAlreadyConnected, and leaves the connection as it is, while the node is connecting or connected: a node has one connection at a time.
+
+#### func (Node) DeliveryStats
+
+```go
+func (n *Node) DeliveryStats() sparkplugb.DeliveryStats
+```
+
+DeliveryStats returns the counters of the node's delivery of the application's code (since v0.11.0).
 
 #### func (Node) Disconnect
 

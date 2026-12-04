@@ -11,6 +11,7 @@ package fake
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 
@@ -77,6 +78,7 @@ type Transport struct {
 	reasons     []byte // the reason code of each DISCONNECT, in order
 	holds       []hold
 	failPub     func(topic string, payload []byte) bool
+	settles     []func()
 
 	// AfterSubscribe, if set, is called at the end of each Subscribe that
 	// succeeds, before it returns: a connection lost right after the
@@ -88,6 +90,11 @@ type Transport struct {
 	// Unset, the runtime gets a nil mqtt.ResolveFunc, as from a transport
 	// that cannot tell.
 	Resolve func(topic string) sparkplugb.PublisherIdentity
+
+	// NoSettle, if set, makes Deliver and Lose return once the handler
+	// returned, without waiting for the runtimes on t (AddSettle): for a
+	// callback that blocks.
+	NoSettle bool
 
 	// WillErr is what DisconnectWithWill returns. One that matches
 	// errors.ErrUnsupported leaves the connection as it was, as a
@@ -250,6 +257,28 @@ func (t *Transport) end(reason byte) {
 	t.mu.Unlock()
 }
 
+// AddSettle adds f, which waits until what a runtime on t queued for the
+// application's code was delivered (its delivery worker): Deliver and Lose
+// call it once the handler returned, as the transport's goroutine of a
+// runtime that called the application's code itself would have.
+func (t *Transport) AddSettle(f func()) {
+	t.mu.Lock()
+	t.settles = append(t.settles, f)
+	t.mu.Unlock()
+}
+
+func (t *Transport) settle() {
+	t.mu.Lock()
+	fs := slices.Clone(t.settles)
+	if t.NoSettle {
+		fs = nil
+	}
+	t.mu.Unlock()
+	for _, f := range fs {
+		f()
+	}
+}
+
 // Lose ends connection conn as a broker that drops it would: it is no longer
 // up, if it was, and its OnConnectionLost is called, also when a later
 // connection replaced it (a late report).
@@ -263,6 +292,7 @@ func (t *Transport) Lose(conn int) {
 	if lost != nil {
 		lost(mqtt.ErrConnectionLost)
 	}
+	t.settle()
 }
 
 // Deliver hands a message to the handler connection conn has for topic, by
@@ -288,6 +318,7 @@ func (t *Transport) Deliver(conn int, topic string, payload []byte) bool {
 		r = func() sparkplugb.PublisherIdentity { return resolve(topic) }
 	}
 	h(topic, payload, r)
+	t.settle()
 	return true
 }
 

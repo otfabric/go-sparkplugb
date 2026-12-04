@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT
+
+package app
+
+import (
+	"context"
+
+	sparkplugb "github.com/otfabric/go-sparkplugb"
+	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
+	"github.com/otfabric/go-sparkplugb/internal/routine"
+	"github.com/otfabric/go-sparkplugb/topic"
+)
+
+// testNew, set by the tests of the package only, is called with each new
+// runtime.
+var testNew func(*Application)
+
+// initDelivery sets up the delivery worker and the decisions of a new
+// application (policy 1.8).
+func (a *Application) initDelivery() {
+	a.worker = deliver.New(&a.owned, sparkplugb.MaxQueuedNotifications, func(name string, f func()) {
+		callback.Run(a.cfg.Logger, name, f)
+	})
+	a.decider = deliver.NewDecider(&a.owned, sparkplugb.MaxAbandonedDecisions)
+	a.decisionTimeout = a.cfg.DecisionTimeout
+	if a.decisionTimeout <= 0 {
+		a.decisionTimeout = sparkplugb.DefaultDecisionTimeout
+	}
+	a.eventsDrain = a.worker.Drain(a.deliverEvents)
+	a.stateDrain = a.worker.Drain(a.notify)
+	if a.cfg.Logger != sparkplugb.NopLogger() {
+		a.logq = deliver.NewLogger(a.worker, a.cfg.Logger, sparkplugb.MaxQueuedLogEntries)
+		a.cfg.Logger = a.logq
+	}
+	_, a.nopMetrics = a.cfg.Metrics.(NopMetrics)
+}
+
+// post queues f, the callback name of the message t, for the delivery
+// worker. One that does not fit is dropped and counted, and the edge node of
+// t asked for a rebirth (RebirthDeliveryOverflow): its NBIRTH gives the
+// application its state again.
+func (a *Application) post(t topic.Topic, name string, f func()) {
+	if a.worker.Push(name, f) {
+		return
+	}
+	a.mu.Lock()
+	a.askRebirth(t, sparkplugb.RebirthDeliveryOverflow, "a callback of its messages was not called: the delivery worker is full")
+	a.unlock()
+}
+
+// observe queues f, the Metrics method name, for the delivery worker; one
+// that does not fit is dropped and counted. Not called for NopMetrics
+// (nopMetrics), which has nothing to observe: the caller checks, so that a
+// message makes no closure for it.
+func (a *Application) observe(name string, f func()) {
+	a.worker.Push(name, f)
+}
+
+// kickEvents has the delivery worker deliver the facts queued for
+// Config.OnNodeEvent, from the transport's goroutine. Once Close has stopped
+// the worker, it delivers them itself: the connection has ended, and with it
+// the transport's need for its goroutine.
+func (a *Application) kickEvents() {
+	if a.cfg.OnNodeEvent != nil && !a.eventsDrain.Kick() {
+		a.deliverEvents()
+	}
+}
+
+// notifyFrom delivers the queued transitions: on the caller's goroutine, or
+// through the delivery worker when ctx is of a goroutine of the application's
+// own (routine.Owned), which runs no application code.
+func (a *Application) notifyFrom(ctx context.Context) {
+	if routine.Owned(ctx) {
+		a.stateDrain.Kick()
+		return
+	}
+	a.notify()
+}
+
+// DeliveryStats returns the counters of the application's delivery of the
+// application's code (since v0.11.0).
+func (a *Application) DeliveryStats() sparkplugb.DeliveryStats {
+	running, abandoned, notAsked := a.decider.Stats()
+	s := sparkplugb.DeliveryStats{
+		NotificationsDropped: a.worker.Dropped(),
+		DecisionsAbandoned:   abandoned,
+		DecisionsRunning:     running,
+		DecisionsNotAsked:    notAsked,
+	}
+	if a.logq != nil {
+		s.LogEntriesDropped = a.logq.Dropped()
+	}
+	return s
+}

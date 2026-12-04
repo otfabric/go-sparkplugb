@@ -69,8 +69,10 @@ For both:
   in their birth; `sparkplugb.NodeRequest` says whether the runtime tracks the
   edge node.
 - **A failure never grants.** An error refuses; so does a panic
-  (`CommandDecisionFailed`, `EventNodeDecisionFailed`) and `runtime.Goexit`,
-  which also ends the connection ([API.md](API.md#callbacks)).
+  (`CommandDecisionFailed`, `EventNodeDecisionFailed`), `runtime.Goexit`, and a
+  decision that has not returned within `DecisionTimeout`
+  (`CommandDecisionEnded`, `EventNodeDecisionEnded`); the connection goes on
+  (since v0.11.0; [API.md](API.md#callbacks)).
 - **`Close` during a decision.** The decision's context ends; whatever it
   returns, the operation does not start. A command or message allowed before
   `Close` whose handler is running finishes after `Close` returned, as any
