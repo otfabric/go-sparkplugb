@@ -62,12 +62,22 @@ func (a *Application) callbackExited(gen uint64) {
 	})
 }
 
+// MaxQueuedNodeEvents is the most facts that wait for Config.OnNodeEvent:
+// while OnNodeEvent does not return, the facts found meanwhile are queued up
+// to this number, and those beyond it are not kept, counted by
+// NodeEventsDropped.
+const MaxQueuedNodeEvents = 1024
+
+// NodeEventsDropped returns the number of facts not delivered to
+// Config.OnNodeEvent because MaxQueuedNodeEvents facts were waiting for it.
+func (a *Application) NodeEventsDropped() uint64 { return a.eventsDropped.Load() }
+
 // event queues e for Config.OnNodeEvent, delivered by deliverEvents once the
 // caller holds none of the runtime's locks. It costs nothing without
 // OnNodeEvent.
 func (a *Application) event(e sparkplugb.NodeEvent) {
-	if a.cfg.OnNodeEvent != nil {
-		a.events.Push(e)
+	if a.cfg.OnNodeEvent != nil && !a.events.PushMax(e, MaxQueuedNodeEvents) {
+		a.eventsDropped.Add(1)
 	}
 }
 

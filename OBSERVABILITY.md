@@ -54,8 +54,11 @@ their counts of v0.8.0.
 | `edge.Config.OnHostState` | `edge.HostStateReport`: every STATE of the primary host; `HostOnline`, `HostOffline` (the node leaves its server), `HostStateIgnored`, `HostStateMalformed`; `Publisher` | `Connection` | The node acted on it; the transitions it made were delivered to `OnState` first | The transport's goroutine |
 | `host.Config.OnNodeEvent`, `app.Config.OnNodeEvent` | `sparkplugb.NodeEvent`: the decisions of `AuthorizeNode`; messages whose topic or payload does not decode; templates that break Sparkplug; seq gaps; NDEATHs with another bdSeq; late NBIRTHs; messages dropped as of an ended session or to bound the held messages; rebirth requests made and not made, with their `RebirthReason`; `Publisher` on the events of a decision | The edge node (`GroupID`, `EdgeNodeID`, claimed IDs), the bdSeq of its tracked session (`HasBdSeq`), the message (`Type`, `Seq`) | As the `Kind` says: decided, ignored, dropped; `EventRebirthRequested` is a request handed to the transport, with its `Err`, not one the edge node received | The goroutine that found it, or one delivering earlier facts: the transport's, a timer's, or the runtime's own for a rebirth request |
 
-The facts are synchronous: an application that sends them elsewhere owns the
-queue, its bound and what it drops. Their IDs have the cardinality of the
+While `OnNodeEvent` does not return, `host` and `app` queue the facts found
+meanwhile, up to `MaxQueuedNodeEvents` (1024); a fact beyond it is not kept,
+and `NodeEventsDropped()` counts it (since v0.11.0). The facts are
+synchronous: an application that sends them elsewhere owns its own queue,
+its bound and what it drops. Their IDs have the cardinality of the
 fleet, and of whatever a publisher sends: they are not metric labels.
 
 `sparkplugb.SessionDropMetrics` and `sparkplugb.HeldDropMetrics` are found by

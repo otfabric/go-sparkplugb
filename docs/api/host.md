@@ -8,6 +8,14 @@ import "github.com/otfabric/go-sparkplugb/host"
 
 Package host implements a Sparkplug B Primary Host Application: it publishes STATE birth and death certificates, keeps a registry of edge nodes and devices, validates seq ordering with reordering and rebirth requests, and sends NCMD/DCMD commands.
 
+## Constants
+
+```go
+const MaxQueuedNodeEvents = 1024
+```
+
+MaxQueuedNodeEvents is the most facts that wait for Config.OnNodeEvent: while OnNodeEvent does not return, the facts found meanwhile are queued up to this number, and those beyond it are not kept, counted by NodeEventsDropped.
+
 ## Variables
 
 ```go
@@ -74,6 +82,9 @@ type App struct {
 	// lateDropped counts the messages dropped because their connection had
 	// ended or been replaced when they arrived (makeHandler).
 
+	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
+	// held MaxQueuedNodeEvents (event).
+
 }
 ```
 
@@ -118,6 +129,14 @@ func (a *App) GetNode(groupID, nodeID string) *EdgeNodeState
 ```
 
 GetNode returns a snapshot of what is known about an edge node, or nil. The snapshot is a copy: it does not change as messages arrive, and reading it needs no locking.
+
+#### func (App) NodeEventsDropped
+
+```go
+func (a *App) NodeEventsDropped() uint64
+```
+
+NodeEventsDropped returns the number of facts not delivered to Config.OnNodeEvent because MaxQueuedNodeEvents facts were waiting for it.
 
 #### func (App) Nodes
 
