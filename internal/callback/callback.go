@@ -134,6 +134,18 @@ func (q *Queue[T]) Push(v T) {
 	q.mu.Unlock()
 }
 
+// PushMax appends v unless max values wait for delivery already, and
+// reports whether it did: a value that does not fit is not kept.
+func (q *Queue[T]) PushMax(v T, max int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.vals) >= max {
+		return false
+	}
+	q.vals = append(q.vals, v)
+	return true
+}
+
 // Deliver calls f with every value pushed and not yet delivered, in order,
 // unless another Deliver is at work. f must return normally: guard the
 // application's code it calls with Run. An f that ends its goroutine with

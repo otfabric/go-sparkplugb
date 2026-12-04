@@ -8,6 +8,14 @@ import "github.com/otfabric/go-sparkplugb/app"
 
 Package app implements a Sparkplug B Application that is not a Primary Host: it subscribes to the spBv1.0 namespace, tracks edge nodes and devices, resolves metric aliases and sends NCMD/DCMD commands, but never publishes STATE.
 
+## Constants
+
+```go
+const MaxQueuedNodeEvents = 1024
+```
+
+MaxQueuedNodeEvents is the most facts that wait for Config.OnNodeEvent: while OnNodeEvent does not return, the facts found meanwhile are queued up to this number, and those beyond it are not kept, counted by NodeEventsDropped.
+
 ## Variables
 
 ```go
@@ -69,6 +77,9 @@ type Application struct {
 	// lateDropped counts the messages dropped because their connection had
 	// ended or been replaced when they arrived (makeHandler).
 
+	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
+	// held MaxQueuedNodeEvents (event).
+
 }
 ```
 
@@ -115,6 +126,14 @@ func (a *Application) GetNode(groupID, nodeID string) *EdgeNodeState
 ```
 
 GetNode returns a snapshot of what is known about an edge node, or nil. The snapshot is a copy: it does not change as messages arrive, and reading it needs no locking.
+
+#### func (Application) NodeEventsDropped
+
+```go
+func (a *Application) NodeEventsDropped() uint64
+```
+
+NodeEventsDropped returns the number of facts not delivered to Config.OnNodeEvent because MaxQueuedNodeEvents facts were waiting for it.
 
 #### func (Application) Nodes
 

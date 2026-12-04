@@ -234,6 +234,9 @@ type App struct {
 	// lateDropped counts the messages dropped because their connection had
 	// ended or been replaced when they arrived (makeHandler).
 	lateDropped atomic.Uint64
+	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
+	// held MaxQueuedNodeEvents (event).
+	eventsDropped atomic.Uint64
 }
 
 // transition is a change of the host's state, for StateHandler.
