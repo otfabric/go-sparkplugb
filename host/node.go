@@ -20,15 +20,21 @@ import (
 // transport's delivery ends with it, as far as the runtime can tell (Paho
 // delivers the messages of a connection on one goroutine), and the runtime
 // would stay connected without receiving: it ends that connection instead,
-// and the application sees it Disconnected.
+// and the application sees it Disconnected. A message that arrives once its
+// connection has ended, by Disconnect, Close or its loss, or once a later
+// connection replaced it, is dropped and counted (lateDropped): the
+// transport may still deliver a few that it queued behind a slow callback.
 func (a *App) makeHandler(gen uint64) mqtt.IdentityHandler {
 	return func(topicStr string, data []byte, resolve mqtt.ResolveFunc) {
 		a.mu.RLock()
-		stale := a.gen != gen
+		ended := a.connEndedLocked(gen)
 		a.mu.RUnlock()
-		if stale {
-			// A message delivered late on a connection that a later one
-			// replaced: that one receives what the broker has now.
+		if ended {
+			// A message delivered late on a connection that has ended
+			// (Disconnect, Close, its loss) or that a later one replaced:
+			// it is not applied and reaches no callback. A later connection
+			// receives what the broker has then.
+			a.lateDropped.Add(1)
 			return
 		}
 		callback.Exits(func() {
@@ -43,7 +49,7 @@ func (a *App) makeHandler(gen uint64) mqtt.IdentityHandler {
 func (a *App) callbackExited(gen uint64) {
 	a.cfg.Logger.Errorf("callback did not return normally: it called runtime.Goexit on the transport's goroutine: ending connection %d", gen)
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	defer a.unlock()
 	if a.closed || a.gen != gen || a.state == Disconnected || a.state == Closed {
 		return
 	}
@@ -185,7 +191,7 @@ func (a *App) refused(t topic.Topic, tracked bool, e sparkplugb.NodeEvent) {
 	if tracked && t.Type == topic.NBIRTH {
 		a.mu.Lock()
 		a.forget(nodeKey(t.GroupID, t.EdgeNodeID))
-		a.mu.Unlock()
+		a.unlock()
 	}
 	a.event(e)
 }

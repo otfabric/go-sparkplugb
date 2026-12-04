@@ -1129,11 +1129,13 @@ func (n *Node) makeConnLostHandler(connGen uint64) func(error) {
 			n.mu.Unlock()
 			return
 		}
-		n.cfg.Logger.Warnf("transport lost: %v", err)
 		n.endSession()
 		n.setState(Disconnected)
 		n.mu.Unlock()
 		n.notify()
+		// Logged last, with no lock held: a Logger that ends this goroutine
+		// loses only its entry.
+		n.cfg.Logger.Warnf("transport lost: %v", err)
 	}
 }
 
@@ -1159,20 +1161,22 @@ func (n *Node) setState(s State) {
 		n.connEnd() // the decisions on the commands of the connection end
 	}
 	if old != s {
-		n.cfg.Logger.Infof("state: %s -> %s", old, s)
 		n.transitions.Push(transition{old, s})
 		n.gens.Kick() // WaitDisconnected
 	}
 }
 
 // notify delivers the queued state transitions to Metrics.OnStateChange and
-// OnState, in order. Called with none of the node's locks held.
+// OnState, in order, and logs each one after them: a Logger that ends its
+// goroutine with runtime.Goexit loses only its entry. Called with none of the
+// node's locks held, which the Logger, application code too, needs as well.
 func (n *Node) notify() {
 	n.transitions.Deliver(func(tr transition) {
 		callback.Run(n.cfg.Logger, "Metrics.OnStateChange", func() { n.cfg.Metrics.OnStateChange(tr.old, tr.new) })
 		if n.cfg.OnState != nil {
 			callback.Run(n.cfg.Logger, "Config.OnState", func() { n.cfg.OnState(tr.old, tr.new) })
 		}
+		n.cfg.Logger.Infof("state: %s -> %s", tr.old, tr.new)
 	})
 }
 

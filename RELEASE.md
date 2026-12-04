@@ -1,5 +1,37 @@
 # go-sparkplugb Releases
 
+## v0.10.2
+
+**Date:** 2026-12-04
+**Previous release:** v0.10.1
+
+Policy 1.8 (CONC-R01, CONC-R02), first part: no runtime calls the `Logger` with one of its locks held any more, and the host and the application drop the messages a transport delivers after their connection ended. Nothing in the API changes.
+
+Policy 1.8 status of this release, by the findings of the gap assessment (otfabric/engineering `audit/reviews/policy-1.8/go-sparkplugb.md`):
+
+- **Closed:** SPB-4, the part that logs under locks (`edge.Node.mu`, `host.App.mu` and `stateMu`, `app.Application.mu`); SPB-5.
+- **Open:** SPB-4, the part on Paho's router goroutine, which moves with SPB-2; SPB-1 and SPB-3 (the next minor release); SPB-2, SPB-6, SPB-7, SPB-8, SPB-9 and SPB-10. The policy pin stays at 1.7.
+
+### Fixed
+
+- **`edge`, `host`, `app`: the `Logger` is called with none of the runtime's locks held.** A state transition is logged where it is delivered, after `OnState` and `Metrics.OnStateChange`, and a lost connection after the transition. The other entries that `host` and `app` made with their lock held (a seq gap, a rebirth request or one not made, a held message dropped, a message dropped by a session check) are kept and written by the same goroutine once it has released the lock. Before, a `Logger` that blocked froze `State`, `Close` and message handling; one that called the runtime deadlocked; and one that ended its goroutine with `runtime.Goexit`, as a test logger calling `t.FailNow` does, left the lock held for good. The entries and their levels are unchanged; a transition's entry now comes after its `OnState` call.
+- **`host`, `app`: a message that the transport delivers after its connection ended is dropped.** This covers `Disconnect`, `Close` and a lost connection; a connection that a later one replaced was already covered. Before, `PahoTransport` could deliver, after `Close` returned, the messages it had queued behind a slow callback, and the runtime applied them: `OnNodeBirth` and `OnNodeData` were called and `GetNode` returned the node. Now they change no state and reach neither `Metrics.OnMessage` nor a callback, as the edge node already does with a late command (`CommandIgnored`). The drops are counted inside the runtime; no counter is exported.
+
+### Documentation
+
+- API.md ("Callbacks"), OBSERVABILITY.md, LIMITATIONS.md and the doc comment of `sparkplugb.Logger`: the `Logger` runs with no lock held and may call the runtime. The doc comments of `host.App.Close` and `app.Application.Close`: late messages are dropped.
+- TESTING.md: the C rows of policy 1.8 that this release covers.
+
+### Tests
+
+- `edge`: `TestLoggerCallsNode` (C2), `TestLoggerGoexitLeavesNoLockHeld` (C10) and `TestBlockedLoggerHoldsNoLock` (C1), for the transitions and the lost connection.
+- `host`, `app`: `TestLoggerOutsideLocks` runs every entry that was made under a lock with a `Logger` that blocks in it (C1), calls the runtime (C2) or calls `runtime.Goexit` (C10). In each case the runtime holds none of its locks meanwhile or afterwards, its state is read, and `Close` completes. With the previous code each of the blocking cases fails.
+- `host`, `app`: `TestHostDropsMessagesAfterSessionEnd` and `TestApplicationDropsMessagesAfterSessionEnd` (C7) deliver an NBIRTH and an NDATA on the handler of a connection that `Close`, `Disconnect` or its loss ended.
+- `host`, `app`: `TestHostUnheldOutOfSequenceNotApplied` and `TestApplicationUnheldOutOfSequenceNotApplied`: an NDATA, DBIRTH, DDATA or DDEATH out of sequence and too large to hold for reordering is not applied.
+- `host`, `app`: `TestNodeEvents` waits for both rebirth requests to be reported, not only for both NCMDs to reach the transport; under load it could check the reasons between the two.
+
+---
+
 ## v0.10.1
 
 **Date:** 2026-12-02

@@ -59,8 +59,8 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
 - A callback that calls `runtime.Goexit` on the transport's goroutine ends the
   connection, whether or not the transport goes on delivering: the runtime
   cannot tell, and `PahoTransport` does not. A `Logger` that calls
-  `runtime.Goexit` is not handled: the runtime calls it, sometimes with a lock
-  held, which then stays held.
+  `runtime.Goexit` ends the call it was made in; the runtime holds none of its
+  locks then (since v0.10.2).
 - Facts are keyed by the edge node and the bdSeq of its session, which repeats
   every 256 sessions, and an edge node's command reports by the node's
   connection and a command number: Sparkplug has no session identifier of its
