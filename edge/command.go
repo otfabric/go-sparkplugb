@@ -446,16 +446,13 @@ func (n *Node) reportDropped(rep CommandReport) {
 // says that the worker is full already. A report that does not fit is
 // queued as one of what was dropped, within the worker's bound for those
 // (deliver.Worker.PushReport); beyond it, it is counted only. Once Close has
-// stopped the worker, f is called on the transport's goroutine, as before
-// v0.11.0: the connection has ended, and with it the transport's need for
-// its goroutine.
+// stopped the worker, it is counted only too: it is never called on the
+// transport's goroutine.
 func (n *Node) report(name string, f func(), dropped bool) {
-	if !dropped && n.worker.Push(name, f) {
-		return
-	}
-	if n.worker.Stopped() {
-		callback.Run(n.cfg.Logger, name, f)
-		return
+	if !dropped {
+		if n.worker.Push(name, f) || n.worker.Stopped() { // Push counted it
+			return
+		}
 	}
 	n.worker.PushReport(name, f)
 }

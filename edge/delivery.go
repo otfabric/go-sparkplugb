@@ -44,10 +44,10 @@ func (n *Node) observe(name string, f func()) {
 
 // notify delivers the queued state transitions: on the caller's goroutine,
 // as the application's code of its run, or through the delivery worker when
-// ctx is of a goroutine of the node's own (routine.Owned), which then goes
-// on at once.
+// ctx is of a goroutine of the node's own (routine.Owned) or of Close
+// (routine.Queued), which then goes on at once.
 func (n *Node) notify(ctx context.Context) {
-	if routine.Owned(ctx) {
+	if routine.Queues(ctx) {
 		n.stateDrain.Kick()
 		return
 	}

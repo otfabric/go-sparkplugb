@@ -415,13 +415,19 @@ func TestCommandAfterSessionEnd(t *testing.T) {
 	r.send("", command(t, boolMetric("x", true)))
 	r.send("dev1", command(t, boolMetric("valve", true)))
 	_ = r.n.Close(context.Background())
+	dropped := r.n.DeliveryStats().NotificationsDropped
+	// After Close, its report is not delivered, and not called on the
+	// transport's goroutine either: it is counted (since v0.12.0).
 	r.send("", command(t, boolMetric("Node Control/Rebirth", true)))
 	handled, reports, _ := r.snapshot()
 	if len(handled) != 0 {
 		t.Errorf("handled after the session ended: %q", handled)
 	}
-	if len(reports) != 3 {
-		t.Fatalf("%d reports, want 3", len(reports))
+	if len(reports) != 2 {
+		t.Fatalf("%d reports, want 2", len(reports))
+	}
+	if got := r.n.DeliveryStats().NotificationsDropped - dropped; got != 1 {
+		t.Errorf("%d notifications dropped after Close, want the report", got)
 	}
 	for _, rep := range reports {
 		if rep.Outcome != CommandIgnored {

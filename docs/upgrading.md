@@ -4,6 +4,15 @@ What to check before an upgrade. [RELEASE.md](../RELEASE.md) has every change; t
 
 The module is on v0: a minor release can change behaviour, and says so under "Breaking".
 
+## To v0.12.0
+
+| Change | What to do |
+|---|---|
+| `Close` of `edge`, `host` and `app` calls no callback on its caller's goroutine: `OnState` and `Metrics.OnStateChange` with `Disconnected` and `Closed`, `Metrics.OnPublish` of the NDEATH, the facts for `OnNodeEvent` and the `Logger`'s entries of closing run on the delivery worker, and `Close` waits for them for up to `sparkplugb.MaxCloseDrain` (1 s), within its `ctx`. One still running then is left running and logged (`close: N goroutines left running in application code`) | Nothing, if the callbacks return. A program that read, right after `Close`, what its `OnState` recorded for `Closed` waits for it, for example on a channel the callback closes, since a callback can still be running when `Close` returns |
+| `Close` delivers what was queued for the delivery worker, in order, until `MaxCloseDrain` has passed, and drops and counts the rest (`DeliveryStats()`, `NodeEventsDropped()`); before, it dropped the queued callbacks at once | Nothing. A program that relied on no callback running after `Close` was called (as opposed to after it returned) stops its callbacks' work itself |
+| Once `Close` has returned, no goroutine of the runtime or of the transport calls a callback (except one left running): what a message in flight at `Close`, a late decision or a late lost connection would have delivered is dropped and counted. A decision whose connection or runtime has already ended is refused without being asked | Nothing. A test that expected a callback, a report or a log entry after `Close` returned expects it counted instead |
+| `Close` called from a callback on the delivery worker does not wait for the worker | Nothing |
+
 ## To v0.11.0
 
 | Change | What to do |

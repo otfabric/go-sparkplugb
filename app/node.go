@@ -80,7 +80,7 @@ func (a *Application) NodeEventsDropped() uint64 { return a.eventsDropped.Load()
 // caller holds none of the runtime's locks. It costs nothing without
 // OnNodeEvent.
 func (a *Application) event(e sparkplugb.NodeEvent) {
-	if a.cfg.OnNodeEvent != nil && !a.events.PushMax(e, MaxQueuedNodeEvents) {
+	if a.cfg.OnNodeEvent != nil && (a.eventsOff.Load() || !a.events.PushMax(e, MaxQueuedNodeEvents)) {
 		a.eventsDropped.Add(1)
 	}
 }

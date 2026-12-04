@@ -146,6 +146,16 @@ func (q *Queue[T]) PushMax(v T, max int) bool {
 	return true
 }
 
+// Discard drops the values that wait for delivery, and returns how many
+// there were.
+func (q *Queue[T]) Discard() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := len(q.vals)
+	q.vals = nil
+	return n
+}
+
 // Deliver calls f with every value pushed and not yet delivered, in order,
 // unless another Deliver is at work. f must return normally: guard the
 // application's code it calls with Run. An f that ends its goroutine with
