@@ -22,10 +22,11 @@ import (
 // disconnects, and the most connections it had up at once.
 type connTransport struct {
 	*mockTransport
-	emu     sync.Mutex
-	events  []string
-	live    int
-	maxLive int
+	emu          sync.Mutex
+	events       []string
+	live         int
+	maxLive      int
+	onDisconnect func() // if set, called once by the next Disconnect, first
 }
 
 func newConnTransport() *connTransport { return &connTransport{mockTransport: newMockTransport()} }
@@ -43,6 +44,13 @@ func (c *connTransport) Connect(ctx context.Context, opts mqtt.ConnectOpts) erro
 }
 
 func (c *connTransport) Disconnect(ctx context.Context) error {
+	c.emu.Lock()
+	hook := c.onDisconnect
+	c.onDisconnect = nil
+	c.emu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	c.emu.Lock()
 	c.events = append(c.events, "disconnect")
 	if c.live > 0 {
@@ -219,15 +227,12 @@ func TestConnectWhenConnected(t *testing.T) {
 
 // walkNode is a node with two servers and a primary host whose OnState
 // calls onDisconnected when the state becomes Disconnected.
-func walkNode(t *testing.T, tr mqtt.Transport, onDisconnected func(n *Node), logger *hookLogger) *Node {
+func walkNode(t *testing.T, tr mqtt.Transport, onDisconnected func(n *Node)) *Node {
 	t.Helper()
 	cfg := testConfig()
 	cfg.BrokerURL = ""
 	cfg.ServerURLs = []string{"tcp://a:1883", "tcp://b:1883"}
 	cfg.PrimaryHostID = "host"
-	if logger != nil {
-		cfg.Logger = logger
-	}
 	var n *Node
 	cfg.OnState = func(_, new State) {
 		if new == Disconnected && onDisconnected != nil {
@@ -241,15 +246,24 @@ func walkNode(t *testing.T, tr mqtt.Transport, onDisconnected func(n *Node), log
 	return n
 }
 
-// A StateHandler that connects again on Disconnected during a walk ends the
-// walk: the node keeps the handler's connection and opens no other.
+// The walk does not wait for OnState (since v0.11.0): a StateHandler that
+// connects again on Disconnected during a walk finds the walk's connection
+// (ErrAlreadyConnected), or, when it connects first, has the walk end; the
+// node keeps one connection either way. The handler here waits for the end
+// of the walk, the order that is new.
 func TestWalkEndsWhenTheHandlerReconnects(t *testing.T) {
 	tr := newConnTransport()
 	once := sync.Once{}
 	var connectErr error
 	n := walkNode(t, tr, func(n *Node) {
-		once.Do(func() { connectErr = n.Connect(context.Background()) })
-	}, nil)
+		once.Do(func() {
+			deadline := time.Now().Add(10 * time.Second)
+			for !walkDone(n) && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			connectErr = n.Connect(context.Background())
+		})
+	})
 	defer n.Close(context.Background())
 	if err := n.Connect(context.Background()); err != nil {
 		t.Fatal(err)
@@ -257,11 +271,12 @@ func TestWalkEndsWhenTheHandlerReconnects(t *testing.T) {
 	tr.deliver(topic.ForState("host"), hostState(true, 1))
 	tr.deliver(topic.ForState("host"), hostState(false, 2))
 	eventually(t, "the end of the walk", func() bool { return walkDone(n) })
-	if connectErr != nil {
-		t.Errorf("the handler's Connect: %v", connectErr)
+	n.settle()
+	if !errors.Is(connectErr, ErrAlreadyConnected) {
+		t.Errorf("the handler's Connect: %v, want ErrAlreadyConnected", connectErr)
 	}
 	events, live, maxLive := tr.record()
-	if got, want := strings.Join(events, ","), "connect tcp://a:1883,disconnect,connect tcp://a:1883"; got != want {
+	if got, want := strings.Join(events, ","), "connect tcp://a:1883,disconnect,connect tcp://b:1883"; got != want {
 		t.Errorf("transport events %s, want %s", got, want)
 	}
 	if live != 1 || maxLive != 1 {
@@ -272,42 +287,32 @@ func TestWalkEndsWhenTheHandlerReconnects(t *testing.T) {
 	}
 }
 
-// hookLogger runs hook, once, on the first entry that starts with prefix.
-type hookLogger struct {
-	prefix string
-	hook   func()
-	once   sync.Once
-}
-
-func (l *hookLogger) Debugf(string, ...any) {}
-func (l *hookLogger) Warnf(string, ...any)  {}
-func (l *hookLogger) Errorf(string, ...any) {}
-func (l *hookLogger) Infof(format string, _ ...any) {
-	if strings.HasPrefix(format, l.prefix) {
-		l.once.Do(l.hook)
-	}
-}
-
-// A Connect that the walk finds refused, because the node was connected
-// meanwhile, ends the walk: it is not a failed attempt to retry.
+// A Connect of the program while the walk ends the connection ends the
+// walk: the walk finds the node connecting, and connects nothing itself.
 func TestWalkEndsWhenConnectedMeanwhile(t *testing.T) {
 	tr := newConnTransport()
-	var n *Node
 	connects := make(chan error, 8)
-	log := &hookLogger{prefix: "walking to server", hook: func() {
-		if err := n.Connect(context.Background()); err != nil {
-			t.Errorf("Connect during the walk: %v", err)
-		}
-	}}
-	n = walkNode(t, tr, nil, log)
+	n := walkNode(t, tr, nil)
 	n.cfg.Metrics = connectMetrics(connects)
+	n.nopMetrics = false
 	defer n.Close(context.Background())
 	if err := n.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	tr.deliver(topic.ForState("host"), hostState(true, 1))
+	programConnect := make(chan error, 1)
+	tr.emu.Lock()
+	tr.onDisconnect = func() { // the walk's, on its goroutine
+		go func() { programConnect <- n.Connect(context.Background()) }()
+		eventually(t, "the program's Connect", func() bool { return n.State() == Connecting })
+	}
+	tr.emu.Unlock()
 	tr.deliver(topic.ForState("host"), hostState(false, 2))
+	if err := <-programConnect; err != nil {
+		t.Errorf("Connect during the walk: %v", err)
+	}
 	eventually(t, "the end of the walk", func() bool { return walkDone(n) })
+	n.settle()
 	select {
 	case err := <-connects:
 		t.Errorf("the walk reported a connect (%v); want none", err)
@@ -322,7 +327,7 @@ func TestWalkEndsWhenConnectedMeanwhile(t *testing.T) {
 // not keep a later offline STATE from starting a walk.
 func TestWalkAfterOnlineStateStampedAhead(t *testing.T) {
 	tr := newConnTransport()
-	n := walkNode(t, tr, nil, nil)
+	n := walkNode(t, tr, nil)
 	defer n.Close(context.Background())
 	if err := n.Connect(context.Background()); err != nil {
 		t.Fatal(err)

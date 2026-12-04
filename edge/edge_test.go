@@ -29,6 +29,8 @@ type mockTransport struct {
 	failTopic   string        // Publish to a topic containing it fails
 	holdTopic   string        // Publish to a topic containing it waits for release
 	release     chan struct{} // closed to let the held publishes go on
+	settles     []func()      // the delivery workers of the nodes on it
+	unsettled   bool          // deliveries do not wait for them (unsettle)
 }
 
 // hold makes a Publish to a topic containing part wait until the returned
@@ -109,6 +111,7 @@ func (m *mockTransport) deliver(topic string, data []byte) {
 	m.mu.Unlock()
 	if h != nil {
 		h(topic, data)
+		m.settleAll()
 	}
 }
 
@@ -994,6 +997,7 @@ func TestHandleDCMD(t *testing.T) {
 	h := tr.handlers["spBv1.0/testGroup/DCMD/testNode/+"]
 	tr.mu.Unlock()
 	h(dcmdTopic, b)
+	tr.settleAll()
 
 	if !dcmdCalled {
 		t.Error("OnDeviceCmd not called")

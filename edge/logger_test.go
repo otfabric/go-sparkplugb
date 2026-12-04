@@ -39,8 +39,10 @@ func unheld(mu interface {
 
 // TestLoggerCallsNode (C2): a Logger that calls the node, as one that adds
 // the node's state to each entry does, deadlocks nothing: the node logs with
-// none of its locks held. An entry made under n.mu fails the test, rather
-// than the call of the node deadlocking it.
+// none of its locks held. An entry written under n.mu blocks in State for
+// good, which the bubble reports as a deadlock. (The entries are written by
+// the delivery worker since v0.11.0, beside the test's goroutine, which can
+// hold n.mu meanwhile: a TryLock here would not tell whose it is.)
 func TestLoggerCallsNode(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr := newMockTransport()
@@ -49,10 +51,6 @@ func TestLoggerCallsNode(t *testing.T) {
 		var mu sync.Mutex
 		var seen []string
 		cfg.Logger = funcLogger{func(_, msg string) {
-			if !unheld(&n.mu) {
-				t.Errorf("%q logged with n.mu held", msg)
-				return
-			}
 			s := n.State() // takes n.mu
 			mu.Lock()
 			seen = append(seen, msg+" @"+s.String())
@@ -77,6 +75,7 @@ func TestLoggerCallsNode(t *testing.T) {
 		if err := n.Close(ctx); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait() // the worker writes what it has
 		mu.Lock()
 		defer mu.Unlock()
 		joined := strings.Join(seen, "\n")
@@ -131,6 +130,7 @@ func TestLoggerGoexitLeavesNoLockHeld(t *testing.T) {
 					lost(mqtt.ErrConnectionLost)
 				}()
 				<-done
+				n.settle() // the Logger's entries are the delivery worker's
 				if !unheld(&n.mu) {
 					t.Fatal("n.mu left held by the goroutine the Logger ended")
 				}
@@ -157,7 +157,7 @@ func TestLoggerGoexitLeavesNoLockHeld(t *testing.T) {
 // TestBlockedLoggerHoldsNoLock (C1): while the Logger blocks in an entry of
 // the connection's loss, the node is not held: its state is read and Close
 // completes from other goroutines. The blocked entry's goroutine is the
-// transport's; it ends once the Logger returns.
+// delivery worker's (since v0.11.0); it ends once the Logger returns.
 func TestBlockedLoggerHoldsNoLock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr := newMockTransport()

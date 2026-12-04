@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/fake"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	pb "github.com/otfabric/go-sparkplugb/proto"
@@ -262,7 +263,11 @@ func TestGenerationReconnectFromCallbacks(t *testing.T) {
 			}
 		}},
 		{"lost connection", func(_ *testing.T, tr *fake.Transport, _ *Node) { tr.Lose(1) }},
-		{"Goexit in OnNodeCmd", func(_ *testing.T, tr *fake.Transport, _ *Node) {
+		{"Goexit in the resolver", func(_ *testing.T, tr *fake.Transport, _ *Node) {
+			// The transport's resolver runs on the transport's goroutine:
+			// its Goexit ends the connection (the callbacks of the node no
+			// longer run there since v0.11.0).
+			tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return sparkplugb.PublisherIdentity{} }
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -285,7 +290,6 @@ func TestGenerationReconnectFromCallbacks(t *testing.T) {
 					met := &recordPublish{}
 					n = genNode(t, tr, func(c *Config) {
 						c.Metrics = met
-						c.OnNodeCmd = func(string, []*pb.Payload_Metric) { runtime.Goexit() }
 						if from == "OnState" {
 							c.OnState = func(old, new State) {
 								if old == Online && new == Disconnected {
@@ -389,7 +393,7 @@ func TestGenerationStaleCallbacks(t *testing.T) {
 		}},
 		{"rebirth worker", func(_ *testing.T, _ *fake.Transport, n *Node) {
 			n.startRebirth(1)
-			n.owned.Wait(context.Background())
+			synctest.Wait()
 		}},
 		{"rebirth", func(t *testing.T, _ *fake.Transport, n *Node) {
 			if err := n.rebirth(context.Background(), 1); !errors.Is(err, errConnectionEnded) {
@@ -599,7 +603,7 @@ func TestGenerationDisconnectDuringWalk(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if n.owned.Len() != 0 {
+		if n.ownWork() != 0 {
 			t.Error("the walk still runs")
 		}
 		select {

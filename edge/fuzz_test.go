@@ -62,6 +62,7 @@ func FuzzEdgeMessages(f *testing.F) {
 			h := tr.handlers["spBv1.0/testGroup/DCMD/testNode/+"]
 			tr.mu.Unlock()
 			h("spBv1.0/testGroup/DCMD/testNode/d1", data)
+			tr.settleAll()
 		}
 		if s := n.State(); s != WaitingForPrimaryHost {
 			t.Fatalf("state %s after a command, want waiting_for_primary_host", s)

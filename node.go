@@ -12,18 +12,21 @@ import (
 
 var (
 	// ErrDecisionEnded is the error of a decision that allowed after the
-	// event that ends it: Close, or the end of the connection the message
-	// arrived on. Such a decision has refused. It is the Err of the
+	// event that ends it: Close, the end of the connection the message
+	// arrived on, or the DecisionTimeout (since v0.11.0). Such a decision has
+	// refused. It is the Err of the
 	// CommandReport of package edge and of the NodeEvent of packages host and
 	// app that report it.
 	ErrDecisionEnded = errors.New("sparkplugb: decision returned after it ended")
 
 	// ErrCallbackExited is the error of a callback of the application that
 	// called runtime.Goexit, which ends the goroutine it runs on and which
-	// nothing can prevent. Called on the transport's goroutine, such a callback
-	// ends the transport's delivery of messages with it, as far as the runtime
-	// can tell, so the runtime ends that connection (see API.md, "Callbacks").
-	// A decision that exits refuses.
+	// nothing can prevent. A decision that exits refuses, and a command
+	// handler that does fails; the connection goes on (since v0.11.0). Only
+	// the transport's resolver (mqtt.ResolveFunc) runs on the transport's
+	// goroutine, whose delivery of messages it ends with it, as far as the
+	// runtime can tell: the runtime then ends that connection (see API.md,
+	// "Callbacks").
 	ErrCallbackExited = errors.New("sparkplugb: a callback called runtime.Goexit")
 )
 
@@ -33,13 +36,16 @@ var (
 // runtime makes, and can only refuse what they let through. Its input is a
 // description: changing it changes nothing the runtime does.
 //
-// It is called on the transport's goroutine, with none of the runtime's
-// locks held, and every message of the connection waits for it: it must
-// return quickly, and may call the runtime. ctx ends when Close is called or
-// the connection the message arrived on ends; it has no deadline. A decision
-// that returns nil after that has refused (ErrDecisionEnded). One that panics
-// or calls runtime.Goexit refuses too; Goexit also ends the connection
-// (ErrCallbackExited).
+// It is called on a goroutine of its own, with none of the runtime's locks
+// held, and the transport's goroutine, every message of the connection,
+// waits for it up to the DecisionTimeout of the runtime's Config: it should
+// return quickly, and may call the runtime. ctx ends when Close is called,
+// the connection the message arrived on ends, or the DecisionTimeout has
+// passed. A decision that has not returned by then has refused
+// (ErrDecisionEnded), and goes on unwaited for; while MaxAbandonedDecisions
+// of them run, the next is not asked and refuses (ErrDecisionBusy). One that
+// panics or calls runtime.Goexit refuses too (ErrCallbackExited); since
+// v0.11.0 Goexit no longer ends the connection, and the deadline is new.
 //
 // See NodeRequest for when it is asked and what a refusal does.
 type NodeAuthorizer func(ctx context.Context, req NodeRequest) error
@@ -174,9 +180,13 @@ const (
 	// RebirthMissed: a request held back while one was pending, made when
 	// the NBIRTH that answered that one arrived.
 	RebirthMissed
+	// RebirthDeliveryOverflow: a callback of a message of the edge node was
+	// not called, the delivery worker holding its bound (see DeliveryStats);
+	// the rebirth gives the application the state of the node again.
+	RebirthDeliveryOverflow
 )
 
-var rebirthReasonStrings = [...]string{"", "seq_gap", "reorder_timeout", "unknown_node", "no_birth", "missed"}
+var rebirthReasonStrings = [...]string{"", "seq_gap", "reorder_timeout", "unknown_node", "no_birth", "missed", "delivery_overflow"}
 
 func (r RebirthReason) String() string {
 	if int(r) < len(rebirthReasonStrings) && r != 0 {

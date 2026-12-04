@@ -366,10 +366,12 @@ func TestHostCallbackRunningAtClose(t *testing.T) {
 }
 
 // L11: while a callback is slow, the host is not held: its state, its nodes
-// and its commands go on from other goroutines. The next message waits for
-// the callback, on the transport's goroutine.
+// and its commands go on from other goroutines, and the transport's
+// goroutine delivers the next message (SPB-2, since v0.11.0), whose
+// callback waits for the slow one on the delivery worker.
 func TestHostSlowCallback(t *testing.T) {
 	tr := newMockTransport()
+	tr.unsettle()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var mu sync.Mutex
 	var handled []string
@@ -425,8 +427,9 @@ func TestHostSlowCallback(t *testing.T) {
 		t.Errorf("handled %v while the slow callback runs, want nothing", handled)
 	}
 	mu.Unlock()
+	wait(t, "the message after the slow one, delivered while it runs", delivered)
 	close(release)
-	wait(t, "the messages after the slow one", delivered)
+	a.settle()
 	mu.Lock()
 	defer mu.Unlock()
 	if !slices.Equal(handled, []string{"slow", "next"}) {

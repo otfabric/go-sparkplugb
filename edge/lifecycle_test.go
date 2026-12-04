@@ -354,6 +354,9 @@ func TestStateHandlerCallsNode(t *testing.T) {
 			within(t, "the connection-lost callback with a StateHandler that calls the node", func() {
 				lost(mqtt.ErrConnectionLost)
 			})
+			// OnState of the loss is the delivery worker's: the transport's
+			// goroutine does not wait for it.
+			within(t, "the StateHandler of the loss", n.settle)
 
 			if s := n.State(); s != tc.final {
 				t.Errorf("state %s, want %s", s, tc.final)
@@ -499,9 +502,7 @@ func TestWalkBirthsOnTheNextServer(t *testing.T) {
 }
 
 // L16: Close while the walk connects to the next server ends that connect,
-// and returns once the walk's own work has ended: the walk may still be in
-// Metrics.OnConnect, application code that Close does not wait for (C11),
-// counted as abandoned.
+// and returns once the walk's own work has ended.
 func TestCloseDuringWalk(t *testing.T) {
 	e := newEventTransport()
 	var n *Node
@@ -532,8 +533,19 @@ func TestCloseDuringWalk(t *testing.T) {
 	if running, _ := n.owned.Abandoned(); n.owned.Len() > running {
 		t.Error("the walk's own work still runs after Close returned")
 	}
-	if err := wait(t, "the walk's connect", connects); !errors.Is(err, ErrClosed) {
-		t.Errorf("walk's Connect during Close: %v, want ErrClosed", err)
+	// The walk's Connect ends with ErrClosed. Metrics.OnConnect is the
+	// delivery worker's (since v0.11.0): reported if it was queued before
+	// Close stopped the worker, dropped and counted after.
+	eventually(t, "the end of the walk", func() bool { return n.owned.Len() == 0 })
+	select {
+	case err := <-connects:
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("walk's Connect during Close: %v, want ErrClosed", err)
+		}
+	default:
+		if n.DeliveryStats().NotificationsDropped == 0 {
+			t.Error("the walk's Metrics.OnConnect neither called nor counted")
+		}
 	}
 	if s := n.State(); s != Closed {
 		t.Errorf("state %s after Close, want closed", s)
@@ -620,6 +632,7 @@ func TestCallbackThatDoesNotReturnNormally(t *testing.T) {
 	dcmd := tr.handlers["spBv1.0/testGroup/DCMD/testNode/+"]
 	tr.mu.Unlock()
 	dcmd("spBv1.0/testGroup/DCMD/testNode/d1", cmd("x"))
+	tr.settleAll()
 
 	mu.Lock()
 	if fmt.Sprint(cmds) != "[good]" {
@@ -673,6 +686,7 @@ func TestBdSeqStoreThatDoesNotReturnNormally(t *testing.T) {
 				t.Errorf("state %s, want disconnected", s)
 			}
 		})
+		n.settle() // the Logger's entries are the delivery worker's
 		if c := log.count("callback=BdSeqStore."); c != 1 {
 			t.Errorf("%d errors logged for the BdSeqStore, want 1", c)
 		}

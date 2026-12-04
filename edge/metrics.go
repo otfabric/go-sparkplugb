@@ -5,9 +5,10 @@ package edge
 import "time"
 
 // Metrics receives the events of an edge node, to count and time them:
-// set it as Config.Metrics. Each method is called synchronously from the
-// goroutines of the node: they must be safe for concurrent use, quick,
-// and must not block. Embed NopMetrics to implement only some.
+// set it as Config.Metrics. Each method is called on the node's
+// delivery worker, in order, or on the goroutine of a call of the node
+// (Connect, Disconnect, Close, a publish) for what that call does (since v0.11.0):
+// they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 type Metrics interface {
 	OnConnect(brokerURL string, d time.Duration, err error)
 	// OnPublish is called for each message the node hands to the transport,

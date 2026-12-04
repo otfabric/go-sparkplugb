@@ -4,11 +4,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
@@ -17,7 +19,9 @@ import (
 )
 
 // makeHandler returns the handler of the subscriptions of connection gen.
-// When a callback ends the transport's goroutine with runtime.Goexit, the
+// When the transport's resolver (mqtt.ResolveFunc), the one code not the
+// runtime's that the handler calls (the callbacks are the delivery
+// worker's), ends the transport's goroutine with runtime.Goexit, the
 // transport's delivery ends with it, as far as the runtime can tell (Paho
 // delivers the messages of a connection on one goroutine), and the runtime
 // would stay connected without receiving: it ends that connection instead,
@@ -40,7 +44,7 @@ func (a *Application) makeHandler(gen uint64) mqtt.IdentityHandler {
 		}
 		callback.Exits(func() {
 			a.handleMessage(gen, topicStr, data, resolve)
-			a.deliverEvents()
+			a.kickEvents()
 		}, func() { a.callbackExited(gen) })
 	}
 }
@@ -58,7 +62,7 @@ func (a *Application) callbackExited(gen uint64) {
 		ctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
 		defer cancel()
 		_ = a.disconnect(ctx, gen)
-		a.deliverEventsIn(r)
+		a.eventsDrain.Kick()
 	})
 }
 
@@ -78,14 +82,6 @@ func (a *Application) NodeEventsDropped() uint64 { return a.eventsDropped.Load()
 func (a *Application) event(e sparkplugb.NodeEvent) {
 	if a.cfg.OnNodeEvent != nil && !a.events.PushMax(e, MaxQueuedNodeEvents) {
 		a.eventsDropped.Add(1)
-	}
-}
-
-// deliverEventsIn is deliverEvents on run r of the owned group: OnNodeEvent
-// is the application's code of r (routine), which Close does not wait for.
-func (a *Application) deliverEventsIn(r *routine.Run) {
-	if a.cfg.OnNodeEvent != nil {
-		r.App(a.deliverEvents)
 	}
 }
 
@@ -180,11 +176,22 @@ func (a *Application) admits(gen uint64, t topic.Topic, data []byte, resolve mqt
 	e.Publisher = req.Publisher
 	stage = "Config.AuthorizeNode"
 	var decided error
-	fail := callback.Try("Config.AuthorizeNode", func() { decided = a.cfg.AuthorizeNode(ctx, req) })
+	var fail *callback.Failure
+	// On a goroutine of its own, within the DecisionTimeout: the transport's
+	// goroutine waits for it that long at most (policy 1.8).
+	derr := a.decider.Decide(ctx, a.decisionTimeout, func(dctx context.Context) {
+		fail = callback.Try("Config.AuthorizeNode", func() { decided = a.cfg.AuthorizeNode(dctx, req) })
+	})
 	returned = true
-	callback.Report(a.cfg.Logger, fail)
 	switch {
+	case errors.Is(derr, deliver.ErrBusy):
+		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, sparkplugb.ErrDecisionBusy
+	case errors.Is(derr, deliver.ErrExited):
+		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fmt.Errorf("sparkplugb: Config.AuthorizeNode: %w", sparkplugb.ErrCallbackExited)
+	case derr != nil:
+		e.Kind, e.Err = sparkplugb.EventNodeDecisionEnded, fmt.Errorf("%w: %w", sparkplugb.ErrDecisionEnded, derr)
 	case fail != nil:
+		callback.Report(a.cfg.Logger, fail)
 		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fail
 	case decided != nil:
 		e.Kind, e.Err = sparkplugb.EventNodeRefused, decided

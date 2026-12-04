@@ -95,7 +95,7 @@ func TestCloseWithBlockedWalkCallbacks(t *testing.T) {
 						<-gate
 					}
 				}
-				tr := &fake.Transport{}
+				tr := &fake.Transport{NoSettle: true} // OnState and OnConnect block the delivery worker
 				n := genNode(t, tr, func(c *Config) {
 					c.BrokerURL = ""
 					c.ServerURLs = []string{"tcp://a:1883", "tcp://b:1883"}
@@ -121,13 +121,17 @@ func TestCloseWithBlockedWalkCallbacks(t *testing.T) {
 				armed.Unlock()
 				tr.Deliver(1, "spBv1.0/STATE/h", hostState(false, 2))
 				<-entered
+				// OnState and Metrics.OnConnect block the delivery worker,
+				// not the walk (since v0.11.0), which goes on as far as it
+				// can.
+				synctest.Wait()
 
 				conns := tr.Conns()
 				if err := n.Close(context.Background()); err != nil {
 					t.Fatalf("Close: %v", err)
 				}
 				if running, _ := n.owned.Abandoned(); running != 1 {
-					t.Fatalf("%d goroutines abandoned, want the walk's", running)
+					t.Fatalf("%d goroutines abandoned, want the callback's", running)
 				}
 				close(gate)
 				synctest.Wait()

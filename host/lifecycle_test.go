@@ -233,6 +233,11 @@ func TestHostStateHandlerCallsHost(t *testing.T) {
 			lost := make(chan struct{})
 			go func() { m.opts.OnConnectionLost(mqtt.ErrConnectionLost); close(lost) }()
 			wait(t, "the connection-lost callback with a StateHandler that calls the host", lost)
+			// OnState of the loss is the delivery worker's: the transport's
+			// goroutine does not wait for it.
+			settled := make(chan struct{})
+			go func() { a.settle(); close(settled) }()
+			wait(t, "the StateHandler of the loss", settled)
 
 			if s := a.State(); s != tc.final {
 				t.Errorf("state %s, want %s", s, tc.final)

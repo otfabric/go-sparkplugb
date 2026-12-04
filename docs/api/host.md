@@ -85,6 +85,14 @@ type App struct {
 	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
 	// held MaxQueuedNodeEvents (event).
 
+	// The delivery worker (policy 1.8, internal/deliver): the callbacks of
+	// the messages, the facts, the transitions the transport's goroutine and
+	// the runtime's own goroutines make, and the Logger's entries (logq, nil
+	// without a Logger), run on it. The decisions run on decider, within
+	// decisionTimeout.
+
+	// Metrics is NopMetrics: nothing to observe
+
 }
 ```
 
@@ -113,6 +121,14 @@ Close is safe to call more than once and from several goroutines: the first call
 ```go
 func (a *App) Connect(ctx context.Context) error
 ```
+
+#### func (App) DeliveryStats
+
+```go
+func (a *App) DeliveryStats() sparkplugb.DeliveryStats
+```
+
+DeliveryStats returns the counters of the host's delivery of the application's code (since v0.11.0).
 
 #### func (App) Disconnect
 
@@ -237,14 +253,20 @@ type Config struct {
 	// rebirth from it. See sparkplugb.NodeAuthorizer and
 	// sparkplugb.NodeRequest.
 	AuthorizeNode sparkplugb.NodeAuthorizer
+	// DecisionTimeout bounds the wait of the transport's goroutine for a
+	// decision of the application: AuthorizeNode and SessionChecksFor.
+	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
+	// return in time has refused, and SessionChecksFor gives SessionChecks;
+	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).
+	DecisionTimeout time.Duration
 	// OnNodeEvent, if set, is called with each sparkplugb.NodeEvent: the
 	// decisions of AuthorizeNode, messages that do not decode, breaks of
 	// sequence, bdSeq and templates, dropped messages and the rebirth requests
-	// the host makes. It is called on the goroutine that found the fact, or
-	// on one delivering earlier facts, with none of the host's locks held:
-	// the transport's for a message, a timer's or the host's own for a
-	// rebirth request. It must return quickly, and may call the host; what it
-	// does changes nothing the host does.
+	// the host makes. It is called on the host's delivery worker, in order,
+	// with none of the host's locks held (since v0.11.0; before, on the
+	// goroutine that found the fact); Close delivers the facts left on its
+	// caller. It may call the host; what it does changes nothing the host
+	// does.
 	OnNodeEvent func(sparkplugb.NodeEvent)
 }
 ```
@@ -309,7 +331,7 @@ type Metrics interface {
 }
 ```
 
-Metrics receives the events of a host application, to count and time them: set it as Config.Metrics. Each method is called synchronously from the goroutines of the host: they must be safe for concurrent use, quick, and must not block. Embed NopMetrics to implement only some.
+Metrics receives the events of a host application, to count and time them: set it as Config.Metrics. Each method is called on the host's delivery worker, in order, or on the goroutine of a call of the host (Connect, Disconnect, Close) for what that call does (since v0.11.0): they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 
 ### type NodeEventHandler
 

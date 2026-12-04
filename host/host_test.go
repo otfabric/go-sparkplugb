@@ -25,6 +25,8 @@ type mockTransport struct {
 	subscribed []subscribedTopic
 	handlers   map[string]mqtt.MessageHandler
 	opts       mqtt.ConnectOpts
+	settles    []func() // the delivery workers of the runtimes on it
+	unsettled  bool     // deliveries do not wait for them (unsettle)
 }
 
 type publishedMsg struct {
@@ -85,6 +87,7 @@ func (m *mockTransport) deliverToAll(topicStr string, data []byte) {
 	m.mu.Unlock()
 	if handler != nil {
 		handler(topicStr, data)
+		m.settleAll()
 	}
 }
 

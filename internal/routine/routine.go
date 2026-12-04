@@ -121,6 +121,13 @@ func (r *Run) Context(parent context.Context) context.Context {
 	return context.WithValue(parent, runKey{}, r)
 }
 
+// Owned reports whether ctx carries a run (Run.Context): the code that
+// takes it runs on a goroutine of a group.
+func Owned(ctx context.Context) bool {
+	_, ok := ctx.Value(runKey{}).(*Run)
+	return ok
+}
+
 // App calls f, the application's code, as part of the run that ctx carries
 // (Run.Context). With none, it just calls f: a goroutine that is not one of
 // a group (the caller of Connect, say) is not waited for.

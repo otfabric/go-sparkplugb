@@ -208,7 +208,7 @@ func TestCloseFromOnPublish(t *testing.T) {
 	if err := wait(t, "Close called from OnPublish during a rebirth", closed); err != nil {
 		t.Errorf("Close: %v", err)
 	}
-	eventually(t, "the end of the rebirth", func() bool { return n.owned.Len() == 0 })
+	eventually(t, "the end of the rebirth", func() bool { return n.ownWork() == 0 })
 	if s := n.State(); s != Closed {
 		t.Errorf("state %s, want closed", s)
 	}

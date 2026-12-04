@@ -25,6 +25,8 @@ type mockTransport struct {
 	handlers   map[string]mqtt.MessageHandler
 	opts       mqtt.ConnectOpts
 	connectErr error
+	settles    []func() // the delivery workers of the runtimes on it
+	unsettled  bool     // deliveries do not wait for them (unsettle)
 }
 
 type publishedMsg struct {
@@ -87,6 +89,7 @@ func (m *mockTransport) deliver(topicStr string, data []byte) {
 	m.mu.Unlock()
 	if handler != nil {
 		handler(topicStr, data)
+		m.settleAll()
 	}
 }
 
@@ -966,6 +969,7 @@ func TestApplicationWithLogger(t *testing.T) {
 	ctx := context.Background()
 	a.Connect(ctx)
 	a.Disconnect(ctx)
+	a.settle() // the Logger's entries are the delivery worker's
 
 	if len(logger.infos) == 0 {
 		t.Fatal("expected logger info calls for state transitions")

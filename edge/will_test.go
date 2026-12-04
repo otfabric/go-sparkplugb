@@ -12,9 +12,9 @@ import (
 	"testing"
 	"testing/synctest"
 
+	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/fake"
 	"github.com/otfabric/go-sparkplugb/mqtt"
-	pb "github.com/otfabric/go-sparkplugb/proto"
 )
 
 // Sparkplug B 3.0, 6.4.25 (tck-id-payloads-ndeath-will-message-publisher-
@@ -24,6 +24,13 @@ import (
 // discards the will. The tests of this file check each way the node ends a
 // connection, on a transport that can ask for the will and on one that
 // cannot.
+
+// noWillTransport hides the WillDisconnecter of the transport it wraps and
+// keeps its IdentitySubscriber, whose resolver the node calls.
+type noWillTransport struct {
+	plainTransport
+	mqtt.IdentitySubscriber
+}
 
 // reasons fails the test unless the transport's DISCONNECTs carried want.
 func reasons(t *testing.T, tr *fake.Transport, want ...byte) {
@@ -79,9 +86,9 @@ func TestWillTerminationPaths(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, 1},
-		{"Goexit", func(c *Config) {
-			c.OnNodeCmd = func(string, []*pb.Payload_Metric) { runtime.Goexit() }
-		}, func(t *testing.T, tr *fake.Transport, n *Node) {
+		{"Goexit", nil, func(t *testing.T, tr *fake.Transport, n *Node) {
+			// The transport's resolver ends the transport's goroutine.
+			tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return sparkplugb.PublisherIdentity{} }
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -207,7 +214,7 @@ func TestWillDisconnectError(t *testing.T) {
 //
 // Each case ends one or more connections, none of them born when it ends,
 // along a different path: Disconnect and Close (disconnect), a walk after
-// an offline STATE (walkServers), a callback that called runtime.Goexit
+// an offline STATE (walkServers), a transport resolver that called runtime.Goexit
 // (callbackExited), a Connect that fails after the transport connected
 // (abortConnect), a walk's Connect that a callback ended (abandonConnect),
 // and a connection whose born predecessor was lost (makeConnLostHandler).
@@ -269,11 +276,10 @@ func TestWillBeforeBirth(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, 2, 0, 0},
-		{"Goexit", func(c *Config) {
-			c.PrimaryHostID = "host"
-			c.OnHostState = func(HostStateReport) { runtime.Goexit() }
-		}, func(t *testing.T, tr *fake.Transport, n *Node) {
+		{"Goexit", func(c *Config) { c.PrimaryHostID = "host" }, func(t *testing.T, tr *fake.Transport, n *Node) {
 			mustConnect(t, n)
+			// The transport's resolver ends the transport's goroutine.
+			tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return sparkplugb.PublisherIdentity{} }
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -325,7 +331,7 @@ func TestWillBeforeBirth(t *testing.T) {
 					}
 					var mt mqtt.Transport = tr
 					if !will {
-						mt = plainTransport{tr}
+						mt = noWillTransport{plainTransport{tr}, tr}
 					}
 					n, err := New(mt, cfg)
 					if err != nil {

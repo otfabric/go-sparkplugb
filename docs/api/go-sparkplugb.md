@@ -8,26 +8,61 @@ import "github.com/otfabric/go-sparkplugb"
 
 Package sparkplugb holds what the edge, host and app packages of this Sparkplug B module share: the Logger and FieldLogger they log through and the RetryPolicy, such as ExponentialBackoff, that decides reconnection.
 
+## Constants
+
+```go
+const DefaultDecisionTimeout = 2 * time.Second
+```
+
+DefaultDecisionTimeout is how long a runtime waits for a decision (edge.Config.AuthorizeCommand, the AuthorizeNode and SessionChecksFor of host and app) when its Config sets no DecisionTimeout.
+
+```go
+const MaxAbandonedDecisions = 4
+```
+
+MaxAbandonedDecisions is how many decisions that did not return within the DecisionTimeout a runtime lets run at once, over all its connections. While that many run, the next decision is not asked: it refuses at once with ErrDecisionBusy, so the transport's goroutine is never held by them.
+
+```go
+const MaxQueuedLogEntries = 1024
+```
+
+MaxQueuedLogEntries is how many entries a runtime holds for its Logger, written by its delivery worker. An entry beyond it is dropped, and counted in DeliveryStats.LogEntriesDropped.
+
+```go
+const MaxQueuedNotifications = 1024
+```
+
+MaxQueuedNotifications is how many notifications a runtime's delivery worker holds: calls of the callbacks of the messages it received (OnNodeData, OnNodeCmd, Metrics.OnMessage, say) that wait for the callbacks before them. A notification beyond it is not delivered, and counted in DeliveryStats.NotificationsDropped.
+
 ## Variables
 
 ```go
 var (
 	// ErrDecisionEnded is the error of a decision that allowed after the
-	// event that ends it: Close, or the end of the connection the message
-	// arrived on. Such a decision has refused. It is the Err of the
+	// event that ends it: Close, the end of the connection the message
+	// arrived on, or the DecisionTimeout (since v0.11.0). Such a decision has
+	// refused. It is the Err of the
 	// CommandReport of package edge and of the NodeEvent of packages host and
 	// app that report it.
 	ErrDecisionEnded = errors.New("sparkplugb: decision returned after it ended")
 
 	// ErrCallbackExited is the error of a callback of the application that
 	// called runtime.Goexit, which ends the goroutine it runs on and which
-	// nothing can prevent. Called on the transport's goroutine, such a callback
-	// ends the transport's delivery of messages with it, as far as the runtime
-	// can tell, so the runtime ends that connection (see API.md, "Callbacks").
-	// A decision that exits refuses.
+	// nothing can prevent. A decision that exits refuses, and a command
+	// handler that does fails; the connection goes on (since v0.11.0). Only
+	// the transport's resolver (mqtt.ResolveFunc) runs on the transport's
+	// goroutine, whose delivery of messages it ends with it, as far as the
+	// runtime can tell: the runtime then ends that connection (see API.md,
+	// "Callbacks").
 	ErrCallbackExited = errors.New("sparkplugb: a callback called runtime.Goexit")
 )
 ```
+
+```go
+var ErrDecisionBusy = errors.New("sparkplugb: decision not asked: too many earlier decisions did not return")
+```
+
+ErrDecisionBusy is the error of a decision that the runtime did not ask: the decisions that did not return within DecisionTimeout and still run are at the runtime's bound (MaxAbandonedDecisions). Such a decision has refused. It is the Err of the CommandReport of package edge and of the NodeEvent of packages host and app that report it.
 
 ```go
 var ErrIdentityRequired = errors.New("sparkplugb: publisher identity required")
@@ -61,6 +96,27 @@ func (s ClaimSource) String() string
 ```
 
 String returns "topic" or "user-property".
+
+### type DeliveryStats
+
+```go
+type DeliveryStats struct {
+	// NotificationsDropped counts the callbacks not called: the delivery
+	// worker held MaxQueuedNotifications, or Close dropped them.
+	NotificationsDropped uint64
+	// LogEntriesDropped counts the log entries not written: the Logger's
+	// queue held MaxQueuedLogEntries.
+	LogEntriesDropped uint64
+	// DecisionsAbandoned counts the decisions that did not return within
+	// the DecisionTimeout; DecisionsRunning those of them still running.
+	DecisionsAbandoned uint64
+	DecisionsRunning   int
+	// DecisionsNotAsked counts the decisions refused with ErrDecisionBusy.
+	DecisionsNotAsked uint64
+}
+```
+
+DeliveryStats are the counters of a runtime's delivery of the application's code (since v0.11.0).
 
 ### type ExponentialBackoff
 
@@ -220,7 +276,7 @@ type NodeAuthorizer func(ctx context.Context, req NodeRequest) error
 
 NodeAuthorizer decides whether a host application (package host) or an application (package app) admits an edge node: nil admits, any error refuses. It is supplemental: it is asked after the checks of Sparkplug the runtime makes, and can only refuse what they let through. Its input is a description: changing it changes nothing the runtime does.
 
-It is called on the transport's goroutine, with none of the runtime's locks held, and every message of the connection waits for it: it must return quickly, and may call the runtime. ctx ends when Close is called or the connection the message arrived on ends; it has no deadline. A decision that returns nil after that has refused (ErrDecisionEnded). One that panics or calls runtime.Goexit refuses too; Goexit also ends the connection (ErrCallbackExited).
+It is called on a goroutine of its own, with none of the runtime's locks held, and the transport's goroutine, every message of the connection, waits for it up to the DecisionTimeout of the runtime's Config: it should return quickly, and may call the runtime. ctx ends when Close is called, the connection the message arrived on ends, or the DecisionTimeout has passed. A decision that has not returned by then has refused (ErrDecisionEnded), and goes on unwaited for; while MaxAbandonedDecisions of them run, the next is not asked and refuses (ErrDecisionBusy). One that panics or calls runtime.Goexit refuses too (ErrCallbackExited); since v0.11.0 Goexit no longer ends the connection, and the deadline is new.
 
 See NodeRequest for when it is asked and what a refusal does.
 
@@ -419,6 +475,10 @@ const (
 	// RebirthMissed: a request held back while one was pending, made when
 	// the NBIRTH that answered that one arrived.
 	RebirthMissed
+	// RebirthDeliveryOverflow: a callback of a message of the edge node was
+	// not called, the delivery worker holding its bound (see DeliveryStats);
+	// the rebirth gives the application the state of the node again.
+	RebirthDeliveryOverflow
 )
 ```
 

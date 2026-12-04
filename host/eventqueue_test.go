@@ -21,6 +21,7 @@ func TestNodeEventQueueBound(t *testing.T) {
 		var mu sync.Mutex
 		delivered := 0
 		tr := newMockTransport()
+		tr.unsettle() // OnNodeEvent blocks the delivery worker
 		cfg := testConfig()
 		cfg.OnNodeEvent = func(sparkplugb.NodeEvent) {
 			mu.Lock()

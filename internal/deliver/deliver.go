@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+
+// Package deliver is the delivery worker of a runtime (policy 1.8): the
+// application's code that the runtime notifies, the callbacks of the
+// messages it received, its facts and its log entries, runs on one goroutine
+// of the runtime's routine.Group, one call at a time, in the order the
+// runtime queued them. The transport's goroutine, which decodes, checks and
+// applies the messages, and the runtime's own goroutines and timers only
+// queue: a callback that blocks holds the worker, not them.
+//
+// The queue is bounded. A notification that does not fit is dropped and
+// counted, and the runtime that queued it says what that means for it (a
+// host requests a rebirth, an edge node reports the command dropped). A
+// Drain (the delivery of a runtime's own bounded queue: its transitions, its
+// facts, its log entries) is queued once until it runs, whatever the bound.
+//
+// The worker's goroutine is started with the first delivery. While the
+// runtime keeps it (Keep: the runtime has a connection) it waits for the
+// next, so that a delivery does not start a goroutine; otherwise it ends
+// once nothing is left, so that a runtime that was disconnected and dropped
+// without Close leaves no goroutine. It runs each call as the application's
+// code of its run (routine.Run.App), so the runtime's Close does not wait
+// for a call that blocks; Stop drops what is still queued and ends it.
+package deliver
+
+import (
+	"sync"
+
+	"github.com/otfabric/go-sparkplugb/internal/routine"
+)
+
+// Worker is the delivery worker of a runtime.
+type Worker struct {
+	g     *routine.Group
+	max   int
+	guard func(name string, f func()) // calls a notification f, named name
+	run   func(*routine.Run)          // w.deliver, bound once
+	wake  chan struct{}               // a token: there is something to deliver, or Stop
+
+	mu         sync.Mutex
+	queue      []entry
+	head       int  // the next entry of queue
+	items      int  // notifications in queue (Push)
+	reports    int  // reports in queue (PushReport)
+	started    bool // the worker's goroutine runs
+	delivering bool // and calls f of an entry
+	stopped    bool
+	keep       bool // the goroutine waits for the next delivery (Keep)
+	dropped    uint64
+	idle       sync.Cond // broadcast once nothing is queued or delivered (WaitIdle)
+}
+
+type entry struct {
+	name   string // of the notification f
+	f      func()
+	d      *Drain
+	report bool
+}
+
+// New returns a worker that runs on a goroutine of g and holds at most max
+// notifications, each of which it calls through guard, which must not
+// panic: it guards the application's code (callback.Run).
+func New(g *routine.Group, max int, guard func(name string, f func())) *Worker {
+	w := &Worker{g: g, max: max, guard: guard, wake: make(chan struct{}, 1)}
+	w.run = w.deliver
+	w.idle.L = &w.mu
+	return w
+}
+
+// Push queues f, the notification name, and reports whether it did: false
+// when max notifications are queued already, or the worker was stopped. A
+// notification that is not queued is counted (Dropped).
+func (w *Worker) Push(name string, f func()) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.items >= w.max {
+		w.dropped++
+		return false
+	}
+	w.items++
+	w.queue = append(w.queue, entry{name: name, f: f})
+	w.wakeLocked()
+	return true
+}
+
+// PushReport queues f, the report of a notification that Push did not
+// queue, as Push does, within a bound of max reports of its own: a runtime
+// that reports what it dropped can, while its notifications are at their
+// bound. A report that is not queued is counted (Dropped).
+func (w *Worker) PushReport(name string, f func()) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.reports >= w.max {
+		w.dropped++
+		return false
+	}
+	w.reports++
+	w.queue = append(w.queue, entry{name: name, f: f, report: true})
+	w.wakeLocked()
+	return true
+}
+
+// Drain is a delivery that is queued at most once at a time: a runtime's
+// bounded queue of its own, which f delivers whole.
+type Drain struct {
+	w      *Worker
+	f      func()
+	queued bool
+}
+
+// Drain returns a Drain of w that calls f.
+func (w *Worker) Drain(f func()) *Drain { return &Drain{w: w, f: f} }
+
+// Kick queues the drain unless it is queued already, and reports whether it
+// is queued now: false once the worker was stopped.
+func (d *Drain) Kick() bool {
+	w := d.w
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return false
+	}
+	if !d.queued {
+		d.queued = true
+		w.queue = append(w.queue, entry{d: d})
+		w.wakeLocked()
+	}
+	return true
+}
+
+// wakeLocked starts the worker's goroutine, or wakes it.
+func (w *Worker) wakeLocked() {
+	if !w.started {
+		w.started = true
+		w.g.Go(w.run)
+		return
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default: // a token is there already
+	}
+}
+
+// deliver delivers the queue, waiting for more, until Stop, on a goroutine
+// of g. A call that ends the goroutine with runtime.Goexit cannot be
+// stopped: the rest is delivered on a new goroutine.
+func (w *Worker) deliver(r *routine.Run) {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		w.mu.Lock()
+		w.started, w.delivering = false, false
+		if w.stopped {
+			w.idleLocked()
+		} else {
+			w.wakeLocked()
+		}
+		w.mu.Unlock()
+	}()
+	for {
+		w.mu.Lock()
+		if w.stopped {
+			w.started, w.delivering = false, false
+			w.idleLocked()
+			w.mu.Unlock()
+			returned = true
+			return
+		}
+		if w.head == len(w.queue) {
+			w.delivering = false
+			w.idleLocked()
+			if !w.keep {
+				w.started = false
+				w.mu.Unlock()
+				returned = true
+				return
+			}
+			w.mu.Unlock()
+			<-w.wake
+			continue
+		}
+		e := w.queue[w.head]
+		w.queue[w.head] = entry{}
+		w.head++
+		if w.head == len(w.queue) {
+			w.queue, w.head = w.queue[:0], 0
+		}
+		switch {
+		case e.d != nil:
+			e.d.queued = false
+		case e.report:
+			w.reports--
+		default:
+			w.items--
+		}
+		w.delivering = true
+		w.mu.Unlock()
+		if e.d != nil {
+			r.App(e.d.f)
+		} else {
+			r.App(func() { w.guard(e.name, e.f) })
+		}
+	}
+}
+
+func (w *Worker) idleLocked() { w.idle.Broadcast() }
+
+// Stop drops what is queued, counted with the notifications dropped, queues
+// nothing more and ends the worker's goroutine. A call under way goes on:
+// the runtime's Close does not wait for it.
+func (w *Worker) Stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	w.stopped = true
+	w.dropped += uint64(w.items + w.reports)
+	for _, e := range w.queue[w.head:] {
+		if e.d != nil {
+			e.d.queued = false
+		}
+	}
+	w.queue, w.head, w.items, w.reports = nil, 0, 0, 0
+	if w.started {
+		w.wakeLocked()
+	}
+	if !w.delivering {
+		w.idleLocked()
+	}
+}
+
+// Keep sets whether the worker's goroutine waits for the next delivery once
+// nothing is left (keep), or ends. The runtime keeps it while it has a
+// connection.
+func (w *Worker) Keep(keep bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.keep == keep {
+		return
+	}
+	w.keep = keep
+	if !keep && w.started {
+		w.wakeLocked() // to end, once nothing is left
+	}
+}
+
+// Stopped reports whether Stop was called: a runtime that is closed
+// delivers what it still has to on the goroutine that has it.
+func (w *Worker) Stopped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped
+}
+
+// Running reports whether the worker's goroutine runs: delivering, or kept
+// waiting for the next delivery.
+func (w *Worker) Running() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.started
+}
+
+// WaitIdle returns once nothing is queued or being delivered: at once when
+// that is so now. For the tests of a runtime, which look at what its
+// callbacks did once they were called.
+func (w *Worker) WaitIdle() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for w.delivering || w.head != len(w.queue) {
+		w.idle.Wait()
+	}
+}
+
+// Dropped returns the number of notifications not delivered: those that did
+// not fit, those pushed after Stop, and those Stop dropped.
+func (w *Worker) Dropped() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.dropped
+}

@@ -56,11 +56,11 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
 - A decision refuses a command or a message whole: Sparkplug has no partial
   acknowledgement, and a command whose metrics are allowed in part is not
   split.
-- A callback that calls `runtime.Goexit` on the transport's goroutine ends the
-  connection, whether or not the transport goes on delivering: the runtime
-  cannot tell, and `PahoTransport` does not. A `Logger` that calls
-  `runtime.Goexit` ends the call it was made in; the runtime holds none of its
-  locks then (since v0.10.2).
+- A transport's resolver (`mqtt.ResolveFunc`) that calls `runtime.Goexit` on
+  the transport's goroutine ends the connection, whether or not the transport
+  goes on delivering: the runtime cannot tell, and `PahoTransport` does not.
+  The callbacks of `Config`, `Metrics` and the `Logger` no longer run there
+  (since v0.11.0).
 - `Close` does not wait for application code (since v0.11.0): a callback
   running on a goroutine of the runtime when `Close` returns, and a `BdSeqStore`
   call that ignores its context, go on until they return; Go cannot stop them.
@@ -68,16 +68,18 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   `BdSeqStore` that never returns keeps the edge node from connecting again
   (`ErrBdSeqUncertain`): restart the process, whose next `Connect` loads what
   the store holds.
-- The callbacks on the transport's goroutine (the message callbacks, the
-  decisions, `OnState` for a lost connection or a STATE) run on Paho's single
-  ordered router for every subscription. One that blocks holds every message
-  behind it, of every edge node; held long enough, Paho's keep-alive fails,
-  Paho drops the connection without a DISCONNECT, and the broker publishes the
-  will (an edge node's NDEATH, a host's offline STATE, which moves the edge
-  nodes that use it as primary to their next server), while `State()` reports
-  connected until the callback returns. Keep these callbacks short, and hand slow work to a
-  goroutine of your own. A bounded delivery worker is planned (policy 1.8
-  finding SPB-2, open).
+- The callbacks run on one delivery worker per runtime, in order (since
+  v0.11.0; policy 1.8 finding SPB-2): one that blocks holds the callbacks
+  after it, not the connection. Once `sparkplugb.MaxQueuedNotifications` wait,
+  the next are not called: `host` and `app` request a rebirth of the edge node
+  concerned, and an edge node drops the command (`CommandDropped`); a burst
+  that a slow callback lets pile up costs rebirths, not the connection. A
+  decision holds the transport's goroutine for up to `DecisionTimeout`, and the
+  messages behind it wait that long: keep `DecisionTimeout` well below the
+  keep-alive of the connection. A decision or callback that does not return
+  goes on running after it was abandoned: Go cannot stop it; at most
+  `sparkplugb.MaxAbandonedDecisions` decisions run so, after which the next
+  are refused without being asked.
 - Facts are keyed by the edge node and the bdSeq of its session, which repeats
   every 256 sessions, and an edge node's command reports by the node's
   connection and a command number: Sparkplug has no session identifier of its

@@ -65,8 +65,8 @@ func main() {
 			}
 			return nil
 		},
-		// Called on the transport's goroutine: count, or hand to a queue of
-		// the application's own, and return.
+		// Called on the host's delivery worker, in order: count, or hand to
+		// a queue of the application's own, and return.
 		OnNodeEvent: func(e sparkplugb.NodeEvent) {
 			if e.Kind == sparkplugb.EventNodeRefused {
 				refused.Add(1)

@@ -46,19 +46,32 @@ return quickly, and may call the runtime; a panic in it is logged, and nothing
 it does or returns changes what the runtime does. Unset, they cost nothing:
 `TestCommandPathAllocsUnset` (edge) and `TestDataPathAllocsUnset` (host, app)
 pin the allocations of the command path, `PublishNodeData` and an NDATA at
-their counts of v0.8.0.
+their counts of v0.8.0, and one more for a message whose handler is handed to
+the delivery worker (since v0.11.0).
 
 | Field | Fact | Key | Stage | Called on |
 |---|---|---|---|---|
-| `edge.Config.OnCommand` | `edge.CommandReport`: every NCMD and DCMD received on the connection of the session; `Outcome` (`CommandHandled`, `CommandNoHandler`, `CommandHandlerFailed`, `CommandRefused`, `CommandDecisionFailed`, `CommandDecisionEnded`, `CommandIgnored` after the session ended, `CommandMalformed`), `Rebirth`, `RebirthStarted`, `Err`, `Publisher` (the identity resolved for the decision) | `Connection` (the node's connections, from 1) and `ID` (its commands, from 1), as the `edge.Command` of the decision | The node is done with it: the handler returned. Not that a device acted on it; a rebirth started is not an NBIRTH published, which `Metrics.OnPublish` reports | The transport's goroutine |
-| `edge.Config.OnHostState` | `edge.HostStateReport`: every STATE of the primary host; `HostOnline`, `HostOffline` (the node leaves its server), `HostStateIgnored`, `HostStateMalformed`; `Publisher` | `Connection` | The node acted on it; the transitions it made were delivered to `OnState` first | The transport's goroutine |
-| `host.Config.OnNodeEvent`, `app.Config.OnNodeEvent` | `sparkplugb.NodeEvent`: the decisions of `AuthorizeNode`; messages whose topic or payload does not decode; templates that break Sparkplug; seq gaps; NDEATHs with another bdSeq; late NBIRTHs; messages dropped as of an ended session or to bound the held messages; rebirth requests made and not made, with their `RebirthReason`; `Publisher` on the events of a decision | The edge node (`GroupID`, `EdgeNodeID`, claimed IDs), the bdSeq of its tracked session (`HasBdSeq`), the message (`Type`, `Seq`) | As the `Kind` says: decided, ignored, dropped; `EventRebirthRequested` is a request handed to the transport, with its `Err`, not one the edge node received | The goroutine that found it, or one delivering earlier facts: the transport's, a timer's, or the runtime's own for a rebirth request |
+| `edge.Config.OnCommand` | `edge.CommandReport`: every NCMD and DCMD received on the connection of the session; `Outcome` (`CommandHandled`, `CommandNoHandler`, `CommandHandlerFailed`, `CommandRefused`, `CommandDecisionFailed`, `CommandDecisionEnded`, `CommandIgnored` after the session ended, `CommandMalformed`, `CommandDropped` when the delivery worker was full, since v0.11.0), `Rebirth`, `RebirthStarted`, `Err`, `Publisher` (the identity resolved for the decision) | `Connection` (the node's connections, from 1) and `ID` (its commands, from 1), as the `edge.Command` of the decision | The node is done with it: the handler returned. Not that a device acted on it; a rebirth started is not an NBIRTH published, which `Metrics.OnPublish` reports | The delivery worker (since v0.11.0) |
+| `edge.Config.OnHostState` | `edge.HostStateReport`: every STATE of the primary host; `HostOnline`, `HostOffline` (the node leaves its server), `HostStateIgnored`, `HostStateMalformed`; `Publisher` | `Connection` | The node acted on it; the transitions it made were delivered to `OnState` first | The delivery worker (since v0.11.0) |
+| `host.Config.OnNodeEvent`, `app.Config.OnNodeEvent` | `sparkplugb.NodeEvent`: the decisions of `AuthorizeNode`; messages whose topic or payload does not decode; templates that break Sparkplug; seq gaps; NDEATHs with another bdSeq; late NBIRTHs; messages dropped as of an ended session or to bound the held messages; rebirth requests made and not made, with their `RebirthReason`; `Publisher` on the events of a decision | The edge node (`GroupID`, `EdgeNodeID`, claimed IDs), the bdSeq of its tracked session (`HasBdSeq`), the message (`Type`, `Seq`) | As the `Kind` says: decided, ignored, dropped; `EventRebirthRequested` is a request handed to the transport, with its `Err`, not one the edge node received | The delivery worker (since v0.11.0; before, the goroutine that found it: the transport's, a timer's, or the runtime's own for a rebirth request); `Close` delivers the facts left on its caller |
 
 While `OnNodeEvent` does not return, `host` and `app` queue the facts found
 meanwhile, up to `MaxQueuedNodeEvents` (1024); a fact beyond it is not kept,
-and `NodeEventsDropped()` counts it (since v0.11.0). The facts are
-synchronous: an application that sends them elsewhere owns its own queue,
-its bound and what it drops. Their IDs have the cardinality of the
+and `NodeEventsDropped()` counts it (since v0.11.0). The facts, reports and
+callbacks are delivered by the runtime's delivery worker, in order, and never
+hold the transport's goroutine (since v0.11.0): an application that sends them
+elsewhere owns its own queue, its bound and what it drops.
+
+`DeliveryStats()` of each runtime (since v0.11.0) counts what the delivery
+did not do: `NotificationsDropped` (callbacks, facts and reports not called:
+the worker held `sparkplugb.MaxQueuedNotifications`, or `Close` dropped them),
+`LogEntriesDropped` (the `Logger`'s queue held
+`sparkplugb.MaxQueuedLogEntries`), `DecisionsAbandoned` and
+`DecisionsRunning` (decisions that did not return within the
+`DecisionTimeout`, and those of them still running) and `DecisionsNotAsked`
+(refused with `sparkplugb.ErrDecisionBusy`). A host or application that drops
+a callback also requests a rebirth with `sparkplugb.RebirthDeliveryOverflow`,
+reported as a fact. Their IDs have the cardinality of the
 fleet, and of whatever a publisher sends: they are not metric labels.
 
 `sparkplugb.SessionDropMetrics` and `sparkplugb.HeldDropMetrics` are found by
