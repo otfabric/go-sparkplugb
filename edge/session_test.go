@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	pb "github.com/otfabric/go-sparkplugb/proto"
@@ -459,8 +460,9 @@ type goexitStore struct{}
 func (goexitStore) Load() (uint64, error) { runtime.Goexit(); return 0, nil }
 func (goexitStore) Store(uint64) error    { return nil }
 
-// A BdSeqStore that ends its goroutine leaves the node Disconnected, with
-// its lock free.
+// A BdSeqStore that ends its goroutine fails Connect with
+// ErrCallbackExited, on the caller's goroutine, and leaves the node
+// Disconnected, with its lock free.
 func TestBdSeqStoreThatEndsItsGoroutine(t *testing.T) {
 	cfg := testConfig()
 	cfg.BdSeqStore = goexitStore{}
@@ -468,12 +470,13 @@ func TestBdSeqStoreThatEndsItsGoroutine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = n.Connect(context.Background())
-	}()
-	wait(t, "the end of Connect", done)
+	done := make(chan error, 1)
+	go func() { done <- n.Connect(context.Background()) }()
+	var cerr error
+	within(t, "the end of Connect", func() { cerr = <-done })
+	if !errors.Is(cerr, sparkplugb.ErrCallbackExited) {
+		t.Errorf("Connect: %v, want ErrCallbackExited", cerr)
+	}
 	within(t, "State", func() {
 		if s := n.State(); s != Disconnected {
 			t.Errorf("state %s, want disconnected", s)

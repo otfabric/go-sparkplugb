@@ -10,6 +10,7 @@ import (
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
+	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	"github.com/otfabric/go-sparkplugb/topic"
@@ -53,11 +54,11 @@ func (a *Application) callbackExited(gen uint64) {
 	if a.closed || a.gen != gen || a.state == Disconnected || a.state == Closed {
 		return
 	}
-	a.owned.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	a.owned.Go(func(r *routine.Run) {
+		ctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
 		defer cancel()
 		_ = a.disconnect(ctx, gen)
-		a.deliverEvents()
+		a.deliverEventsIn(r)
 	})
 }
 
@@ -67,6 +68,14 @@ func (a *Application) callbackExited(gen uint64) {
 func (a *Application) event(e sparkplugb.NodeEvent) {
 	if a.cfg.OnNodeEvent != nil {
 		a.events.Push(e)
+	}
+}
+
+// deliverEventsIn is deliverEvents on run r of the owned group: OnNodeEvent
+// is the application's code of r (routine), which Close does not wait for.
+func (a *Application) deliverEventsIn(r *routine.Run) {
+	if a.cfg.OnNodeEvent != nil {
+		r.App(a.deliverEvents)
 	}
 }
 

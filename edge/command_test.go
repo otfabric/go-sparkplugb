@@ -549,7 +549,7 @@ func TestCallbackExitedOnStaleConnection(t *testing.T) {
 	if ended, err := r.n.disconnect(context.Background(), 1); ended || err != nil {
 		t.Fatalf("disconnect of the first connection: %v, %v", ended, err)
 	}
-	r.n.owned.Wait()
+	r.n.owned.Wait(context.Background())
 	if r.n.State() != Online {
 		t.Errorf("state %s, want the second connection online", r.n.State())
 	}

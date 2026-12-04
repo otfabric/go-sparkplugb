@@ -164,11 +164,20 @@ func (c Config) Format(f fmt.State, verb rune) {
 	_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), cc)
 }
 
-// BdSeqStore keeps the bdSeq of the node between runs. Connect calls it
-// with the node's lock held, so it must not call the node. A Load or Store
-// that panics fails Connect; one that ends its goroutine with runtime.Goexit
-// (testing.T.FailNow, for example) ends the Connect with it, and leaves the
-// node Disconnected.
+// BdSeqStore keeps the bdSeq of the node between runs: Connect loads the
+// last one and stores the next before any will or NBIRTH carries it.
+// Connect calls the store with none of the node's locks held, on a goroutine
+// of its own, one call at a time per node, and waits for it within its
+// context and until Close (since v0.11.0; before, it called it with the
+// node's lock held), so the store may call the node. A call that does not
+// return in that time fails Connect with ErrBdSeqUncertain (ErrClosed after
+// Close), and the next Connect waits for it to end before it loads again,
+// within its own context. A Load or Store that
+// returns an error, panics or ends its goroutine with runtime.Goexit
+// (testing.T.FailNow, for example) fails Connect, and leaves the node
+// Disconnected. A store that implements BdSeqStoreContext gets Connect's
+// context, and one that implements ConditionalBdSeqStore is written
+// conditionally on the value loaded.
 type BdSeqStore interface {
 	Load() (uint64, error)
 	Store(bdSeq uint64) error
@@ -261,6 +270,12 @@ type Node struct {
 	pubMu          sync.RWMutex     // held to publish; Disconnect takes it to end the session
 	rebirthMu      sync.Mutex
 	rebirthPending bool
+
+	// storing is the call of the BdSeqStore under way, nil when none: one
+	// at a time per node, also once a Connect abandoned it (bdseq.go).
+	// storeAbandoned counts the calls a Connect stopped waiting for.
+	storing        *storeCall
+	storeAbandoned uint64
 }
 
 // transition is a change of the node's state, for StateHandler.
@@ -341,50 +356,9 @@ func (n *Node) Connect(ctx context.Context) error {
 		n.mu.Unlock()
 		return ErrAlreadyConnected
 	}
+	// Connecting reserves the node, its bdSeq included: one Connect at a
+	// time, a walk's too.
 	n.setState(Connecting)
-
-	var bdSeq uint64
-	var err error
-	fail := n.tryStore("BdSeqStore.Load", func() { bdSeq, err = n.cfg.BdSeqStore.Load() })
-	if fail != nil {
-		err = fail
-	}
-	if err != nil {
-		n.setState(Disconnected)
-		n.mu.Unlock()
-		callback.Report(n.cfg.Logger, fail)
-		n.notify()
-		return fmt.Errorf("sparkplugb: load bdSeq: %w", err)
-	}
-	n.bdSeq = (bdSeq + 1) % 256
-
-	fail = n.tryStore("BdSeqStore.Store", func() { err = n.cfg.BdSeqStore.Store(n.bdSeq) })
-	if fail != nil {
-		err = fail
-	}
-	if err != nil {
-		n.setState(Disconnected)
-		n.mu.Unlock()
-		callback.Report(n.cfg.Logger, fail)
-		n.notify()
-		return fmt.Errorf("sparkplugb: store bdSeq: %w", err)
-	}
-
-	willPayload := n.buildNDEATH()
-	willTopic := topic.Topic{
-		GroupID:    n.cfg.GroupID,
-		Type:       topic.NDEATH,
-		EdgeNodeID: n.cfg.EdgeNodeID,
-	}.String()
-
-	willBytes, err := payload.Encode(willPayload)
-	if err != nil {
-		n.setState(Disconnected)
-		n.mu.Unlock()
-		n.notify()
-		return fmt.Errorf("sparkplugb: encode NDEATH: %w", err)
-	}
-
 	n.gen++
 	connGen := n.gen
 	if n.connEnd != nil {
@@ -392,13 +366,42 @@ func (n *Node) Connect(ctx context.Context) error {
 	}
 	n.connCtx, n.connEnd = context.WithCancel(n.life)
 	n.mu.Unlock()
-	n.notify()
+	n.notify(ctx)
+
+	// Persisted before any will or NBIRTH carries it, with none of the
+	// node's locks held (bdseq.go).
+	bdSeq, willBytes, err := n.nextBdSeq(ctx, connGen)
+	if err != nil {
+		return n.connectFailed(ctx, connGen, err)
+	}
+
+	n.mu.Lock()
+	if n.ended(connGen) {
+		n.mu.Unlock()
+		return n.connectFailed(ctx, connGen, errConnectEnded)
+	}
+	n.bdSeq = bdSeq
+	n.mu.Unlock()
+	willTopic := topic.Topic{
+		GroupID:    n.cfg.GroupID,
+		Type:       topic.NDEATH,
+		EdgeNodeID: n.cfg.EdgeNodeID,
+	}.String()
 
 	// The connections before this one let go of the transport first: the
 	// NDEATH and the Disconnect of one that ended, a publish still on its
 	// way. Otherwise that Disconnect would end this connection.
 	if err := n.gens.WaitBefore(ctx, connGen); err != nil {
-		return n.connectFailed(connGen, fmt.Errorf("sparkplugb: connect: %w", err))
+		return n.connectFailed(ctx, connGen, fmt.Errorf("sparkplugb: connect: %w", err))
+	}
+
+	// A Connect that a callback held (OnState of a walk) past Close or
+	// Disconnect connects nothing.
+	n.mu.Lock()
+	ended := n.ended(connGen)
+	n.mu.Unlock()
+	if ended {
+		return n.connectFailed(ctx, connGen, errConnectEnded)
 	}
 
 	brokerURL := n.brokerURL()
@@ -416,10 +419,10 @@ func (n *Node) Connect(ctx context.Context) error {
 		OnConnectionLost: n.makeConnLostHandler(connGen),
 	}
 	if err := n.use(connGen, func() error { return n.transport.Connect(ctx, opts) }); err != nil {
-		return n.connectFailed(connGen, fmt.Errorf("sparkplugb: connect: %w", err))
+		return n.connectFailed(ctx, connGen, fmt.Errorf("sparkplugb: connect: %w", err))
 	}
 
-	if !n.advance(connGen, Subscribing) {
+	if !n.advance(ctx, connGen, Subscribing) {
 		return n.abortConnect(ctx, connGen, errConnectEnded)
 	}
 
@@ -441,7 +444,7 @@ func (n *Node) Connect(ctx context.Context) error {
 	if n.cfg.PrimaryHostID != "" {
 		// Waiting before subscribing: the retained STATE can arrive before
 		// Subscribe returns, and it only counts while the node waits for it.
-		if !n.advance(connGen, WaitingForPrimaryHost) {
+		if !n.advance(ctx, connGen, WaitingForPrimaryHost) {
 			return n.abortConnect(ctx, connGen, errConnectEnded)
 		}
 		stateTopic := topic.ForState(n.cfg.PrimaryHostID)
@@ -454,7 +457,7 @@ func (n *Node) Connect(ctx context.Context) error {
 		if ended {
 			return n.abortConnect(ctx, connGen, errConnectEnded)
 		}
-	} else if !n.advance(connGen, Online) {
+	} else if !n.advance(ctx, connGen, Online) {
 		return n.abortConnect(ctx, connGen, errConnectEnded)
 	}
 
@@ -477,14 +480,14 @@ func (n *Node) subscribe(ctx context.Context, gen uint64, t string, h mqtt.Ident
 // connectFailed ends a Connect of connection gen whose transport did not
 // connect, and returns err, or ErrClosed after Close. The state goes back to
 // Disconnected, unless Close, Disconnect or a later Connect has it.
-func (n *Node) connectFailed(gen uint64, err error) error {
+func (n *Node) connectFailed(ctx context.Context, gen uint64, err error) error {
 	n.mu.Lock()
 	closed := n.closed
 	if !closed && n.gen == gen {
 		n.setState(Disconnected)
 	}
 	n.mu.Unlock()
-	n.notify()
+	n.notify(ctx)
 	if closed {
 		return ErrClosed
 	}
@@ -498,27 +501,10 @@ func (n *Node) ended(gen uint64) bool {
 	return n.closed || n.gen != gen || n.state == Disconnected || n.state == Closed
 }
 
-// tryStore calls the BdSeqStore as callback.Try does, with n.mu held. A
-// store that ends the goroutine with runtime.Goexit, which Try cannot stop,
-// leaves the node Disconnected and its lock free on the way out.
-func (n *Node) tryStore(name string, f func()) *callback.Failure {
-	returned := false
-	defer func() {
-		if !returned {
-			n.setState(Disconnected)
-			n.mu.Unlock()
-			n.notify()
-		}
-	}()
-	fail := callback.Try(name, f)
-	returned = true
-	return fail
-}
-
 // advance moves the Connect of connection gen to state s, and reports true,
 // unless Close was called or the connection ended meanwhile: then the state
 // stays as Close, Disconnect or the lost connection left it.
-func (n *Node) advance(gen uint64, s State) bool {
+func (n *Node) advance(ctx context.Context, gen uint64, s State) bool {
 	n.mu.Lock()
 	if n.ended(gen) {
 		n.mu.Unlock()
@@ -526,7 +512,7 @@ func (n *Node) advance(gen uint64, s State) bool {
 	}
 	n.setState(s)
 	n.mu.Unlock()
-	n.notify()
+	n.notify(ctx)
 	return true
 }
 
@@ -566,7 +552,7 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 	// Delivered once the connection has ended: a StateHandler that calls
 	// Connect when the node is Disconnected starts on a transport that is
 	// free, and its connection is not the one ended here.
-	n.notify()
+	n.notify(ctx)
 	return err
 }
 
@@ -590,7 +576,7 @@ func (n *Node) endConnection(ctx context.Context) error {
 		if !errors.Is(err, errors.ErrUnsupported) {
 			return err
 		}
-		n.cfg.Logger.Debugf("transport cannot disconnect with will: %v", err)
+		routine.App(ctx, func() { n.cfg.Logger.Debugf("transport cannot disconnect with will: %v", err) })
 	}
 	return n.transport.Disconnect(ctx)
 }
@@ -602,7 +588,7 @@ func (n *Node) endConnection(ctx context.Context) error {
 // until it is sent as data, and the caller may go on using its metrics.
 func (n *Node) PublishBirth(ctx context.Context, nodeMetrics []*pb.Payload_Metric) error {
 	n.seqMu.Lock()
-	defer n.unlockSeq()
+	defer n.unlockSeq(ctx)
 	return n.publishBirth(ctx, nodeMetrics)
 }
 
@@ -696,7 +682,7 @@ func (n *Node) PublishDeviceBirth(ctx context.Context, deviceID string, metrics 
 		return err
 	}
 	n.seqMu.Lock()
-	defer n.unlockSeq()
+	defer n.unlockSeq(ctx)
 	return n.publishDeviceBirth(ctx, deviceID, metrics)
 }
 
@@ -774,7 +760,7 @@ func aliasConflict(owners map[uint64]string, owner string, metrics []*pb.Payload
 
 func (n *Node) PublishNodeData(ctx context.Context, metrics []*pb.Payload_Metric) error {
 	n.seqMu.Lock()
-	defer n.unlockSeq()
+	defer n.unlockSeq(ctx)
 	return n.publishNodeData(ctx, metrics)
 }
 
@@ -807,7 +793,7 @@ func (n *Node) PublishDeviceData(ctx context.Context, deviceID string, metrics [
 		return err
 	}
 	n.seqMu.Lock()
-	defer n.unlockSeq()
+	defer n.unlockSeq(ctx)
 	return n.publishDeviceData(ctx, deviceID, metrics)
 }
 
@@ -842,7 +828,7 @@ func (n *Node) PublishDeviceDeath(ctx context.Context, deviceID string) error {
 		return err
 	}
 	n.seqMu.Lock()
-	defer n.unlockSeq()
+	defer n.unlockSeq(ctx)
 	return n.publishDeviceDeath(ctx, deviceID)
 }
 
@@ -883,7 +869,7 @@ func (n *Node) Rebirth(ctx context.Context) error {
 // rebirth is Rebirth, on connection gen only unless gen is 0.
 func (n *Node) rebirth(ctx context.Context, gen uint64) error {
 	n.seqMu.Lock()
-	defer n.unlockSeq()
+	defer n.unlockSeq(ctx)
 	n.mu.Lock()
 	if n.closed || n.state != Online {
 		err := n.notConnected()
@@ -993,9 +979,9 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 		err = n.endConnection(ctx)
 	}()
 	if pub != nil {
-		n.reportPublish(*pub)
+		n.reportPublish(ctx, *pub)
 	}
-	n.notify() // once the connection has ended, as in abortConnect
+	n.notify(ctx) // once the connection has ended, as in abortConnect
 	return true, err
 }
 
@@ -1011,13 +997,19 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 // transport then returns comes back wrapped, so that it matches ErrClosed
 // as well as the transport's error.
 //
-// Close returns once the goroutines the node started have ended: a rebirth
-// an NCMD asked for, whose publishes end with Close, and a walk to another
-// server, which publishes its NDEATH first. Called from a callback that such
-// a goroutine runs (OnState during a walk, Metrics.OnPublish during a walk
-// or a rebirth), Close does not wait for that one, which ends after the
-// callback. A callback the transport is running when Close is called
-// (OnNodeCmd, OnDeviceCmd) may finish after Close has returned.
+// Close returns once the work of the node on the goroutines it started has
+// ended: a rebirth an NCMD asked for, whose publishes end with Close, and a
+// walk to another server, which publishes its NDEATH first. It does not wait
+// for the application's code those goroutines run (Metrics.OnPublish,
+// OnState, Metrics.OnConnect, a RetryPolicy, the Logger, a BdSeqStore call):
+// a goroutine in such a call when Close is ready to return is left running
+// and counted, and once the call returns it changes nothing of the closed
+// node and ends (since v0.11.0; before, Close waited for it). So Close
+// called from such a callback, directly or through another goroutine, does
+// not wait for itself. When ctx ends before the node's own work, Close
+// stops waiting and returns an error that matches ctx's. A callback the
+// transport is running when Close is called (OnNodeCmd, OnDeviceCmd) may
+// finish after Close has returned.
 //
 // Close is safe to call more than once and from several goroutines: the
 // first call closes the node, the others return nil at once.
@@ -1035,8 +1027,14 @@ func (n *Node) Close(ctx context.Context) error {
 	n.mu.Lock()
 	n.setState(Closed)
 	n.mu.Unlock()
-	n.notify()
-	n.owned.Wait()
+	n.notify(ctx)
+	abandoned, werr := n.owned.Wait(ctx)
+	if abandoned > 0 {
+		n.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
+	}
+	if err == nil && werr != nil {
+		err = fmt.Errorf("sparkplugb: close: %w", werr)
+	}
 	return err
 }
 
@@ -1132,7 +1130,7 @@ func (n *Node) makeConnLostHandler(connGen uint64) func(error) {
 		n.endSession()
 		n.setState(Disconnected)
 		n.mu.Unlock()
-		n.notify()
+		n.notify(context.Background())
 		// Logged last, with no lock held: a Logger that ends this goroutine
 		// loses only its entry.
 		n.cfg.Logger.Warnf("transport lost: %v", err)
@@ -1170,7 +1168,12 @@ func (n *Node) setState(s State) {
 // OnState, in order, and logs each one after them: a Logger that ends its
 // goroutine with runtime.Goexit loses only its entry. Called with none of the
 // node's locks held, which the Logger, application code too, needs as well.
-func (n *Node) notify() {
+func (n *Node) notify(ctx context.Context) {
+	routine.App(ctx, n.deliverTransitions)
+}
+
+// deliverTransitions is notify's delivery, application code all of it.
+func (n *Node) deliverTransitions() {
 	n.transitions.Deliver(func(tr transition) {
 		callback.Run(n.cfg.Logger, "Metrics.OnStateChange", func() { n.cfg.Metrics.OnStateChange(tr.old, tr.new) })
 		if n.cfg.OnState != nil {
@@ -1180,11 +1183,14 @@ func (n *Node) notify() {
 	})
 }
 
-func (n *Node) buildNDEATH() *pb.Payload {
+func (n *Node) buildNDEATH() *pb.Payload { return ndeath(n.bdSeq) }
+
+// ndeath returns an NDEATH payload with bdSeq.
+func ndeath(bdSeq uint64) *pb.Payload {
 	ts := uint64(time.Now().UnixMilli())
 	return &pb.Payload{
 		Timestamp: &ts,
-		Metrics:   []*pb.Payload_Metric{payload.BdSeqMetric(n.bdSeq)},
+		Metrics:   []*pb.Payload_Metric{payload.BdSeqMetric(bdSeq)},
 	}
 }
 
@@ -1250,19 +1256,21 @@ func (n *Node) handOver(ctx context.Context, t string, b []byte) error {
 // unlockSeq releases seqMu, then reports the messages handed to the
 // transport under it to Metrics.OnPublish, in order, with none of the
 // node's locks held.
-func (n *Node) unlockSeq() {
+func (n *Node) unlockSeq(ctx context.Context) {
 	published := n.published
 	n.published = nil
 	n.seqMu.Unlock()
 	for _, p := range published {
-		n.reportPublish(p)
+		n.reportPublish(ctx, p)
 	}
 }
 
 // reportPublish calls Metrics.OnPublish with p. Called with none of the
 // node's locks held.
-func (n *Node) reportPublish(p publication) {
-	callback.Run(n.cfg.Logger, "Metrics.OnPublish", func() { n.cfg.Metrics.OnPublish(p.mt.String(), p.d, p.err) })
+func (n *Node) reportPublish(ctx context.Context, p publication) {
+	routine.App(ctx, func() {
+		callback.Run(n.cfg.Logger, "Metrics.OnPublish", func() { n.cfg.Metrics.OnPublish(p.mt.String(), p.d, p.err) })
+	})
 }
 
 // unpublished gives back the seq of p, a message after the NBIRTH that was
@@ -1432,7 +1440,7 @@ func (n *Node) startRebirth(gen uint64) bool {
 		return false
 	}
 	n.rebirthPending = true
-	n.owned.Go(func() {
+	n.owned.Go(func(r *routine.Run) {
 		// Deferred: a Metrics.OnPublish that calls runtime.Goexit during the
 		// rebirth must not leave it pending, which would refuse every later
 		// request.
@@ -1441,7 +1449,9 @@ func (n *Node) startRebirth(gen uint64) bool {
 			n.rebirthPending = false
 			n.rebirthMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(n.life, 10*time.Second)
+		// The run marks the application's code it calls (Metrics.OnPublish,
+		// the Logger): Close does not wait for that.
+		ctx, cancel := context.WithTimeout(r.Context(n.life), 10*time.Second)
 		defer cancel()
 		switch err := n.rebirth(ctx, gen); {
 		case errors.Is(err, ErrClosed) || n.life.Err() != nil:
@@ -1449,13 +1459,13 @@ func (n *Node) startRebirth(gen uint64) bool {
 		case errors.Is(err, errConnectionEnded):
 			// The connection of the request ended: the next one needs the
 			// program's NBIRTH.
-			n.cfg.Logger.Infof("rebirth requested on a connection that ended: not made")
+			r.App(func() { n.cfg.Logger.Infof("rebirth requested on a connection that ended: not made") })
 		case errors.Is(err, ErrNoBirth):
 			// The program's NBIRTH of this connection is still to come, and
 			// it is the birth the request asks for.
-			n.cfg.Logger.Infof("rebirth requested before the birth of the session: not made")
+			r.App(func() { n.cfg.Logger.Infof("rebirth requested before the birth of the session: not made") })
 		case err != nil:
-			n.cfg.Logger.Errorf("auto-rebirth failed: %v", err)
+			r.App(func() { n.cfg.Logger.Errorf("auto-rebirth failed: %v", err) })
 		}
 	})
 	return true
@@ -1471,7 +1481,8 @@ func (n *Node) brokerURL() string {
 // walkServers is the walk that an offline STATE on connection gen started:
 // it ends that connection and connects to the next server. ctx ends with
 // Close and Disconnect (walkStop), which end the walk; stop releases it.
-func (n *Node) walkServers(ctx context.Context, stop context.CancelFunc, gen uint64) {
+func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.CancelFunc, gen uint64) {
+	ctx = r.Context(ctx) // the application's code the walk calls is marked (routine)
 	defer func() {
 		n.mu.Lock()
 		n.walking = false
@@ -1485,7 +1496,7 @@ func (n *Node) walkServers(ctx context.Context, stop context.CancelFunc, gen uin
 	// would make the broker discard the will, and no host would learn that
 	// the session ended. Of connection gen only: one that Disconnect ended,
 	// and the program connected again meanwhile, is not the walk's.
-	dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	dctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
 	_, _ = n.disconnect(dctx, gen)
 	cancel()
 
@@ -1504,7 +1515,7 @@ func (n *Node) walkServers(ctx context.Context, stop context.CancelFunc, gen uin
 		url := n.brokerURL()
 		n.mu.Unlock()
 
-		n.cfg.Logger.Infof("walking to server %s (attempt %d)", url, attempt)
+		r.App(func() { n.cfg.Logger.Infof("walking to server %s (attempt %d)", url, attempt) })
 
 		start := time.Now()
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1513,21 +1524,25 @@ func (n *Node) walkServers(ctx context.Context, stop context.CancelFunc, gen uin
 		if errors.Is(err, ErrAlreadyConnected) {
 			return // the StateHandler connected meanwhile
 		}
-		callback.Run(n.cfg.Logger, "Metrics.OnConnect", func() { n.cfg.Metrics.OnConnect(url, time.Since(start), err) })
+		r.App(func() {
+			callback.Run(n.cfg.Logger, "Metrics.OnConnect", func() { n.cfg.Metrics.OnConnect(url, time.Since(start), err) })
+		})
 		if err == nil || errors.Is(err, ErrClosed) || ctx.Err() != nil {
 			return
 		}
-		n.cfg.Logger.Warnf("walk connect failed: %v", err)
+		r.App(func() { n.cfg.Logger.Warnf("walk connect failed: %v", err) })
 
 		// A RetryPolicy that does not return normally ends the walk.
 		var retry bool
 		var wait time.Duration
-		callback.Run(n.cfg.Logger, "RetryPolicy.ShouldRetry", func() { retry, wait = n.cfg.RetryPolicy.ShouldRetry(attempt, err) })
+		r.App(func() {
+			callback.Run(n.cfg.Logger, "RetryPolicy.ShouldRetry", func() { retry, wait = n.cfg.RetryPolicy.ShouldRetry(attempt, err) })
+		})
 		if !retry {
-			n.cfg.Logger.Errorf("walk giving up after %d attempts", attempt+1)
+			r.App(func() { n.cfg.Logger.Errorf("walk giving up after %d attempts", attempt+1) })
 			return
 		}
-		n.cfg.Logger.Infof("retrying in %v", wait)
+		r.App(func() { n.cfg.Logger.Infof("retrying in %v", wait) })
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
@@ -1545,13 +1560,13 @@ func (n *Node) walkConnect(ctx context.Context) (err error) {
 	n.mu.Lock()
 	gen := n.gen + 1 // the connection this Connect starts, if it starts one
 	n.mu.Unlock()
-	callback.Exits(func() { err = n.Connect(ctx) }, func() { n.abandonConnect(gen) })
+	callback.Exits(func() { err = n.Connect(ctx) }, func() { n.abandonConnect(ctx, gen) })
 	return err
 }
 
 // abandonConnect ends the Connect of connection gen that a callback ended
 // with runtime.Goexit, unless a later Connect has the node.
-func (n *Node) abandonConnect(gen uint64) {
+func (n *Node) abandonConnect(ctx context.Context, gen uint64) {
 	n.mu.Lock()
 	pending := n.gen == gen && (n.state == Connecting || n.state == Subscribing || n.state == WaitingForPrimaryHost)
 	var w *generation.Work
@@ -1563,8 +1578,8 @@ func (n *Node) abandonConnect(gen uint64) {
 	if pending {
 		func() {
 			defer w.End()
-			_ = n.endConnection(context.Background())
+			_ = n.endConnection(context.WithoutCancel(ctx))
 		}()
 	}
-	n.notify()
+	n.notify(ctx)
 }

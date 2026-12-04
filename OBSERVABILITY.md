@@ -16,6 +16,8 @@ Set `Config.Logger` (`sparkplugb.Logger`). `sparkplugb.NewSlogLogger` adapts an 
 
 A `Logger` is called from many goroutines, with no lock of the runtime held (since v0.10.2): it must not block, and it may call the runtime. An entry made while the runtime holds a lock is written by the same goroutine once it has released it; a state transition is logged after `OnState` has been called with it. A `Logger` method that does not return normally loses its entry, and is reported once through the `Logger`'s `Errorf`. Credentials are never logged (`TestE2E_brokerLogin` checks that). Broker URLs are, so keep credentials out of them.
 
+`Close` logs at warn level how many goroutines of the runtime it left running in application code, `close: N goroutines left running in application code` (since v0.11.0; [API.md](API.md)): each ends when its callback returns. An edge node's `Connect` that gave up on a call of its `BdSeqStore` returns `edge.ErrBdSeqUncertain` ([ERRORS.md](ERRORS.md)); a `BdSeqStore` that does not return normally is reported as any callback, `callback=BdSeqStore.Load` or `BdSeqStore.Store`.
+
 The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error); not User Properties or credentials.
 `mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, on the transport's goroutine before the runtime's handler: [mqtt5/README.md](mqtt5/README.md).
 

@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	pb "github.com/otfabric/go-sparkplugb/proto"
@@ -1211,7 +1212,7 @@ func TestHostConnectionLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.mu.Lock()
-	app.reorderTimers["g/n"] = app.owned.AfterFunc(time.Hour, func() {})
+	app.reorderTimers["g/n"] = app.owned.AfterFunc(time.Hour, func(*routine.Run) {})
 	app.mu.Unlock()
 
 	tr.opts.OnConnectionLost(mqtt.ErrConnectionLost)

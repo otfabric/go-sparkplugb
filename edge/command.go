@@ -11,6 +11,7 @@ import (
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
+	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	pb "github.com/otfabric/go-sparkplugb/proto"
@@ -451,13 +452,13 @@ func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc
 		n.walking = true
 		ctx, stop := context.WithCancel(n.life)
 		n.walkStop = stop
-		n.owned.Go(func() { n.walkServers(ctx, stop, connGen) })
+		n.owned.Go(func(r *routine.Run) { n.walkServers(ctx, r, stop, connGen) })
 		rep.Outcome = HostOffline
 	default:
 		rep.Outcome = HostStateIgnored
 	}
 	n.mu.Unlock()
-	n.notify()
+	n.notify(context.Background())
 	n.reportHostState(rep)
 }
 
@@ -488,9 +489,9 @@ func (n *Node) callbackExited(connGen uint64) {
 	if n.closed || n.gen != connGen || n.state == Disconnected || n.state == Closed {
 		return
 	}
-	n.owned.Go(func() {
+	n.owned.Go(func(r *routine.Run) {
 		// Not ended by Close, which waits for it, as the walk's NDEATH.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
 		defer cancel()
 		_, _ = n.disconnect(ctx, connGen)
 	})

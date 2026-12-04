@@ -129,6 +129,7 @@ func TestApplicationCloseEndsRebirthRequests(t *testing.T) {
 		if inFlight != 0 {
 			t.Errorf("%d rebirth requests on their way after Close returned, want 0", inFlight)
 		}
+		synctest.Wait() // a goroutine Close left in application code (the Logger) ends
 		if n := a.owned.Len(); n != 0 {
 			t.Errorf("%d goroutines and timers of the application after Close returned, want 0", n)
 		}

@@ -499,7 +499,9 @@ func TestWalkBirthsOnTheNextServer(t *testing.T) {
 }
 
 // L16: Close while the walk connects to the next server ends that connect,
-// and returns once the walk has ended.
+// and returns once the walk's own work has ended: the walk may still be in
+// Metrics.OnConnect, application code that Close does not wait for (C11),
+// counted as abandoned.
 func TestCloseDuringWalk(t *testing.T) {
 	e := newEventTransport()
 	var n *Node
@@ -527,16 +529,11 @@ func TestCloseDuringWalk(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	select {
-	case err := <-connects:
-		if !errors.Is(err, ErrClosed) {
-			t.Errorf("walk's Connect during Close: %v, want ErrClosed", err)
-		}
-	default:
-		t.Fatal("Close returned before the walk's connect ended")
+	if running, _ := n.owned.Abandoned(); n.owned.Len() > running {
+		t.Error("the walk's own work still runs after Close returned")
 	}
-	if n.owned.Len() != 0 {
-		t.Error("the walk still runs after Close returned")
+	if err := wait(t, "the walk's connect", connects); !errors.Is(err, ErrClosed) {
+		t.Errorf("walk's Connect during Close: %v, want ErrClosed", err)
 	}
 	if s := n.State(); s != Closed {
 		t.Errorf("state %s after Close, want closed", s)
