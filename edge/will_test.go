@@ -292,7 +292,7 @@ func TestWillBeforeBirth(t *testing.T) {
 		}, 1, 0, 0},
 		{"abandoned Connect", func(c *Config) { c.PrimaryHostID = "host" }, func(t *testing.T, _ *fake.Transport, n *Node) {
 			mustConnect(t, n)
-			n.abandonConnect(1)
+			n.abandonConnect(context.Background(), 1)
 			if s := n.State(); s != Disconnected {
 				t.Fatalf("state %v, want Disconnected", s)
 			}

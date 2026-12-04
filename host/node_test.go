@@ -261,7 +261,7 @@ func TestAuthorizeNodeFailures(t *testing.T) {
 		}()
 		<-done
 		waitFor(t, func() bool { return r.a.State() == Disconnected })
-		r.a.owned.Wait()
+		r.a.owned.Wait(context.Background())
 		if handled, _, _ := r.snapshot(); len(handled) != 0 || ncmds(r.tr) != 0 {
 			t.Errorf("handled %q, %d NCMDs", handled, ncmds(r.tr))
 		}
@@ -468,7 +468,7 @@ func TestHandlerGoexitEndsConnection(t *testing.T) {
 			}()
 			<-done
 			waitFor(t, func() bool { return r.a.State() == Disconnected })
-			r.a.owned.Wait()
+			r.a.owned.Wait(context.Background())
 			if stateDeaths(r.tr) != deaths+1 {
 				t.Error("no STATE death")
 			}

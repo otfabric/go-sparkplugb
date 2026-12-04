@@ -33,6 +33,18 @@ var (
 )
 ```
 
+```go
+var ErrBdSeqChanged = errors.New("sparkplugb: the stored bdSeq changed")
+```
+
+ErrBdSeqChanged is what a ConditionalBdSeqStore returns from StoreBdSeqIf when the store no longer holds the value given as old. Connect fails with it; the next Connect loads the bdSeq again.
+
+```go
+var ErrBdSeqUncertain = errors.New("sparkplugb: the outcome of a BdSeqStore call is not known")
+```
+
+ErrBdSeqUncertain is returned by Connect when a call of the BdSeqStore did not return within Connect's context (or before Close): whether a Store reached the store is not known, and no bdSeq was used. The next Connect waits for that call to end before it calls the store again, and returns ErrBdSeqUncertain while it is still running.
+
 ## Types
 
 ### type BdSeqStore
@@ -44,7 +56,18 @@ type BdSeqStore interface {
 }
 ```
 
-BdSeqStore keeps the bdSeq of the node between runs. Connect calls it with the node's lock held, so it must not call the node. A Load or Store that panics fails Connect; one that ends its goroutine with runtime.Goexit (testing.T.FailNow, for example) ends the Connect with it, and leaves the node Disconnected.
+BdSeqStore keeps the bdSeq of the node between runs: Connect loads the last one and stores the next before any will or NBIRTH carries it. Connect calls the store with none of the node's locks held, on a goroutine of its own, one call at a time per node, and waits for it within its context and until Close (since v0.11.0; before, it called it with the node's lock held), so the store may call the node. A call that does not return in that time fails Connect with ErrBdSeqUncertain (ErrClosed after Close), and the next Connect waits for it to end before it loads again, within its own context. A Load or Store that returns an error, panics or ends its goroutine with runtime.Goexit (testing.T.FailNow, for example) fails Connect, and leaves the node Disconnected. A store that implements BdSeqStoreContext gets Connect's context, and one that implements ConditionalBdSeqStore is written conditionally on the value loaded.
+
+### type BdSeqStoreContext
+
+```go
+type BdSeqStoreContext interface {
+	LoadBdSeq(ctx context.Context) (uint64, error)
+	StoreBdSeq(ctx context.Context, bdSeq uint64) error
+}
+```
+
+BdSeqStoreContext is a BdSeqStore whose calls take a context. When the BdSeqStore of a Config implements it, the node calls LoadBdSeq and StoreBdSeq instead of Load and Store, with a context that ends with the context of Connect and with Close: the store should return when it ends.
 
 ### type Command
 
@@ -206,6 +229,18 @@ type CommandReport struct {
 ```
 
 CommandReport is the fact of one NCMD or DCMD the node received, for Config.OnCommand. It is keyed by Connection and ID, as the Command of the decision is.
+
+### type ConditionalBdSeqStore
+
+```go
+type ConditionalBdSeqStore interface {
+	// StoreBdSeqIf stores bdSeq only if the store holds old, atomically with
+	// that comparison, and returns ErrBdSeqChanged otherwise.
+	StoreBdSeqIf(ctx context.Context, old, bdSeq uint64) error
+}
+```
+
+ConditionalBdSeqStore is a BdSeqStore that can make a write conditional on the value it replaces. When the BdSeqStore of a Config implements it, the node writes with StoreBdSeqIf instead of Store or StoreBdSeq.
 
 ### type Config
 
@@ -398,6 +433,10 @@ type Node struct {
 	// the clock of birthTime
 	// held to publish; Disconnect takes it to end the session
 
+	// storing is the call of the BdSeqStore under way, nil when none: one
+	// at a time per node, also once a Connect abandoned it (bdseq.go).
+	// storeAbandoned counts the calls a Connect stopped waiting for.
+
 }
 ```
 
@@ -423,7 +462,7 @@ Close disconnects the node, as Disconnect does, and closes it: Connect then retu
 
 A publish on its way to the transport when Close is called ends with it: the context the transport has for it ends, and Close waits for the transport to return before it publishes the NDEATH. An error the transport then returns comes back wrapped, so that it matches ErrClosed as well as the transport's error.
 
-Close returns once the goroutines the node started have ended: a rebirth an NCMD asked for, whose publishes end with Close, and a walk to another server, which publishes its NDEATH first. Called from a callback that such a goroutine runs (OnState during a walk, Metrics.OnPublish during a walk or a rebirth), Close does not wait for that one, which ends after the callback. A callback the transport is running when Close is called (OnNodeCmd, OnDeviceCmd) may finish after Close has returned.
+Close returns once the work of the node on the goroutines it started has ended: a rebirth an NCMD asked for, whose publishes end with Close, and a walk to another server, which publishes its NDEATH first. It does not wait for the application's code those goroutines run (Metrics.OnPublish, OnState, Metrics.OnConnect, a RetryPolicy, the Logger, a BdSeqStore call): a goroutine in such a call when Close is ready to return is left running and counted, and once the call returns it changes nothing of the closed node and ends (since v0.11.0; before, Close waited for it). So Close called from such a callback, directly or through another goroutine, does not wait for itself. When ctx ends before the node's own work, Close stops waiting and returns an error that matches ctx's. A callback the transport is running when Close is called (OnNodeCmd, OnDeviceCmd) may finish after Close has returned.
 
 Close is safe to call more than once and from several goroutines: the first call closes the node, the others return nil at once.
 

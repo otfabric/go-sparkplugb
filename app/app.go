@@ -448,7 +448,7 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 		defer w.End()
 		err = a.transport.Disconnect(ctx)
 	}()
-	a.notify() // once the connection has ended, as in abortConnect
+	routine.App(ctx, a.notify) // once the connection has ended, as in abortConnect
 	return err
 }
 
@@ -464,12 +464,18 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 // error (with PahoTransport, mqtt.ErrConnectionLost). Close does not wait
 // for the command.
 //
-// Close returns once the goroutines the application started have ended:
-// the rebirth requests on their way, which end with Close, and the timers
-// of the application, which it stops. A callback the transport is running
-// when Close is called (OnNodeData, say) may finish after Close has
-// returned. A message the transport delivers after Close, or after
-// Disconnect, is dropped: it changes nothing and reaches no callback.
+// Close returns once the work of the application on the goroutines it started
+// has ended: the rebirth requests on their way, which end with Close, and
+// the timers of the application, which it stops. It does not wait for the
+// application's code those goroutines run (OnNodeEvent, the Logger): a
+// goroutine in such a call when Close is ready to return is left running
+// and counted, and once the call returns it sends nothing and ends (since
+// v0.11.0; before, Close waited for it). When ctx ends before the application's
+// own work, Close stops waiting and returns an error that matches ctx's. A
+// callback the transport is running when Close is called (OnNodeData, say)
+// may finish after Close has returned. A message the transport delivers
+// after Close, or after Disconnect, is dropped: it changes nothing and
+// reaches no callback.
 //
 // Close is safe to call more than once and from several goroutines: the
 // first call closes the application, the others return nil at once.
@@ -496,7 +502,13 @@ func (a *Application) Close(ctx context.Context) error {
 	a.stopSessionTimers() // also those armed after the connection was lost
 	a.unlock()
 	a.notify()
-	a.owned.Wait()
+	abandoned, werr := a.owned.Wait(ctx)
+	if abandoned > 0 {
+		a.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
+	}
+	if err == nil && werr != nil {
+		err = fmt.Errorf("sparkplugb: close: %w", werr)
+	}
 	return err
 }
 
@@ -1067,9 +1079,9 @@ func (a *Application) armSweep() {
 }
 
 // sweepHeld is the sweep armSweep schedules.
-func (a *Application) sweepHeld() {
+func (a *Application) sweepHeld(r *routine.Run) {
 	a.mu.Lock()
-	defer a.unlock()
+	defer a.unlockIn(r)
 	a.lastSweep = time.Time{}
 	a.sweep(time.Now()) // with sweepTimer set, setHeld does not arm another
 	a.sweepTimer = nil
@@ -1143,10 +1155,10 @@ func (a *Application) expectSession(t topic.Topic) {
 	if a.sessionTimers == nil {
 		a.sessionTimers = make(map[string]*routine.Timer)
 	}
-	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func() {
-		defer a.deliverEvents()
+	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func(r *routine.Run) {
+		defer r.App(a.deliverEvents)
 		a.mu.Lock()
-		defer a.unlock()
+		defer a.unlockIn(r)
 		if _, pending := a.sessionTimers[key]; !pending {
 			return
 		}
@@ -1660,6 +1672,16 @@ func (a *Application) unlock() {
 	logs.Write(a.cfg.Logger)
 }
 
+// unlockIn is unlock on run r of the owned group: the entries are written
+// as the application's code of r (routine), which Close does not wait for.
+func (a *Application) unlockIn(r *routine.Run) {
+	logs := a.logs.Take()
+	a.mu.Unlock()
+	if len(logs) > 0 {
+		r.App(func() { logs.Write(a.cfg.Logger) })
+	}
+}
+
 // logWarn logs a warning. Called with none of the runtime's locks held; with
 // a.mu held, a.logs.Warnf keeps it for unlock.
 func (a *Application) logWarn(format string, args ...any) {
@@ -1791,12 +1813,12 @@ func (a *Application) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, re
 	a.rebirthAsked[key] = time.Now()
 	a.rebirthsInFlight++
 	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
-	a.owned.Go(func() {
-		defer a.deliverEvents()
+	a.owned.Go(func(r *routine.Run) {
+		defer r.App(a.deliverEvents)
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--
-			a.unlock()
+			a.unlockIn(r)
 		}()
 		ctx, cancel := context.WithTimeout(a.life, 5*time.Second)
 		defer cancel()

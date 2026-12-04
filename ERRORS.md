@@ -10,7 +10,7 @@ distinct values.
 | Error | Returned when |
 |---|---|
 | `ErrDecisionEnded` | Not returned by a call: the `Err` of an `edge.CommandReport` (`CommandDecisionEnded`) or a `sparkplugb.NodeEvent` (`EventNodeDecisionEnded`) whose decision allowed after `Close` or the end of the connection it was asked on. It has refused |
-| `ErrCallbackExited` | Not returned by a call: wrapped by the `Err` of a report whose decision or handler called `runtime.Goexit` (`CommandDecisionFailed`, `CommandHandlerFailed`, `EventNodeDecisionFailed`). The runtime ended that connection |
+| `ErrCallbackExited` | Wrapped by the `Err` of a report whose decision or handler called `runtime.Goexit` (`CommandDecisionFailed`, `CommandHandlerFailed`, `EventNodeDecisionFailed`); the runtime ended that connection. Also wrapped by the error of the edge node's `Connect` when its `BdSeqStore` called it (since v0.11.0) |
 | `ErrIdentityRequired` | `PublisherIdentity.Require`, when the publisher's identity is unresolved, failed (the error also wraps the resolver's `Err`), or resolved with a `Trust` the caller does not accept. A decision returns it to refuse a command or an edge node: it is then the `Err` of the `CommandRefused` or `EventNodeRefused` report (since v0.10.0) |
 
 The error a decision returns is its own: it is the `Err` of the report, and
@@ -24,6 +24,8 @@ goes nowhere else; Sparkplug sends no refusal.
 | `ErrNotConnected` | `PublishBirth` or `Rebirth` is called when the node is not online |
 | `ErrNoBirth` | Node data or a device birth, data or death comes before the node's birth; `Rebirth` before the program's `PublishBirth` on the current connection |
 | `ErrAlreadyConnected` | `Connect` while the node is connecting or connected; `Disconnect` first |
+| `ErrBdSeqUncertain` | `Connect`, when a call of the `BdSeqStore` did not return within its `ctx` or before `Close` (since v0.11.0): whether the `bdSeq` was stored is not known, and nothing was sent. The next `Connect` waits, within its own `ctx`, for that call to end and returns `ErrBdSeqUncertain` while it is still running; once it has ended, `Connect` loads the store again. After `Close`, `Connect` returns `ErrClosed` |
+| `ErrBdSeqChanged` | Returned by a `ConditionalBdSeqStore` whose stored value is no longer the one loaded; `Connect` fails with it and the next `Connect` loads again (since v0.11.0) |
 | `ErrDuplicateID` | `PublishBirth` or `PublishDeviceBirth` uses an alias twice, or one of another part of the edge node |
 | `payload.ErrUnknownTemplate` | A template instance in `PublishBirth`, `PublishDeviceBirth`, `PublishNodeData` or `PublishDeviceData` refers to a definition that the NBIRTH does not have |
 | `payload.ErrInvalidTemplate` | A template in one of those breaks another rule of Sparkplug for templates, for one a definition outside the NBIRTH ([payload](#payload)) |
@@ -95,6 +97,10 @@ The module `github.com/otfabric/go-sparkplugb/mqtt5` has its own
 
 `New` of `edge`, `host` and `app` returns an unexported error for missing
 required configuration. `edge.Node.Connect` returns an unexported error, naming
-it, when the `BdSeqStore` does not return normally. `mqtt.PahoTransport` returns unexported errors for
+it, when the `BdSeqStore` does not return normally; one that ended its goroutine
+with `runtime.Goexit` matches `sparkplugb.ErrCallbackExited` (since v0.11.0).
+`Close` of `edge`, `host` and `app` returns an error that wraps its `ctx`'s
+when that ended before the goroutines of the runtime's own work had (since
+v0.11.0). `mqtt.PahoTransport` returns unexported errors for
 timeouts and for an operation without a connection (`sparkplugb: connect timeout`,
 `publish timeout`, `subscribe timeout`, `not connected`).

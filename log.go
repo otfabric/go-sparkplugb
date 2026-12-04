@@ -18,7 +18,7 @@ import (
 // what failed and is retried; Error, what fails a call or stops work.
 //
 // A Logger is called from many goroutines, and must not block. The runtimes
-// call it with none of their locks held (since v0.10.2), so it may call
+// call it with none of their locks held (since v0.11.0), so it may call
 // them; an entry made while a runtime holds a lock is written once it has
 // released it.
 type Logger interface {

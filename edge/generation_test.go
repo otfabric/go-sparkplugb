@@ -389,14 +389,14 @@ func TestGenerationStaleCallbacks(t *testing.T) {
 		}},
 		{"rebirth worker", func(_ *testing.T, _ *fake.Transport, n *Node) {
 			n.startRebirth(1)
-			n.owned.Wait()
+			n.owned.Wait(context.Background())
 		}},
 		{"rebirth", func(t *testing.T, _ *fake.Transport, n *Node) {
 			if err := n.rebirth(context.Background(), 1); !errors.Is(err, errConnectionEnded) {
 				t.Errorf("rebirth of connection 1: %v", err)
 			}
 		}},
-		{"abandoned Connect", func(_ *testing.T, _ *fake.Transport, n *Node) { n.abandonConnect(1) }},
+		{"abandoned Connect", func(_ *testing.T, _ *fake.Transport, n *Node) { n.abandonConnect(context.Background(), 1) }},
 		// The handling of a message that passed the handler's check of its
 		// connection just before the next connection started.
 		{"STATE handling", func(_ *testing.T, _ *fake.Transport, n *Node) { n.handleState(1, hostState(false, 99), nil) }},

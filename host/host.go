@@ -498,7 +498,7 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 		a.stateMu.Unlock()
 		err = a.transport.Disconnect(ctx)
 	}()
-	a.notify() // once the connection has ended, as in abortConnect
+	routine.App(ctx, a.notify) // once the connection has ended, as in abortConnect
 	return err
 }
 
@@ -514,12 +514,18 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 // error (with PahoTransport, mqtt.ErrConnectionLost). Close does not wait
 // for the command.
 //
-// Close returns once the goroutines the host started have ended: the
-// rebirth requests on their way, which end with Close, and the timers of
-// the host, which it stops. A callback the transport is running when Close
-// is called (OnNodeData, say) may finish after Close has returned. A message
-// the transport delivers after Close, or after Disconnect, is dropped: it
-// changes nothing and reaches no callback.
+// Close returns once the work of the host on the goroutines it started
+// has ended: the rebirth requests on their way, which end with Close, and
+// the timers of the host, which it stops. It does not wait for the
+// application's code those goroutines run (OnNodeEvent, the Logger): a
+// goroutine in such a call when Close is ready to return is left running
+// and counted, and once the call returns it sends nothing and ends (since
+// v0.11.0; before, Close waited for it). When ctx ends before the host's
+// own work, Close stops waiting and returns an error that matches ctx's. A
+// callback the transport is running when Close is called (OnNodeData, say)
+// may finish after Close has returned. A message the transport delivers
+// after Close, or after Disconnect, is dropped: it changes nothing and
+// reaches no callback.
 //
 // Close is safe to call more than once and from several goroutines: the
 // first call closes the host, the others return nil at once.
@@ -546,7 +552,13 @@ func (a *App) Close(ctx context.Context) error {
 	a.stopTimers() // also those armed after the connection was lost
 	a.unlock()
 	a.notify()
-	a.owned.Wait()
+	abandoned, werr := a.owned.Wait(ctx)
+	if abandoned > 0 {
+		a.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
+	}
+	if err == nil && werr != nil {
+		err = fmt.Errorf("sparkplugb: close: %w", werr)
+	}
 	return err
 }
 
@@ -1124,9 +1136,9 @@ func (a *App) armSweep() {
 }
 
 // sweepHeld is the sweep armSweep schedules.
-func (a *App) sweepHeld() {
+func (a *App) sweepHeld(r *routine.Run) {
 	a.mu.Lock()
-	defer a.unlock()
+	defer a.unlockIn(r)
 	a.lastSweep = time.Time{}
 	a.sweep(time.Now()) // with sweepTimer set, setHeld does not arm another
 	a.sweepTimer = nil
@@ -1200,10 +1212,10 @@ func (a *App) expectSession(t topic.Topic) {
 	if a.sessionTimers == nil {
 		a.sessionTimers = make(map[string]*routine.Timer)
 	}
-	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func() {
-		defer a.deliverEvents()
+	a.sessionTimers[key] = a.owned.AfterFunc(a.sessionWait, func(r *routine.Run) {
+		defer r.App(a.deliverEvents)
 		a.mu.Lock()
-		defer a.unlock()
+		defer a.unlockIn(r)
 		if _, pending := a.sessionTimers[key]; !pending {
 			return
 		}
@@ -1716,18 +1728,18 @@ func (a *App) validateSeq(ns *EdgeNodeState, seq uint64, t topic.Topic) bool {
 			if _, pending := a.reorderTimers[key]; !pending && !a.closed {
 				a.logs.Warnf("seq gap on %s: got %d, expected %d — waiting %v for reorder",
 					logNode(t), seq, expected, a.cfg.ReorderTimeout)
-				a.reorderTimers[key] = a.owned.AfterFunc(a.cfg.ReorderTimeout, func() {
-					defer a.deliverEvents()
+				a.reorderTimers[key] = a.owned.AfterFunc(a.cfg.ReorderTimeout, func(r *routine.Run) {
+					defer r.App(a.deliverEvents)
 					a.mu.Lock()
 					_, stillPending := a.reorderTimers[key]
 					delete(a.reorderTimers, key)
-					a.unlock()
+					a.unlockIn(r)
 					if !stillPending {
 						return
 					}
 					a.mu.Lock()
 					a.askRebirth(t, sparkplugb.RebirthReorderTimeout, "reorder timeout")
-					a.unlock()
+					a.unlockIn(r)
 				})
 			}
 		} else {
@@ -1752,6 +1764,16 @@ func (a *App) unlock() {
 	logs := a.logs.Take()
 	a.mu.Unlock()
 	logs.Write(a.cfg.Logger)
+}
+
+// unlockIn is unlock on run r of the owned group: the entries are written
+// as the application's code of r (routine), which Close does not wait for.
+func (a *App) unlockIn(r *routine.Run) {
+	logs := a.logs.Take()
+	a.mu.Unlock()
+	if len(logs) > 0 {
+		r.App(func() { logs.Write(a.cfg.Logger) })
+	}
 }
 
 // logWarn logs a warning. Called with none of the runtime's locks held; with
@@ -1885,12 +1907,12 @@ func (a *App) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, reason str
 	a.rebirthAsked[key] = time.Now()
 	a.rebirthsInFlight++
 	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
-	a.owned.Go(func() {
-		defer a.deliverEvents()
+	a.owned.Go(func(r *routine.Run) {
+		defer r.App(a.deliverEvents)
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--
-			a.unlock()
+			a.unlockIn(r)
 		}()
 		ctx, cancel := context.WithTimeout(a.life, 5*time.Second)
 		defer cancel()
