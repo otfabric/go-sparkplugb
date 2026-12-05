@@ -105,17 +105,14 @@ func TestCloseBoundsItsCallbacks(t *testing.T) {
 	}
 }
 
-// TestNoCallbackOnTransportAfterClose (C7, C11): an NBIRTH the transport is
-// handling when Close is called, and that reaches its decision once Close
-// has returned, is refused without asking AuthorizeNode, and its fact is
-// dropped and counted, not delivered to OnNodeEvent on the transport's
-// goroutine, which returns. Before v0.12.0 AuthorizeNode was asked after
-// Close, and OnNodeEvent called on the transport's goroutine.
+// TestNoCallbackOnTransportAfterClose (C7, C11): an NBIRTH whose decision
+// is under way when Close is called (its resolver blocks) is not applied,
+// and AuthorizeNode is not asked once the resolver returns after Close; no
+// callback runs on the transport's goroutine, which returned at once, and no
+// goroutine of the host is left once the resolver returned.
 func TestNoCallbackOnTransportAfterClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		resolving, resolved := make(chan struct{}), make(chan struct{})
-		called, hold := make(chan struct{}), make(chan struct{})
-		defer close(hold)
 		tr := &fake.Transport{Resolve: func(string) sparkplugb.PublisherIdentity {
 			close(resolving)
 			<-resolved
@@ -125,13 +122,6 @@ func TestNoCallbackOnTransportAfterClose(t *testing.T) {
 		cfg := testConfig()
 		cfg.AuthorizeNode = func(context.Context, sparkplugb.NodeRequest) error { asked.Add(1); return nil }
 		cfg.OnNodeBirth = func(string, string, []*pb.Payload_Metric) { t.Error("OnNodeBirth called after Close") }
-		var once atomic.Bool
-		cfg.OnNodeEvent = func(sparkplugb.NodeEvent) {
-			if once.CompareAndSwap(false, true) {
-				close(called)
-			}
-			<-hold // the goroutine that calls it is held until the test ends
-		}
 		a, err := New(tr, cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -142,28 +132,19 @@ func TestNoCallbackOnTransportAfterClose(t *testing.T) {
 		}
 		birth, _ := payload.Encode(payload.NewPayload(0, payload.BdSeqMetric(1)))
 		nbirth := topic.Topic{GroupID: "g1", Type: topic.NBIRTH, EdgeNodeID: "n1"}.String()
-		delivered := make(chan struct{})
-		go func() {
-			defer close(delivered)
-			tr.Deliver(tr.Conn(), nbirth, birth)
-		}()
-		<-resolving // the transport's goroutine is in the message, past its checks
+		tr.Deliver(tr.Conn(), nbirth, birth) // returns: the decision is not the transport's
+		<-resolving
 		if err := a.Close(ctx); err != nil {
 			t.Fatal(err)
 		}
 		close(resolved)
-		select {
-		case <-delivered:
-		case <-called:
-			t.Fatal("OnNodeEvent called on the transport's goroutine after Close")
-		}
+		synctest.Wait()
 		if n := asked.Load(); n != 0 {
 			t.Errorf("AuthorizeNode asked %d times after Close", n)
 		}
-		if a.NodeEventsDropped() != 1 || a.GetNode("g1", "n1") != nil {
-			t.Errorf("%d facts dropped, node %v; want the refusal's fact dropped and no node", a.NodeEventsDropped(), a.GetNode("g1", "n1"))
+		if a.GetNode("g1", "n1") != nil {
+			t.Errorf("node %v applied after Close", a.GetNode("g1", "n1"))
 		}
-		synctest.Wait()
 		if l := a.owned.Len(); l != 0 {
 			t.Errorf("%d goroutines of the host left", l)
 		}

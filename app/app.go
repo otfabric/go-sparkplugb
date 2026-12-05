@@ -224,6 +224,16 @@ type Application struct {
 	ended context.Context
 	end   context.CancelFunc
 
+	// msgMu is held to apply a message, by the transport's goroutine or a
+	// lane, one at a time; laneMu guards lanes, the messages that wait for a
+	// decision of the application (admission.go), and laneBytes, their
+	// payload bytes. Taken in that order, before mu.
+	msgMu     sync.Mutex
+	laneMu    sync.Mutex
+	lanes     map[string]*lane
+	laneBytes int
+	laneIdle  sync.Cond // on laneMu, once set (waitLanes): broadcast when the last lane ends
+
 	// gen numbers the connections; connCtx ends with the connection of gen
 	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
 	// The goroutines, callbacks and cleanups of a connection act only while
@@ -775,24 +785,16 @@ func (a *Application) notify() {
 	})
 }
 
-func (a *Application) handleMessage(gen uint64, topicStr string, data []byte, resolve mqtt.ResolveFunc) {
-	t, err := topic.Parse(topicStr)
-	if err != nil {
-		a.event(sparkplugb.NodeEvent{Kind: sparkplugb.EventMalformed, Err: err})
-		return
-	}
-	if !a.nopMetrics {
-		a.observe("Metrics.OnMessage", func() { a.cfg.Metrics.OnMessage(t.Type.String()) })
-	}
-	if a.cfg.AuthorizeNode != nil && !a.admits(gen, t, data, resolve) {
-		return
-	}
-
+// apply applies the message t, admitted: with birthChecks, the
+// SessionChecks of the session an NBIRTH starts. Called with msgMu held, by
+// the transport's goroutine or a lane (admission.go); it runs none of the
+// application's code.
+func (a *Application) apply(t topic.Topic, data []byte, birthChecks sparkplugb.SessionChecks) {
 	switch t.Type {
 	case topic.STATE:
 		return
 	case topic.NBIRTH:
-		a.handleNBIRTH(t, data)
+		a.handleNBIRTH(t, data, birthChecks)
 		a.drain(t)
 	case topic.NDEATH:
 		a.handleNDEATH(t, data)
@@ -839,6 +841,10 @@ type session struct {
 	birthTS uint64    // payload timestamp of the NBIRTH
 	bornAt  time.Time // when the NBIRTH arrived
 	applied []heldMsg // the last messages applied to this session
+	// checks are the SessionChecks of the session: Config.SessionChecksFor's
+	// answer when its NBIRTH was admitted, or Config.SessionChecks (since
+	// v0.13.0; before, SessionChecksFor was asked for every message).
+	checks sparkplugb.SessionChecks
 }
 
 // maxApplied is how many applied messages a session keeps, for the next
@@ -884,8 +890,7 @@ func (a *Application) hold(t topic.Topic, data []byte) bool {
 	if err != nil {
 		return false // the handler reports it
 	}
-	checks := a.sessionChecks(t)
-	held, dropped, trimmed := a.holdLocked(t, data, p.GetSeq(), p.GetTimestamp(), checks)
+	held, dropped, trimmed := a.holdLocked(t, data, p.GetSeq(), p.GetTimestamp())
 	if dropped {
 		a.sessionDropped([]topic.Topic{t})
 	}
@@ -896,10 +901,14 @@ func (a *Application) hold(t topic.Topic, data []byte) bool {
 // holdLocked is hold once the message is decoded. It reports whether the
 // message is held or dropped, and whether it was dropped as of a session that
 // has ended, and returns the held messages it dropped to make room for it.
-func (a *Application) holdLocked(t topic.Topic, data []byte, seq, ts uint64, checks sparkplugb.SessionChecks) (held, dropped bool, trimmed []topic.Topic) {
+func (a *Application) holdLocked(t topic.Topic, data []byte, seq, ts uint64) (held, dropped bool, trimmed []topic.Topic) {
 	key := nodeKey(t.GroupID, t.EdgeNodeID)
 	a.mu.Lock()
 	defer a.unlock()
+	checks := a.cfg.SessionChecks
+	if s := a.sessions[key]; s != nil {
+		checks = s.checks
+	}
 	now := time.Now()
 	a.sweep(now)
 	ns := a.nodes[key]
@@ -944,9 +953,12 @@ func isData(mt topic.MessageType) bool {
 	return mt == topic.NDATA || mt == topic.DDATA
 }
 
-// sessionChecks returns the SessionChecks for the edge node of t. Called with
-// none of the runtime's locks held.
-func (a *Application) sessionChecks(t topic.Topic) sparkplugb.SessionChecks {
+// askSessionChecks returns the SessionChecks for the session that the NBIRTH
+// t starts: Config.SessionChecksFor's answer, asked within the
+// DecisionTimeout, or Config.SessionChecks. Called by a lane (admission.go)
+// with none of the runtime's locks held, never on the transport's
+// goroutine.
+func (a *Application) askSessionChecks(t topic.Topic) sparkplugb.SessionChecks {
 	checks := a.cfg.SessionChecks
 	if f := a.cfg.SessionChecksFor; f != nil {
 		var c sparkplugb.SessionChecks
@@ -1355,7 +1367,7 @@ func setOffline(ns *EdgeNodeState) {
 	}
 }
 
-func (a *Application) handleNBIRTH(t topic.Topic, data []byte) {
+func (a *Application) handleNBIRTH(t topic.Topic, data []byte, checks sparkplugb.SessionChecks) {
 	p, err := payload.Decode(data)
 	if err != nil {
 		a.logWarn("decode NBIRTH from %s: %v", logNode(t), err)
@@ -1372,7 +1384,7 @@ func (a *Application) handleNBIRTH(t topic.Topic, data []byte) {
 		a.eventErr(sparkplugb.EventInvalidTemplate, t, err)
 	}
 
-	birthMs := a.sessionChecks(t)&sparkplugb.CheckBirthMillisecond != 0
+	birthMs := checks&sparkplugb.CheckBirthMillisecond != 0
 
 	a.mu.Lock()
 	if late, died := a.lateBirth(t, p); late {
@@ -1435,7 +1447,7 @@ func (a *Application) handleNBIRTH(t topic.Topic, data []byte) {
 		}
 		trimmed = a.rehold(key, ours)
 	}
-	a.sessions[key] = &session{birthTS: birthTS, bornAt: time.Now()}
+	a.sessions[key] = &session{birthTS: birthTS, bornAt: time.Now(), checks: checks}
 	a.answeredRebirth(t)
 	if timer, ok := a.sessionTimers[key]; ok {
 		timer.Stop()

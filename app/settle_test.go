@@ -43,8 +43,12 @@ func closeConnected() {
 	made.runtimes = nil
 }
 
-// settle waits until the delivery worker of a has delivered what is queued.
-func (a *Application) settle() { a.worker.WaitIdle() }
+// settle waits until the lanes of a have applied their messages
+// (admission.go) and its delivery worker has delivered what is queued.
+func (a *Application) settle() {
+	a.waitLanes()
+	a.worker.WaitIdle()
+}
 
 func (m *mockTransport) AddSettle(f func()) {
 	m.mu.Lock()

@@ -25,6 +25,28 @@ const DefaultDecisionTimeout = 2 * time.Second
 // with ErrDecisionBusy, so the transport's goroutine is never held by them.
 const MaxAbandonedDecisions = 4
 
+// MaxDecisionLanes is how many edge nodes may have messages waiting for a
+// decision of the application at once in a host or app runtime (since
+// v0.13.0). A message that needs a decision (AuthorizeNode for an NBIRTH or
+// a message of an edge node the runtime does not track, SessionChecksFor for
+// an NBIRTH) waits in the lane of its edge node, off the transport's
+// goroutine, with the messages of that edge node after it; the transport's
+// goroutine goes on with the messages of the other edge nodes. While this
+// many edge nodes have a lane, a message of another one that needs
+// AuthorizeNode is refused unasked (ErrDecisionBusy), and an NBIRTH that
+// needs only SessionChecksFor is applied with the default SessionChecks.
+const MaxDecisionLanes = 16
+
+// MaxQueuedForDecision is how many messages the lane of one edge node holds
+// (see MaxDecisionLanes); MaxQueuedForDecisionBytes how many bytes of
+// payload all the lanes of a runtime hold, and the queue of the edge node's
+// commands that wait for AuthorizeCommand. A message beyond either is
+// refused unasked (ErrDecisionBusy) (since v0.13.0).
+const (
+	MaxQueuedForDecision      = 64
+	MaxQueuedForDecisionBytes = 4 << 20
+)
+
 // MaxQueuedNotifications is how many notifications a runtime's delivery
 // worker holds: calls of the callbacks of the messages it received
 // (OnNodeData, OnNodeCmd, Metrics.OnMessage, say) that wait for the

@@ -43,7 +43,7 @@ func (a *Application) makeHandler(gen uint64) mqtt.IdentityHandler {
 			return
 		}
 		callback.Exits(func() {
-			a.handleMessage(gen, topicStr, data, resolve)
+			a.receive(gen, topicStr, data, resolve)
 			a.kickEvents()
 		}, func() { a.callbackExited(gen) })
 	}
@@ -172,22 +172,35 @@ func (a *Application) admits(gen uint64, t topic.Topic, data []byte, resolve mqt
 			a.refused(t, tracked, e)
 		}
 	}()
-	req.Publisher = ident.Resolve(a.cfg.Logger, resolve)
-	e.Publisher = req.Publisher
 	stage = "Config.AuthorizeNode"
 	var decided error
 	var fail *callback.Failure
-	// On a goroutine of its own, within the DecisionTimeout: the transport's
-	// goroutine waits for it that long at most (policy 1.8).
+	// On a goroutine of its own, within the DecisionTimeout, from the lane
+	// of the edge node (admission.go), never the transport's goroutine. The
+	// transport's resolver (mqtt.ResolveFunc) is part of the decision: it
+	// runs within the same deadline and budget (since v0.13.0).
+	resolving := true // read only once f has returned or exited
 	derr := a.decider.Decide(ctx, a.decisionTimeout, func(dctx context.Context) {
+		req.Publisher = ident.Resolve(a.cfg.Logger, resolve)
+		resolving = false
+		if dctx.Err() != nil { // the deadline or the connection ended meanwhile
+			return
+		}
 		fail = callback.Try("Config.AuthorizeNode", func() { decided = a.cfg.AuthorizeNode(dctx, req) })
 	})
+	if derr == nil { // f has returned: what it set is ours to read
+		e.Publisher = req.Publisher
+	}
 	returned = true
 	switch {
 	case errors.Is(derr, deliver.ErrBusy):
 		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, sparkplugb.ErrDecisionBusy
 	case errors.Is(derr, deliver.ErrExited):
-		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fmt.Errorf("sparkplugb: Config.AuthorizeNode: %w", sparkplugb.ErrCallbackExited)
+		stage := "Config.AuthorizeNode"
+		if resolving {
+			stage = "mqtt.ResolveFunc"
+		}
+		e.Kind, e.Err = sparkplugb.EventNodeDecisionFailed, fmt.Errorf("sparkplugb: %s: %w", stage, sparkplugb.ErrCallbackExited)
 	case derr != nil:
 		e.Kind, e.Err = sparkplugb.EventNodeDecisionEnded, fmt.Errorf("%w: %w", sparkplugb.ErrDecisionEnded, derr)
 	case fail != nil:
