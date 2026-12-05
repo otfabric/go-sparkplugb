@@ -33,6 +33,7 @@ Consumers: sparkplugbctl (v0.12.1) and sparkplugb-interop (`own/go-sparkplugb`) 
 ### Documentation
 
 - docs/upgrading.md: "To v0.15.0".
+- The doc comment of `edge.Config.PrimaryHostID` and LIMITATIONS.md (Connection lifecycle): the edge node relies on the primary host's STATE being retained.
 - API.md (Lifecycle, decisions, `RetryPolicy.ShouldRetry`), ARCHITECTURE.md (connection generations, goroutines), OBSERVABILITY.md, ERRORS.md (`ErrInvalidConfig`, the edge walk's errors), SECURITY.md (resource limits), README.md (`RetryPolicy`), the doc comments of `DeliveryStats`, `Close` and `Config.DecisionTimeout` of the three runtimes and of `edge.Config.RetryPolicy`.
 - TESTING.md: the C1, C4, C5, C6, C10 and C11 rows; the lifecycle matrix has a `mqtt5.Transport` column.
 

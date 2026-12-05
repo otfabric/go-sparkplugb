@@ -276,6 +276,12 @@ type Config struct {
 	BrokerURL  string
 	ClientID   string
 
+	// PrimaryHostID, if set, is the Host ID whose STATE the node waits for:
+	// after each connect it stays WaitingForPrimaryHost until that host's
+	// online STATE arrives, which Sparkplug B 3.0 requires the host to
+	// publish retained, so the broker delivers it when the node subscribes.
+	// With a host that publishes STATE non-retained, a STATE sent before the
+	// node subscribes is not seen, and the node waits for the next one.
 	PrimaryHostID string
 	ServerURLs    []string
 
