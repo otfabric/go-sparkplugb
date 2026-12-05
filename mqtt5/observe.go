@@ -27,11 +27,27 @@ type Stats struct {
 	// receive: MaxQueuedObservations or MaxQueuedObservationBytes were
 	// reached, or their connection ended before their turn.
 	ObservationsDropped uint64
+	// TLSCallbacksAbandoned counts the TLSConfig callbacks that did not
+	// return within their Connect: their handshake failed, and they went on
+	// unwaited for. TLSCallbacksRunning are those of them still running.
+	// TLSCallbacksNotCalled counts the callbacks not called, their
+	// handshake failed, while MaxAbandonedTLSCallbacks ran (since
+	// mqtt5/v0.3.0).
+	TLSCallbacksAbandoned uint64
+	TLSCallbacksRunning   int
+	TLSCallbacksNotCalled uint64
 }
 
 // Stats returns the counters of t. It is safe to call at any time.
 func (t *Transport) Stats() Stats {
-	return Stats{ObservationsDropped: t.dropped.Load()}
+	t.tlsb.mu.Lock()
+	defer t.tlsb.mu.Unlock()
+	return Stats{
+		ObservationsDropped:   t.dropped.Load(),
+		TLSCallbacksAbandoned: t.tlsb.abandoned,
+		TLSCallbacksRunning:   t.tlsb.running,
+		TLSCallbacksNotCalled: t.tlsb.notCalled,
+	}
 }
 
 // observer is the queue of the messages of one connection that wait for

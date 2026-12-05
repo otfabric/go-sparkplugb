@@ -9,7 +9,7 @@ releases are in [../RELEASE.md](../RELEASE.md).
 **Date:** 2026-12-05
 **Previous release:** mqtt5/v0.2.0
 
-No application code runs on the goroutine that delivers a connection's messages to the runtime's handlers: `OnMessage`, `ResolveIdentity` and the `Logger` run elsewhere, and the messages waiting for `OnMessage` are bounded by count and by bytes, the rest counted. The module still requires go-sparkplugb v0.10.0; use it with go-sparkplugb v0.13.0 or later, whose runtimes call the resolver within their decisions.
+No application code runs on the goroutine that delivers a connection's messages to the runtime's handlers: `OnMessage`, `ResolveIdentity` and the `Logger` run elsewhere, and the messages waiting for `OnMessage` are bounded by count and by bytes, the rest counted. The callbacks of `TLSConfig` are waited for within the Connect, with a bound on those that do not return. The module requires go-sparkplugb v0.13.0, whose runtimes call the resolver within their decisions.
 
 ### Breaking
 
@@ -23,14 +23,23 @@ No application code runs on the goroutine that delivers a connection's messages 
 - `MaxQueuedObservations` (1024), `MaxQueuedObservationBytes` (16 MiB).
 - `Stats` and `Transport.Stats`: `ObservationsDropped`.
 
+### Fixed
+
+- **`TLSConfig`'s `VerifyPeerCertificate`, `VerifyConnection`, `GetClientCertificate` and `EncryptedClientHelloRejectionVerify` are waited for within the Connect.** They run on a goroutine of their own, on copies of what the handshake gives them, within the Connect's `ctx` and `ConnectTimeout`. One that has not returned by then fails the handshake and goes on unwaited for; at most `MaxAbandonedTLSCallbacks` (4, new) run so, after which the next fails at once, not called. `Stats` counts them: `TLSCallbacksAbandoned`, `TLSCallbacksRunning`, `TLSCallbacksNotCalled` (new). A panic or a `runtime.Goexit` in one fails the handshake (`sparkplugb.ErrCallbackExited` for the latter). Before, they ran on the goroutine that called `Connect`, an edge node's walk to another server included, which waited for them without bound, and with it the transport's next Connect and the edge node's next connection and `Close`.
+
+### Changed
+
+- Requires go-sparkplugb v0.13.0 (was v0.10.0).
+
 ### Documentation
 
-- README.md, ERRORS.md (`sparkplugb.ErrCallbackExited`), the doc comments of `OnMessage`, `ResolveIdentity`, `Logger` and `SubscribeIdentity`.
+- README.md, ERRORS.md (`sparkplugb.ErrCallbackExited`), the doc comments of `OnMessage`, `ResolveIdentity`, `Logger`, `SubscribeIdentity` and `TLSConfig`.
 
 ### Tests
 
 - `TestHandlersDoNotWaitForTheObserver`: an `OnMessage` and a `ResolveIdentity` that block hold no handler; it fails on mqtt5/v0.2.0.
 - `TestResolveFuncOffTheHandler`, `TestResolveFuncGoexit`, `TestObserverGoexit` (replaces `TestGoexitEndsTheConnection`), `TestObservationsBoundedByCount`, `TestObservationsBoundedBySize`, `TestObservationsEndWithTheConnection`.
+- `TestConnectWithHungTLSCallback` and `TestWalkWithHungTLSCallback` (an edge node's walk whose TLS callback does not return; its Disconnect, Connect and Close go on): they fail on mqtt5/v0.2.0. `TestTLSCallbackBudget`, `TestTLSCallbackFails`, `TestConnectWithTLSCallbacks`.
 
 ---
 

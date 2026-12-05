@@ -57,7 +57,8 @@ publishes the will, the NDEATH, after the one the node published
 (`DisconnectWithWill`). Host applications and applications send 0x00.
 
 Brokers: `tcp://` and `mqtt://` (TCP), `ssl://`, `tls://` and `mqtts://`
-(TLS, `TLSConfig`). Not supported: WebSocket brokers, a session that outlives
+(TLS, `TLSConfig`, whose client-side callbacks are waited for within the
+Connect and `MaxAbandonedTLSCallbacks`, since mqtt5/v0.3.0). Not supported: WebSocket brokers, a session that outlives
 the connection, enhanced authentication,
 outbound topic aliases ([LIMITATIONS.md](../LIMITATIONS.md#mqtt-5)).
 

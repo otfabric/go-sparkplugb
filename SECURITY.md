@@ -174,8 +174,10 @@ For both:
   otherwise. Without one, an `ssl://` URL uses Go's defaults.
 - `mqtt5.Transport` dials TLS itself for `ssl://`, `tls://` and `mqtts://`,
   with a copy of `TLSConfig` (Go's defaults without one) whose `ServerName` is
-  the broker's host when unset. It never sets `InsecureSkipVerify` and logs
-  neither the password nor the User Properties.
+  the broker's host when unset. Its client-side callbacks are waited for
+  within the Connect, as `PahoTransport`'s are (since mqtt5/v0.3.0). It never
+  sets `InsecureSkipVerify` and logs neither the password nor the User
+  Properties.
 
 ## Resource limits
 
@@ -195,6 +197,7 @@ For both:
 | Decisions and resolvers past their deadline | `Config.DecisionTimeout` (2 s); `sparkplugb.MaxAbandonedDecisions` (4) over all connections | `DecisionTimeout` |
 | Wait for a transport call another goroutine made (`edge`, `host`; since v0.13.0) | `sparkplugb.MaxTransportWait` (10 s), within the caller's `ctx` | none |
 | `TLSConfig` callbacks (`PahoTransport`; since v0.13.0) | `ConnectTimeout`; `mqtt.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
+| `TLSConfig` callbacks (`mqtt5.Transport`; since mqtt5/v0.3.0) | the Connect's `ctx` and `ConnectTimeout`; `mqtt5.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
 | Messages waiting for `OnMessage` (`mqtt5.Transport`; since mqtt5/v0.3.0) | `mqtt5.MaxQueuedObservations` (1024) and `MaxQueuedObservationBytes` (16 MiB) per connection, the next counted (`Stats().ObservationsDropped`) and dropped | none |
 
 ## Static analysis

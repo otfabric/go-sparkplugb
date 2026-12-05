@@ -3,7 +3,7 @@ module github.com/otfabric/go-sparkplugb/interop
 go 1.26.0
 
 require (
-	github.com/otfabric/go-sparkplugb v0.10.0
+	github.com/otfabric/go-sparkplugb v0.13.0
 	github.com/otfabric/go-sparkplugb/mqtt5 v0.0.0
 )
 

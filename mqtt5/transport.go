@@ -39,7 +39,15 @@ type Transport struct {
 
 	// TLSConfig, if set, is the TLS configuration of a connection to an
 	// ssl://, tls:// or mqtts:// broker. A copy is used; one without a
-	// ServerName gets the broker's host name.
+	// ServerName gets the broker's host name. Its VerifyPeerCertificate,
+	// VerifyConnection, GetClientCertificate and
+	// EncryptedClientHelloRejectionVerify run on a goroutine of their own,
+	// on copies of what the handshake gives them, and are waited for within
+	// the Connect, its ctx and ConnectTimeout (since mqtt5/v0.3.0): one that
+	// has not returned by then fails the handshake and goes on unwaited for,
+	// counted (Stats); while MaxAbandonedTLSCallbacks of them run, the next
+	// fails at once, not called. Before, they ran on the goroutine that
+	// called Connect, which waited for them without bound.
 	TLSConfig *tls.Config
 	// ConnectTimeout bounds a Connect: the dial, the TLS handshake and the
 	// CONNECT/CONNACK exchange. Zero or less means 10 seconds.
@@ -84,6 +92,7 @@ type Transport struct {
 	Logger sparkplugb.Logger
 
 	dropped atomic.Uint64 // Stats.ObservationsDropped
+	tlsb    tlsCallbacks  // Stats.TLSCallbacks*
 }
 
 var (
@@ -215,7 +224,7 @@ func (t *Transport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
 		return fmt.Errorf("sparkplugb: connect: %w", err)
 	}
 
-	raw, err := dial(cctx, b, t.TLSConfig)
+	raw, err := dial(cctx, b, t.tlsConfig(cctx))
 	if err != nil {
 		return fail(err)
 	}
