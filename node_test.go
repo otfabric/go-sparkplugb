@@ -17,10 +17,11 @@ func TestNodeEventKindString(t *testing.T) {
 		}
 	}
 	for r, want := range map[RebirthReason]string{
-		RebirthSeqGap: "seq_gap",
-		RebirthMissed: "missed",
-		0:             "unknown",
-		42:            "unknown",
+		RebirthSeqGap:       "seq_gap",
+		RebirthMissed:       "missed",
+		RebirthDecisionBusy: "decision_busy",
+		0:                   "unknown",
+		42:                  "unknown",
 	} {
 		if got := r.String(); got != want {
 			t.Errorf("%d: %q, want %q", r, got, want)

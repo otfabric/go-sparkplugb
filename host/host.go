@@ -199,6 +199,7 @@ type App struct {
 	reorderTimers map[string]*routine.Timer       // nodeKey -> pending rebirth timer
 	rebirthAsked  map[string]time.Time            // nodeKey -> last rebirth request the host made itself
 	rebirthMissed map[string]bool                 // nodeKey -> a request was throttled while one was pending
+	rebirthOnRoom map[string]topic.Topic          // nodeKey -> its NBIRTH found no room for a decision (askRebirthsWithRoom)
 	deaths        map[string]death                // nodeKey -> last NDEATH
 	held          map[string][]heldMsg            // nodeKey -> messages ahead of their sequence
 	sessions      map[string]*session             // nodeKey -> current session
@@ -2033,6 +2034,7 @@ func (a *App) askRebirth(t topic.Topic, why sparkplugb.RebirthReason, reason str
 	a.logs.Warnf("%s: %s — requesting rebirth", logNode(t), reason)
 	a.owned.Go(func(r *routine.Run) {
 		defer a.eventsDrain.Kick()
+		defer a.askRebirthsWithRoom() // one request less on its way
 		defer func() {
 			a.mu.Lock()
 			a.rebirthsInFlight--

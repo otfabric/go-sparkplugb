@@ -569,6 +569,11 @@ const (
 	// not called, the delivery worker holding its bound (see DeliveryStats);
 	// the rebirth gives the application the state of the node again.
 	RebirthDeliveryOverflow
+	// RebirthDecisionBusy: an NBIRTH of the edge node, which the runtime
+	// tracks, found no room for its decision (ErrDecisionBusy) and was
+	// discarded, the edge node kept; the request is made once there is room
+	// (since v0.16.0).
+	RebirthDecisionBusy
 )
 ```
 

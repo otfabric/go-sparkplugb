@@ -199,8 +199,30 @@ func (a *App) admits(gen uint64, t topic.Topic, data []byte, resolve mqtt.Resolv
 }
 
 // refused reports the refusal e of the message t, and forgets the edge node
-// of a refused NBIRTH that the runtime tracked.
+// of a refused NBIRTH that the runtime tracked. An NBIRTH that found no room
+// for its decision (sparkplugb.ErrDecisionBusy) is not a refusal of the
+// application: the edge node it would replace is kept, with its session,
+// only the NBIRTH is discarded, and a rebirth is requested from the edge
+// node once there is room (askRebirthsWithRoom; since v0.16.0).
 func (a *App) refused(t topic.Topic, tracked bool, e sparkplugb.NodeEvent) {
+	if tracked && t.Type == topic.NBIRTH && errors.Is(e.Err, sparkplugb.ErrDecisionBusy) {
+		a.cfg.Logger.Infof("%s from %s not admitted: %v: the edge node is kept, and asked for a rebirth once there is room",
+			t.Type, logNode(t), e.Err)
+		key := nodeKey(t.GroupID, t.EdgeNodeID)
+		a.mu.Lock()
+		if a.nodes[key] != nil {
+			if a.rebirthOnRoom == nil {
+				a.rebirthOnRoom = make(map[string]topic.Topic)
+			}
+			// The request is made as any other (askRebirth): at most one
+			// per rebirthInterval to an edge node.
+			a.rebirthOnRoom[key] = topic.Topic{GroupID: t.GroupID, EdgeNodeID: t.EdgeNodeID, Type: topic.NBIRTH}
+		}
+		a.unlock()
+		a.event(e)
+		a.askRebirthsWithRoom() // there may be room again already
+		return
+	}
 	a.cfg.Logger.Infof("%s from %s refused: %v", t.Type, logNode(t), e.Err)
 	if tracked && t.Type == topic.NBIRTH {
 		a.mu.Lock()
@@ -221,6 +243,7 @@ func (a *App) forget(key string) {
 	delete(a.deaths, key)
 	delete(a.rebirthAsked, key)
 	delete(a.rebirthMissed, key)
+	delete(a.rebirthOnRoom, key)
 	if t, ok := a.reorderTimers[key]; ok {
 		t.Stop()
 		delete(a.reorderTimers, key)
