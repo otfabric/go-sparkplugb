@@ -28,6 +28,7 @@ var operator = sparkplugb.PublisherIdentity{
 // resolution of a publisher and each decision, and the events it reports.
 type identityRig struct {
 	tr     *fake.Transport
+	a      *Application
 	mu     sync.Mutex
 	steps  []string
 	seen   []sparkplugb.PublisherIdentity
@@ -84,6 +85,7 @@ func newIdentityRig(t *testing.T, transport func(*fake.Transport) mqtt.Transport
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = a.Close(context.Background()) })
+	r.a = a
 	return r
 }
 
@@ -165,6 +167,7 @@ func TestNodePublisherPlainTransport(t *testing.T) {
 		func() sparkplugb.PublisherIdentity { return operator },
 		func(sparkplugb.NodeRequest) error { return nil })
 	r.birth(t)
+	r.a.settle() // the transport has no settle hook of its own
 	steps, seen, _ := r.snapshot()
 	if want := []string{"authorize NBIRTH"}; !slices.Equal(steps, want) {
 		t.Errorf("steps %v, want %v", steps, want)
@@ -175,8 +178,9 @@ func TestNodePublisherPlainTransport(t *testing.T) {
 }
 
 // A resolver that panics gives a failed identity; one that calls
-// runtime.Goexit fails the decision, named after the resolver, and ends the
-// connection.
+// runtime.Goexit fails the decision, named after the resolver. It runs in
+// the decision, on a goroutine of its own: the connection goes on (since
+// v0.13.0; before, it ran on the transport's goroutine and ended it).
 func TestNodePublisherResolverFails(t *testing.T) {
 	t.Run("panic", func(t *testing.T) {
 		r := newIdentityRig(t, nil, func() sparkplugb.PublisherIdentity { panic("resolver") }, func(sparkplugb.NodeRequest) error { return nil })

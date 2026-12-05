@@ -247,7 +247,7 @@ func TestCommandPublisherResolverPanics(t *testing.T) {
 }
 
 // A resolver that calls runtime.Goexit fails the decision, named after the
-// resolver, and ends the connection, as a decision that exits does.
+// resolver, as a decision that exits does: the connection goes on.
 func TestCommandPublisherResolverExits(t *testing.T) {
 	tr := &fake.Transport{}
 	tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return operator }
@@ -271,9 +271,8 @@ func TestCommandPublisherResolverExits(t *testing.T) {
 	if r.Outcome != CommandDecisionFailed || !errors.Is(r.Err, sparkplugb.ErrCallbackExited) || r.Err.Error() != "sparkplugb: mqtt.ResolveFunc: "+sparkplugb.ErrCallbackExited.Error() {
 		t.Fatalf("report %+v, want a decision failed by the resolver", r)
 	}
-	ctx := context.Background()
-	if err := n.WaitDisconnected(ctx); err != nil {
-		t.Fatal(err)
+	if n.State() != Online {
+		t.Errorf("state %s, want online", n.State())
 	}
 }
 

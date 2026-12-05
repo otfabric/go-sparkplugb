@@ -282,6 +282,7 @@ func TestLogEntriesDropped(t *testing.T) {
 		for i := range sparkplugb.MaxQueuedLogEntries + 1 {
 			refuse(i + 1)
 		}
+		synctest.Wait() // the lane has decided what it holds
 		if got := r.a.DeliveryStats().LogEntriesDropped; got == 0 {
 			t.Error("LogEntriesDropped 0 once more entries were made than the queue holds")
 		}

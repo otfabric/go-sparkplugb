@@ -109,3 +109,11 @@ func (d *Decider) Stats() (running int, abandoned, notAsked uint64) {
 	defer d.mu.Unlock()
 	return d.abandoned, d.timedOut, d.busy
 }
+
+// Refuse counts a decision that the runtime refused without asking it, as
+// Decide does with ErrBusy: the runtime has no room for one more to wait.
+func (d *Decider) Refuse() {
+	d.mu.Lock()
+	d.busy++
+	d.mu.Unlock()
+}

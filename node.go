@@ -37,9 +37,13 @@ var (
 // description: changing it changes nothing the runtime does.
 //
 // It is called on a goroutine of its own, with none of the runtime's locks
-// held, and the transport's goroutine, every message of the connection,
-// waits for it up to the DecisionTimeout of the runtime's Config: it should
-// return quickly, and may call the runtime. ctx ends when Close is called,
+// held, after the publisher's resolution (mqtt.ResolveFunc), within one
+// DecisionTimeout of the runtime's Config for both. The transport's
+// goroutine does not wait for it (since v0.13.0): the message waits in the
+// lane of its edge node, with the messages of that edge node that arrive
+// after it (MaxDecisionLanes, MaxQueuedForDecision,
+// MaxQueuedForDecisionBytes); the other edge nodes go on. It should return
+// quickly, and may call the runtime. ctx ends when Close is called,
 // the connection the message arrived on ends, or the DecisionTimeout has
 // passed. A decision that has not returned by then has refused
 // (ErrDecisionEnded), and goes on unwaited for; while MaxAbandonedDecisions

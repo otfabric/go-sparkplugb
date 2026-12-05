@@ -6,13 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 
-	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/fake"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 )
@@ -63,8 +61,8 @@ func TestWillDisconnectAfterBirth(t *testing.T) {
 }
 
 // Every way the node ends a connection sends the DISCONNECT with the will:
-// Close, a walk after an offline STATE, the end of the connection after a
-// runtime.Goexit, a Disconnect before the birth, one whose NDEATH failed,
+// Close, a walk after an offline STATE, a Disconnect before the birth, one
+// whose NDEATH failed,
 // and a Connect that fails after the transport connected.
 func TestWillTerminationPaths(t *testing.T) {
 	for _, tc := range []struct {
@@ -83,19 +81,6 @@ func TestWillTerminationPaths(t *testing.T) {
 			tr.Deliver(1, stateTopic, hostState(false, 2))
 			synctest.Wait()
 			if err := n.Close(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-		}, 1},
-		{"Goexit", nil, func(t *testing.T, tr *fake.Transport, n *Node) {
-			// The transport's resolver ends the transport's goroutine.
-			tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return sparkplugb.PublisherIdentity{} }
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				tr.Deliver(1, genNCMD, command(t, boolMetric("valve", true)))
-			}()
-			<-done
-			if err := n.WaitDisconnected(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 		}, 1},
@@ -214,9 +199,8 @@ func TestWillDisconnectError(t *testing.T) {
 //
 // Each case ends one or more connections, none of them born when it ends,
 // along a different path: Disconnect and Close (disconnect), a walk after
-// an offline STATE (walkServers), a transport resolver that called runtime.Goexit
-// (callbackExited), a Connect that fails after the transport connected
-// (abortConnect), a walk's Connect that a callback ended (abandonConnect),
+// an offline STATE (walkServers), a Connect that fails after the transport
+// connected (abortConnect), a walk's Connect that a callback ended (abandonConnect),
 // and a connection whose born predecessor was lost (makeConnLostHandler).
 func TestWillBeforeBirth(t *testing.T) {
 	for _, tc := range []struct {
@@ -276,20 +260,6 @@ func TestWillBeforeBirth(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, 2, 0, 0},
-		{"Goexit", func(c *Config) { c.PrimaryHostID = "host" }, func(t *testing.T, tr *fake.Transport, n *Node) {
-			mustConnect(t, n)
-			// The transport's resolver ends the transport's goroutine.
-			tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return sparkplugb.PublisherIdentity{} }
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				tr.Deliver(1, stateTopic, hostState(true, 1))
-			}()
-			<-done
-			if err := n.WaitDisconnected(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-		}, 1, 0, 0},
 		{"failed Connect", nil, func(t *testing.T, tr *fake.Transport, n *Node) {
 			tr.AfterSubscribe = func(string) { tr.Lose(tr.Conn()) }
 			if err := n.Connect(context.Background()); err == nil {

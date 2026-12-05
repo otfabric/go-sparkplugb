@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
+	"github.com/otfabric/go-sparkplugb/internal/lock"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
@@ -133,8 +134,10 @@ type Config struct {
 	// rebirth from it. See sparkplugb.NodeAuthorizer and
 	// sparkplugb.NodeRequest.
 	AuthorizeNode sparkplugb.NodeAuthorizer
-	// DecisionTimeout bounds the wait of the transport's goroutine for a
-	// decision of the application: AuthorizeNode and SessionChecksFor.
+	// DecisionTimeout bounds a decision of the application: AuthorizeNode,
+	// with the publisher's resolution, and SessionChecksFor, each on the
+	// lane of its edge node, which the transport's goroutine does not wait
+	// for (since v0.13.0; admission.go).
 	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
 	// return in time has refused, and SessionChecksFor gives SessionChecks;
 	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).
@@ -220,11 +223,24 @@ type App struct {
 	ended context.Context
 	end   context.CancelFunc
 
+	// msgMu is held to apply a message, by the transport's goroutine or a
+	// lane, one at a time; laneMu guards lanes, the messages that wait for a
+	// decision of the application (admission.go), and laneBytes, their
+	// payload bytes. Taken in that order, before mu.
+	msgMu     sync.Mutex
+	laneMu    sync.Mutex
+	lanes     map[string]*lane
+	laneBytes int
+	laneIdle  sync.Cond // on laneMu, once set (waitLanes): broadcast when the last lane ends
+
 	// stateMu keeps the STATE messages of a connection in order: Connect
 	// holds it from its last check for Close to the STATE birth, Disconnect
 	// while it publishes the STATE death, so that no birth follows the death.
-	// Taken before mu.
-	stateMu sync.Mutex
+	// Taken before mu. A waiter gives up with its context, Close or after
+	// MaxTransportWait (transportWaits): the holder may be in a transport
+	// that does not return.
+	stateMu        lock.Mutex
+	transportWaits atomic.Uint64
 
 	// gen numbers the connections; connCtx ends with the connection of gen
 	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
@@ -293,6 +309,7 @@ func New(transport mqtt.Transport, cfg Config) (*App, error) {
 	life, stop := context.WithCancel(context.Background())
 	ended, end := context.WithCancel(context.Background())
 	a := &App{
+		stateMu:       lock.New(),
 		cfg:           cfg,
 		transport:     transport,
 		nodes:         make(map[string]*EdgeNodeState),
@@ -375,7 +392,11 @@ func (a *App) Connect(ctx context.Context) error {
 		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
 	}
 
-	a.stateMu.Lock()
+	// Within ctx and until Close (ErrClosed): a Disconnect may hold it in a
+	// transport that does not return.
+	if err := a.stateMu.Lock(ctx, a.life.Done()); err != nil {
+		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: host connect: %w", err))
+	}
 	if a.connEnded(gen) {
 		a.stateMu.Unlock()
 		return a.abortConnect(ctx, gen, false, errConnectEnded)
@@ -507,11 +528,17 @@ func (a *App) Disconnect(ctx context.Context) error {
 
 // disconnect is Disconnect, of connection gen only unless gen is 0.
 func (a *App) disconnect(ctx context.Context, gen uint64) error {
-	a.stateMu.Lock()
+	held := a.lockState(ctx)
+	unlockState := func() {
+		if held {
+			held = false
+			a.stateMu.Unlock()
+		}
+	}
 	a.mu.Lock()
 	if a.state == Closed || a.state == Disconnected || gen != 0 && a.gen != gen {
 		a.unlock()
-		a.stateMu.Unlock()
+		unlockState()
 		return nil
 	}
 	a.setState(Disconnected)
@@ -526,11 +553,25 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 		deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: ts})
 		stateTopic := topic.ForState(a.cfg.HostID)
 		_ = a.transport.Publish(ctx, stateTopic, 1, true, deathPayload)
-		a.stateMu.Unlock()
+		unlockState()
 		err = a.transport.Disconnect(ctx)
 	}()
 	a.notifyFrom(ctx) // once the connection has ended, as in abortConnect
 	return err
+}
+
+// lockState takes stateMu for disconnect, within ctx and MaxTransportWait,
+// and reports whether it did. Given up, counted, the STATE death goes out
+// without it: a Connect holds it in a STATE birth that the transport does
+// not return from, and a birth that the transport sends late is followed by
+// its Disconnect.
+func (a *App) lockState(ctx context.Context) bool {
+	if a.stateMu.LockWithin(ctx, sparkplugb.MaxTransportWait) {
+		return true
+	}
+	a.transportWaits.Add(1)
+	a.cfg.Logger.Warnf("disconnect: the STATE birth has not returned from the transport: publishing the STATE death without waiting for it")
+	return false
 }
 
 // Close disconnects the host, as Disconnect does, and closes it: Connect
@@ -833,24 +874,16 @@ type statePayload struct {
 	Timestamp int64 `json:"timestamp"`
 }
 
-func (a *App) handleMessage(gen uint64, topicStr string, data []byte, resolve mqtt.ResolveFunc) {
-	t, err := topic.Parse(topicStr)
-	if err != nil {
-		a.event(sparkplugb.NodeEvent{Kind: sparkplugb.EventMalformed, Err: err})
-		return
-	}
-	if !a.nopMetrics {
-		a.observe("Metrics.OnMessage", func() { a.cfg.Metrics.OnMessage(t.Type.String()) })
-	}
-	if a.cfg.AuthorizeNode != nil && !a.admits(gen, t, data, resolve) {
-		return
-	}
-
+// apply applies the message t, admitted: with birthChecks, the
+// SessionChecks of the session an NBIRTH starts. Called with msgMu held, by
+// the transport's goroutine or a lane (admission.go); it runs none of the
+// application's code.
+func (a *App) apply(t topic.Topic, data []byte, birthChecks sparkplugb.SessionChecks) {
 	switch t.Type {
 	case topic.STATE:
 		return
 	case topic.NBIRTH:
-		a.handleNBIRTH(t, data)
+		a.handleNBIRTH(t, data, birthChecks)
 		a.drain(t)
 	case topic.NDEATH:
 		a.handleNDEATH(t, data)
@@ -897,6 +930,10 @@ type session struct {
 	birthTS uint64    // payload timestamp of the NBIRTH
 	bornAt  time.Time // when the NBIRTH arrived
 	applied []heldMsg // the last messages applied to this session
+	// checks are the SessionChecks of the session: Config.SessionChecksFor's
+	// answer when its NBIRTH was admitted, or Config.SessionChecks (since
+	// v0.13.0; before, SessionChecksFor was asked for every message).
+	checks sparkplugb.SessionChecks
 }
 
 // maxApplied is how many applied messages a session keeps, for the next
@@ -942,8 +979,7 @@ func (a *App) hold(t topic.Topic, data []byte) bool {
 	if err != nil {
 		return false // the handler reports it
 	}
-	checks := a.sessionChecks(t)
-	held, dropped, trimmed := a.holdLocked(t, data, p.GetSeq(), p.GetTimestamp(), checks)
+	held, dropped, trimmed := a.holdLocked(t, data, p.GetSeq(), p.GetTimestamp())
 	if dropped {
 		a.sessionDropped([]topic.Topic{t})
 	}
@@ -954,10 +990,14 @@ func (a *App) hold(t topic.Topic, data []byte) bool {
 // holdLocked is hold once the message is decoded. It reports whether the
 // message is held or dropped, and whether it was dropped as of a session that
 // has ended, and returns the held messages it dropped to make room for it.
-func (a *App) holdLocked(t topic.Topic, data []byte, seq, ts uint64, checks sparkplugb.SessionChecks) (held, dropped bool, trimmed []topic.Topic) {
+func (a *App) holdLocked(t topic.Topic, data []byte, seq, ts uint64) (held, dropped bool, trimmed []topic.Topic) {
 	key := nodeKey(t.GroupID, t.EdgeNodeID)
 	a.mu.Lock()
 	defer a.unlock()
+	checks := a.cfg.SessionChecks
+	if s := a.sessions[key]; s != nil {
+		checks = s.checks
+	}
 	now := time.Now()
 	a.sweep(now)
 	ns := a.nodes[key]
@@ -1002,9 +1042,12 @@ func isData(mt topic.MessageType) bool {
 	return mt == topic.NDATA || mt == topic.DDATA
 }
 
-// sessionChecks returns the SessionChecks for the edge node of t. Called with
-// none of the runtime's locks held.
-func (a *App) sessionChecks(t topic.Topic) sparkplugb.SessionChecks {
+// askSessionChecks returns the SessionChecks for the session that the NBIRTH
+// t starts: Config.SessionChecksFor's answer, asked within the
+// DecisionTimeout, or Config.SessionChecks. Called by a lane (admission.go)
+// with none of the runtime's locks held, never on the transport's
+// goroutine.
+func (a *App) askSessionChecks(t topic.Topic) sparkplugb.SessionChecks {
 	checks := a.cfg.SessionChecks
 	if f := a.cfg.SessionChecksFor; f != nil {
 		var c sparkplugb.SessionChecks
@@ -1418,7 +1461,7 @@ func setOffline(ns *EdgeNodeState) {
 	}
 }
 
-func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
+func (a *App) handleNBIRTH(t topic.Topic, data []byte, checks sparkplugb.SessionChecks) {
 	p, err := payload.Decode(data)
 	if err != nil {
 		a.logWarn("decode NBIRTH from %s: %v", logNode(t), err)
@@ -1435,7 +1478,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 		a.eventErr(sparkplugb.EventInvalidTemplate, t, err)
 	}
 
-	birthMs := a.sessionChecks(t)&sparkplugb.CheckBirthMillisecond != 0
+	birthMs := checks&sparkplugb.CheckBirthMillisecond != 0
 
 	a.mu.Lock()
 	if late, died := a.lateBirth(t, p); late {
@@ -1498,7 +1541,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 		}
 		trimmed = a.rehold(key, ours)
 	}
-	a.sessions[key] = &session{birthTS: birthTS, bornAt: time.Now()}
+	a.sessions[key] = &session{birthTS: birthTS, bornAt: time.Now(), checks: checks}
 	a.answeredRebirth(t)
 	if timer, ok := a.sessionTimers[key]; ok {
 		timer.Stop()
@@ -1534,7 +1577,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 		a.observe("Metrics.OnNodeBirth", func() { a.cfg.Metrics.OnNodeBirth(t.GroupID, t.EdgeNodeID) })
 	}
 	if a.cfg.OnNodeBirth != nil {
-		a.post(t, "Config.OnNodeBirth", func() { a.cfg.OnNodeBirth(t.GroupID, t.EdgeNodeID, p.Metrics) })
+		a.post(t, len(data), "Config.OnNodeBirth", func() { a.cfg.OnNodeBirth(t.GroupID, t.EdgeNodeID, p.Metrics) })
 	}
 }
 
@@ -1545,7 +1588,7 @@ func (a *App) nodeDied(t topic.Topic) {
 		a.observe("Metrics.OnNodeDeath", func() { a.cfg.Metrics.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
 	}
 	if a.cfg.OnNodeDeath != nil {
-		a.post(t, "Config.OnNodeDeath", func() { a.cfg.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
+		a.post(t, 0, "Config.OnNodeDeath", func() { a.cfg.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
 	}
 }
 
@@ -1650,7 +1693,7 @@ func (a *App) handleDBIRTH(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnDeviceBirth != nil {
-		a.post(t, "Config.OnDeviceBirth", func() { a.cfg.OnDeviceBirth(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
+		a.post(t, len(data), "Config.OnDeviceBirth", func() { a.cfg.OnDeviceBirth(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
 	}
 }
 
@@ -1680,7 +1723,7 @@ func (a *App) handleDDEATH(t topic.Topic, data []byte) {
 	a.unlock()
 
 	if a.cfg.OnDeviceDeath != nil {
-		a.post(t, "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
+		a.post(t, len(data), "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
 	}
 }
 
@@ -1720,7 +1763,7 @@ func (a *App) handleNDATA(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnNodeData != nil {
-		a.post(t, "Config.OnNodeData", func() { a.cfg.OnNodeData(t.GroupID, t.EdgeNodeID, p.Metrics) })
+		a.post(t, len(data), "Config.OnNodeData", func() { a.cfg.OnNodeData(t.GroupID, t.EdgeNodeID, p.Metrics) })
 	}
 }
 
@@ -1762,7 +1805,7 @@ func (a *App) handleDDATA(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnDeviceData != nil {
-		a.post(t, "Config.OnDeviceData", func() { a.cfg.OnDeviceData(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
+		a.post(t, len(data), "Config.OnDeviceData", func() { a.cfg.OnDeviceData(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
 	}
 }
 

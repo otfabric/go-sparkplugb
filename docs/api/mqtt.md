@@ -8,6 +8,14 @@ import "github.com/otfabric/go-sparkplugb/mqtt"
 
 Package mqtt defines the Transport interface through which the edge, host and app packages use an MQTT broker, and PahoTransport, its implementation on the Eclipse Paho client.
 
+## Constants
+
+```go
+const MaxAbandonedTLSCallbacks = 4
+```
+
+MaxAbandonedTLSCallbacks bounds the callbacks of a PahoTransport's TLSConfig that did not return within its ConnectTimeout and still run, over all its connections (since v0.13.0). While that many run, a handshake that would call one fails at once, without calling it; only handshakes already in their callback then, at most two per Connect (Paho falls back to MQTT 3.1), can add to them. A callback that does not return holds a goroutine each, and no more.
+
 ## Variables
 
 ```go
@@ -75,6 +83,24 @@ type MessageHandler func(topic string, payload []byte)
 
 MessageHandler is called by a transport with each message received on a subscription. The payload is the handler's: a transport gives each message a slice of its own and does not use or change it after the call. The host and application runtimes keep it while they hold a message back.
 
+### type PahoStats
+
+```go
+type PahoStats struct {
+	// TLSCallbacksAbandoned counts the callbacks of the TLSConfig that did
+	// not return within the ConnectTimeout: their handshake failed, and they
+	// went on unwaited for. TLSCallbacksRunning are those of them still
+	// running.
+	TLSCallbacksAbandoned uint64
+	TLSCallbacksRunning   int
+	// TLSCallbacksNotCalled counts the callbacks not called, their handshake
+	// failed, while MaxAbandonedTLSCallbacks ran.
+	TLSCallbacksNotCalled uint64
+}
+```
+
+PahoStats are counters of a PahoTransport, across its connections (since v0.13.0).
+
 ### type PahoTransport
 
 ```go
@@ -83,8 +109,18 @@ type PahoTransport struct {
 	// closed when the current connection ends
 	// holds a token while a Connect runs: one at a time
 
+	// The callbacks of TLSConfig, each asked as a decision (tls.go).
+
 	// TLSConfig, if set, is the TLS configuration of a connection to an
-	// ssl://, tls://, mqtts:// or wss:// broker. It is used as it is.
+	// ssl://, tls://, mqtts:// or wss:// broker. A copy is used (since
+	// v0.13.0), whose client-side callbacks (VerifyPeerCertificate,
+	// VerifyConnection, GetClientCertificate,
+	// EncryptedClientHelloRejectionVerify) are called on a goroutine of
+	// their own with copies of their inputs, and waited for within the
+	// ConnectTimeout: one that has not returned by then fails the handshake
+	// and goes on unwaited for, counted (Stats); while
+	// MaxAbandonedTLSCallbacks of them run, the next is not called and the
+	// handshake fails. Time and ClientSessionCache are used as they are.
 	TLSConfig *tls.Config
 	// ConnectTimeout bounds a Connect: the dial, the handshake and Paho's
 	// fallback to MQTT 3.1 together. Zero or less means 10 seconds.
@@ -128,6 +164,14 @@ Disconnect ends the current connection, and aborts a Connect in progress.
 func (t *PahoTransport) Publish(ctx context.Context, topic string, qos byte, retained bool, payload []byte) error
 ```
 
+#### func (PahoTransport) Stats
+
+```go
+func (t *PahoTransport) Stats() PahoStats
+```
+
+Stats returns the counters of t. It is safe to call at any time.
+
 #### func (PahoTransport) Subscribe
 
 ```go
@@ -140,7 +184,7 @@ func (t *PahoTransport) Subscribe(ctx context.Context, topic string, qos byte, h
 type ResolveFunc func() sparkplugb.PublisherIdentity
 ```
 
-ResolveFunc resolves the publisher of the message it came with. The runtimes call it on the handler's goroutine before the handler returns, at most once per message, and only for a message they decide on, once its topic and payload are valid; they never call it for the others. It must return; a transport recovers a panic of its resolver and reports it as sparkplugb.IdentityFailed.
+ResolveFunc resolves the publisher of the message it came with. The runtimes call it at most once per message, and only for a message they decide on or report the publisher of, once its topic and payload are valid; they never call it for the others. They call it on a goroutine of their own, within the deadline of their decision, never on the handler's goroutine: it may be called after the handler returned (since v0.13.0), and must be safe for that. It must return; a transport recovers a panic of its resolver and reports it as sparkplugb.IdentityFailed.
 
 ### type Transport
 

@@ -43,8 +43,12 @@ func closeConnected() {
 	made.runtimes = nil
 }
 
-// settle waits until the delivery worker of n has delivered what is queued.
-func (n *Node) settle() { n.worker.WaitIdle() }
+// settle waits until the command lane and the delivery worker of n have
+// delivered what is queued.
+func (n *Node) settle() {
+	n.waitLane()
+	n.worker.WaitIdle()
+}
 
 // ownWork returns the number of goroutines of n's own at work, once the
 // delivery worker delivered what is queued: those of its group but the

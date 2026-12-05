@@ -42,7 +42,7 @@ func (m *publishMetrics) OnPublish(messageType string, d time.Duration, err erro
 			TryLock() bool
 			Unlock()
 		}
-	}{{"seqMu", &n.seqMu}, {"pubMu", &n.pubMu}, {"mu", &n.mu}} {
+	}{{"seqMu", n.seqMu}, {"mu", &n.mu}} {
 		if !l.lock.TryLock() {
 			held = append(held, messageType+": "+l.name)
 			continue

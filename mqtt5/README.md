@@ -40,8 +40,16 @@ decision points of the runtimes receive it as a `sparkplugb.PublisherIdentity`
 (`edge.Command.Publisher`, `sparkplugb.NodeRequest.Publisher`): `Trust`,
 `ClaimSource` and `Identity` are those of package `sparkplugb`, one model for
 the transport and the runtimes. The resolver runs once per message, when the
-runtime asks after validating the message, or before `OnMessage` when that is
-set.
+runtime asks after validating the message, on the runtime's goroutine within
+its decision's deadline, or for `OnMessage` when that is set.
+
+`OnMessage` and `ResolveIdentity` never run on the goroutine that delivers the
+messages to the runtime's handlers (since mqtt5/v0.3.0): the messages wait for
+`OnMessage` in a queue of each connection, in order, bounded by
+`MaxQueuedObservations` and `MaxQueuedObservationBytes`. A message that does
+not fit, or whose connection ended first, is not observed and is counted
+(`Stats().ObservationsDropped`); its handlers receive it either way. A panic
+or a `runtime.Goexit` in either is logged and changes nothing else.
 
 An edge node's DISCONNECT carries reason code 0x04, "Disconnect with Will
 Message", as Sparkplug B 3.0.0 requires over MQTT 5.0 (6.4.25): the broker

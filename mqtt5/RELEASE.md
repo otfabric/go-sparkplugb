@@ -4,6 +4,36 @@ The releases of the module `github.com/otfabric/go-sparkplugb/mqtt5`, tagged
 `mqtt5/vX.Y.Z` by the Release workflow with `module: mqtt5`. The root module's
 releases are in [../RELEASE.md](../RELEASE.md).
 
+## v0.3.0
+
+**Date:** 2026-12-05
+**Previous release:** mqtt5/v0.2.0
+
+No application code runs on the goroutine that delivers a connection's messages to the runtime's handlers: `OnMessage`, `ResolveIdentity` and the `Logger` run elsewhere, and the messages waiting for `OnMessage` are bounded by count and by bytes, the rest counted. The module still requires go-sparkplugb v0.10.0; use it with go-sparkplugb v0.13.0 or later, whose runtimes call the resolver within their decisions.
+
+### Breaking
+
+- **`OnMessage` runs on a goroutine of the transport, after the message was handed to the handlers or beside them**, in the order the messages arrived, not before the handlers on the same goroutine. The messages wait for it in a queue of each connection bounded by `MaxQueuedObservations` and `MaxQueuedObservationBytes`; one that does not fit, or whose connection ended first, is not observed and is counted (`Stats().ObservationsDropped`). Its handlers receive it either way.
+- **`ResolveIdentity` runs on `OnMessage`'s goroutine or on the goroutine of the runtime that asks** (`mqtt.ResolveFunc`), at most once per message, possibly after the handler returned; a second caller waits for the first answer. Before, it ran on the goroutine that delivers the messages.
+- **A `runtime.Goexit` in `OnMessage` or `ResolveIdentity` no longer ends the connection.** It is logged and ends the observation of that message only: `OnMessage` receives the next ones, on a new goroutine, and a runtime that asks for the publisher of that message gets `IdentityFailed` with `sparkplugb.ErrCallbackExited`.
+- **The `Logger` is never called on the goroutine that delivers the messages.**
+
+### Added
+
+- `MaxQueuedObservations` (1024), `MaxQueuedObservationBytes` (16 MiB).
+- `Stats` and `Transport.Stats`: `ObservationsDropped`.
+
+### Documentation
+
+- README.md, ERRORS.md (`sparkplugb.ErrCallbackExited`), the doc comments of `OnMessage`, `ResolveIdentity`, `Logger` and `SubscribeIdentity`.
+
+### Tests
+
+- `TestHandlersDoNotWaitForTheObserver`: an `OnMessage` and a `ResolveIdentity` that block hold no handler; it fails on mqtt5/v0.2.0.
+- `TestResolveFuncOffTheHandler`, `TestResolveFuncGoexit`, `TestObserverGoexit` (replaces `TestGoexitEndsTheConnection`), `TestObservationsBoundedByCount`, `TestObservationsBoundedBySize`, `TestObservationsEndWithTheConnection`.
+
+---
+
 ## v0.2.0
 
 **Date:** 2026-12-01

@@ -153,6 +153,13 @@ func (t *Transport) HoldPublish(match func(topic string, payload []byte) bool) *
 // its ctx: a transport slow to close its connection.
 func (t *Transport) HoldDisconnect() *Gate { return t.add("disconnect", nil) }
 
+// StallPublish holds every later Publish that match accepts until the gate
+// opens, whatever its ctx: a transport that does not return when its
+// context ends.
+func (t *Transport) StallPublish(match func(topic string, payload []byte) bool) *Gate {
+	return t.add("stall", match)
+}
+
 // FailPublish makes every later Publish that match accepts fail with
 // ErrPublish, without publishing.
 func (t *Transport) FailPublish(match func(topic string, payload []byte) bool) {
@@ -210,6 +217,9 @@ func (t *Transport) SubscribeIdentity(ctx context.Context, topic string, _ byte,
 func (t *Transport) Publish(ctx context.Context, topic string, qos byte, retained bool, payload []byte) error {
 	if g := t.gate("publish", topic, payload); g != nil {
 		g.pass(ctx)
+	}
+	if g := t.gate("stall", topic, payload); g != nil {
+		g.pass(context.Background())
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()

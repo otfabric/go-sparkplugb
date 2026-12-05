@@ -11,6 +11,15 @@ Package sparkplugb holds what the edge, host and app packages of this Sparkplug 
 ## Constants
 
 ```go
+const (
+	MaxQueuedForDecision      = 64
+	MaxQueuedForDecisionBytes = 4 << 20
+)
+```
+
+MaxQueuedForDecision is how many messages the lane of one edge node holds (see MaxDecisionLanes); MaxQueuedForDecisionBytes how many bytes of payload all the lanes of a runtime hold, and the queue of the edge node's commands that wait for AuthorizeCommand. A message beyond either is refused unasked (ErrDecisionBusy) (since v0.13.0).
+
+```go
 const DefaultDecisionTimeout = 2 * time.Second
 ```
 
@@ -20,7 +29,7 @@ DefaultDecisionTimeout is how long a runtime waits for a decision (edge.Config.A
 const MaxAbandonedDecisions = 4
 ```
 
-MaxAbandonedDecisions is how many decisions that did not return within the DecisionTimeout a runtime lets run at once, over all its connections. While that many run, the next decision is not asked: it refuses at once with ErrDecisionBusy, so the transport's goroutine is never held by them.
+MaxAbandonedDecisions is how many decisions that did not return within the DecisionTimeout a runtime lets run at once, over all its connections. While that many run, the next decision is not asked: it refuses at once with ErrDecisionBusy, so the lanes that ask them are never held by them.
 
 ```go
 const MaxCloseDrain = time.Second
@@ -29,16 +38,34 @@ const MaxCloseDrain = time.Second
 MaxCloseDrain bounds how long the Close of a runtime waits for its delivery worker to call what is queued for it: the callbacks of the messages received before Close, the transitions Close makes (OnState, Metrics.OnStateChange with Disconnected and Closed), the facts for OnNodeEvent and the Logger's entries. What is still queued then is dropped and counted, and a callback still running is left running, counted (since v0.12.0). Close also returns when its context ends first.
 
 ```go
+const MaxDecisionLanes = 16
+```
+
+MaxDecisionLanes is how many edge nodes may have messages waiting for a decision of the application at once in a host or app runtime (since v0.13.0). A message that needs a decision (AuthorizeNode for an NBIRTH or a message of an edge node the runtime does not track, SessionChecksFor for an NBIRTH) waits in the lane of its edge node, off the transport's goroutine, with the messages of that edge node after it; the transport's goroutine goes on with the messages of the other edge nodes. While this many edge nodes have a lane, a message of another one that needs AuthorizeNode is refused unasked (ErrDecisionBusy), and an NBIRTH that needs only SessionChecksFor is applied with the default SessionChecks.
+
+```go
 const MaxQueuedLogEntries = 1024
 ```
 
 MaxQueuedLogEntries is how many entries a runtime holds for its Logger, written by its delivery worker. An entry beyond it is dropped, and counted in DeliveryStats.LogEntriesDropped.
 
 ```go
+const MaxQueuedNotificationBytes = 16 << 20
+```
+
+MaxQueuedNotificationBytes is how many bytes of message payloads the notifications a runtime's delivery worker holds may keep: a callback of a message (OnNodeData, OnNodeCmd, say) keeps what was decoded from its payload until it is called. A notification that would take the queue beyond it is not delivered, and counted in DeliveryStats.NotificationsDropped, as one beyond MaxQueuedNotifications is, unless nothing is queued: a message larger than this on its own is still delivered (since v0.13.0; before, only the number was bounded).
+
+```go
 const MaxQueuedNotifications = 1024
 ```
 
 MaxQueuedNotifications is how many notifications a runtime's delivery worker holds: calls of the callbacks of the messages it received (OnNodeData, OnNodeCmd, Metrics.OnMessage, say) that wait for the callbacks before them. A notification beyond it is not delivered, and counted in DeliveryStats.NotificationsDropped.
+
+```go
+const MaxTransportWait = 10 * time.Second
+```
+
+MaxTransportWait bounds how long a runtime waits for a call of its transport that another goroutine made, a publish of the edge node before its Disconnect or a STATE of the host before its next one, when the transport does not return when its context ends (since v0.13.0). The runtime then goes on without it, counted (DeliveryStats.TransportWaitsAbandoned). PahoTransport returns within its PublishTimeout, 5 seconds by default.
 
 ## Variables
 
@@ -108,7 +135,8 @@ String returns "topic" or "user-property".
 ```go
 type DeliveryStats struct {
 	// NotificationsDropped counts the callbacks not called: the delivery
-	// worker held MaxQueuedNotifications, or Close dropped them once
+	// worker held MaxQueuedNotifications, or MaxQueuedNotificationBytes
+	// with it, or Close dropped them once
 	// MaxCloseDrain had passed, or they came after Close.
 	NotificationsDropped uint64
 	// LogEntriesDropped counts the log entries not written: the Logger's
@@ -121,6 +149,12 @@ type DeliveryStats struct {
 	DecisionsRunning   int
 	// DecisionsNotAsked counts the decisions refused with ErrDecisionBusy.
 	DecisionsNotAsked uint64
+	// TransportWaitsAbandoned counts the waits for a call of the transport
+	// on another goroutine that the runtime gave up after
+	// MaxTransportWait or the end of its context, and went on without
+	// (since v0.13.0): a transport that does not return when its context
+	// ends.
+	TransportWaitsAbandoned uint64
 }
 ```
 
@@ -284,7 +318,7 @@ type NodeAuthorizer func(ctx context.Context, req NodeRequest) error
 
 NodeAuthorizer decides whether a host application (package host) or an application (package app) admits an edge node: nil admits, any error refuses. It is supplemental: it is asked after the checks of Sparkplug the runtime makes, and can only refuse what they let through. Its input is a description: changing it changes nothing the runtime does.
 
-It is called on a goroutine of its own, with none of the runtime's locks held, and the transport's goroutine, every message of the connection, waits for it up to the DecisionTimeout of the runtime's Config: it should return quickly, and may call the runtime. ctx ends when Close is called, the connection the message arrived on ends, or the DecisionTimeout has passed. A decision that has not returned by then has refused (ErrDecisionEnded), and goes on unwaited for; while MaxAbandonedDecisions of them run, the next is not asked and refuses (ErrDecisionBusy). One that panics or calls runtime.Goexit refuses too (ErrCallbackExited); since v0.11.0 Goexit no longer ends the connection, and the deadline is new.
+It is called on a goroutine of its own, with none of the runtime's locks held, after the publisher's resolution (mqtt.ResolveFunc), within one DecisionTimeout of the runtime's Config for both. The transport's goroutine does not wait for it (since v0.13.0): the message waits in the lane of its edge node, with the messages of that edge node that arrive after it (MaxDecisionLanes, MaxQueuedForDecision, MaxQueuedForDecisionBytes); the other edge nodes go on. It should return quickly, and may call the runtime. ctx ends when Close is called, the connection the message arrived on ends, or the DecisionTimeout has passed. A decision that has not returned by then has refused (ErrDecisionEnded), and goes on unwaited for; while MaxAbandonedDecisions of them run, the next is not asked and refuses (ErrDecisionBusy). One that panics or calls runtime.Goexit refuses too (ErrCallbackExited); since v0.11.0 Goexit no longer ends the connection, and the deadline is new.
 
 See NodeRequest for when it is asked and what a refusal does.
 

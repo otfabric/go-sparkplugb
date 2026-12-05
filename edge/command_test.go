@@ -520,15 +520,14 @@ type goexitMessage struct{ NopMetrics }
 
 func (goexitMessage) OnMessage(string) { runtime.Goexit() }
 
-// TestCallbackExitedOnStaleConnection: the end of a connection after a
-// Goexit is not the end of a later one.
-func TestCallbackExitedOnStaleConnection(t *testing.T) {
+// TestDisconnectOfStaleConnection: the end of an earlier connection is not
+// the end of a later one.
+func TestDisconnectOfStaleConnection(t *testing.T) {
 	r := newCmdRig(t, nil, nil)
 	_ = r.n.Disconnect(context.Background())
 	if err := r.n.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	r.n.callbackExited(1)
 	if ended, err := r.n.disconnect(context.Background(), 1); ended || err != nil {
 		t.Fatalf("disconnect of the first connection: %v, %v", ended, err)
 	}

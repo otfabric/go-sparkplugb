@@ -9,11 +9,13 @@ import (
 )
 
 // ResolveFunc resolves the publisher of the message it came with. The
-// runtimes call it on the handler's goroutine before the handler returns, at
-// most once per message, and only for a message they decide on, once its
-// topic and payload are valid; they never call it for the others. It must
-// return; a transport recovers a panic of its resolver and reports it as
-// sparkplugb.IdentityFailed.
+// runtimes call it at most once per message, and only for a message they
+// decide on or report the publisher of, once its topic and payload are
+// valid; they never call it for the others. They call it on a goroutine of
+// their own, within the deadline of their decision, never on the handler's
+// goroutine: it may be called after the handler returned (since v0.13.0),
+// and must be safe for that. It must return; a transport recovers a panic of
+// its resolver and reports it as sparkplugb.IdentityFailed.
 type ResolveFunc func() sparkplugb.PublisherIdentity
 
 // IdentityHandler is a MessageHandler that may ask for the identity of the

@@ -5,6 +5,7 @@ package edge
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -117,60 +118,63 @@ func TestCloseBoundsItsCallbacks(t *testing.T) {
 	}
 }
 
-// TestNoCallbackOnTransportAfterClose (C7, C11): a command the transport is
-// handling when Close is called, and that reaches its report once Close has
-// returned, is not reported on the transport's goroutine: the report is
-// dropped and counted, and the transport's goroutine returns. Before
-// v0.12.0 OnCommand was called on it.
+// TestNoCallbackOnTransportAfterClose (C7, C11): the transport's goroutine
+// hands a command over and returns while its publisher is being resolved,
+// off that goroutine; Close returns meanwhile, and no callback is called
+// once it has, also when the resolver returns afterwards.
 func TestNoCallbackOnTransportAfterClose(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		resolving, resolved := make(chan struct{}), make(chan struct{})
-		reported, hold := make(chan struct{}), make(chan struct{})
-		defer close(hold)
-		tr := &fake.Transport{Resolve: func(string) sparkplugb.PublisherIdentity {
-			close(resolving)
-			<-resolved
-			return sparkplugb.PublisherIdentity{}
-		}}
-		cfg := testConfig()
-		cfg.OnNodeCmd = func(string, []*pb.Payload_Metric) { t.Error("handler called after Close") }
-		cfg.OnCommand = func(CommandReport) {
-			close(reported)
-			<-hold // the goroutine that calls it is held until the test ends
-		}
-		n, err := New(tr, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx := context.Background()
-		if err := n.Connect(ctx); err != nil {
-			t.Fatal(err)
-		}
-		ncmd := topic.Topic{GroupID: "testGroup", Type: topic.NCMD, EdgeNodeID: "testNode"}.String()
-		delivered := make(chan struct{})
-		go func() {
-			defer close(delivered)
-			tr.Deliver(tr.Conn(), ncmd, command(t, boolMetric("x", true)))
-		}()
-		<-resolving // the transport's goroutine is in the command, past its checks
-		if err := n.Close(ctx); err != nil {
-			t.Fatal(err)
-		}
-		dropped := n.DeliveryStats().NotificationsDropped
-		close(resolved)
-		select {
-		case <-delivered:
-		case <-reported:
-			t.Fatal("OnCommand called on the transport's goroutine after Close")
-		}
-		if got := n.DeliveryStats().NotificationsDropped - dropped; got != 2 {
-			t.Errorf("%d notifications dropped after Close, want the handler's and the report's", got)
-		}
-		synctest.Wait()
-		if l := n.owned.Len(); l != 0 {
-			t.Errorf("%d goroutines of the node left", l)
-		}
-	})
+	for _, decided := range []bool{false, true} {
+		t.Run(map[bool]string{false: "report", true: "decision"}[decided], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				resolving, resolved := make(chan struct{}), make(chan struct{})
+				var closed atomic.Bool
+				tr := &fake.Transport{NoSettle: true, Resolve: func(string) sparkplugb.PublisherIdentity {
+					close(resolving)
+					<-resolved
+					return sparkplugb.PublisherIdentity{}
+				}}
+				cfg := testConfig()
+				cfg.OnNodeCmd = func(string, []*pb.Payload_Metric) {
+					if closed.Load() {
+						t.Error("handler called after Close")
+					}
+				}
+				cfg.OnCommand = func(CommandReport) {
+					if closed.Load() {
+						t.Error("OnCommand called after Close")
+					}
+				}
+				if decided {
+					cfg.AuthorizeCommand = func(context.Context, Command) error { return nil }
+				}
+				n, err := New(tr, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := context.Background()
+				if err := n.Connect(ctx); err != nil {
+					t.Fatal(err)
+				}
+				ncmd := topic.Topic{GroupID: "testGroup", Type: topic.NCMD, EdgeNodeID: "testNode"}.String()
+				delivered := make(chan struct{})
+				go func() {
+					defer close(delivered)
+					tr.Deliver(tr.Conn(), ncmd, command(t, boolMetric("x", true)))
+				}()
+				<-resolving
+				<-delivered // the transport's goroutine did not wait for the resolver
+				if err := n.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				closed.Store(true)
+				close(resolved)
+				synctest.Wait()
+				if l := n.owned.Len(); l != 0 {
+					t.Errorf("%d goroutines of the node left", l)
+				}
+			})
+		})
+	}
 }
 
 // TestCloseDrains: Close lets the delivery worker call what was queued

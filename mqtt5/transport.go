@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eclipse/paho.golang/packets"
@@ -53,15 +54,24 @@ type Transport struct {
 	UserProperties []UserProperty
 
 	// OnMessage, if set, is called with the Metadata of every message
-	// received, and the Identity ResolveIdentity gave it, before the
-	// message's handlers, on the same goroutine. It must return; a panic is
-	// logged and changes nothing, a runtime.Goexit ends the connection.
-	// Unset, the transport builds no Metadata.
+	// received, and the Identity ResolveIdentity gave it, in the order the
+	// messages arrived, on a goroutine of the transport: not on the one that
+	// delivers them to the handlers, which neither waits for it nor for
+	// ResolveIdentity. The messages wait for it in a queue of each
+	// connection, bounded by MaxQueuedObservations and
+	// MaxQueuedObservationBytes; one that does not fit, or whose connection
+	// ended first, is not observed, and is counted (Stats). A panic, or a
+	// runtime.Goexit, is logged and changes nothing else. Unset, the
+	// transport builds no Metadata.
 	OnMessage func(Message)
 	// ResolveIdentity, if set, is the application's resolution of the
 	// publisher of each message, from its Metadata (IdentityResolver). It is
-	// called only when OnMessage is set. A failure, a panic or an
-	// unsupported Trust gives the zero Identity and an IdentityErr.
+	// called at most once per message, when OnMessage is set, on OnMessage's
+	// goroutine, or when a runtime asks for the publisher (mqtt.ResolveFunc),
+	// on the runtime's goroutine; never on the goroutine that delivers the
+	// messages to the handlers. A failure, a panic, a runtime.Goexit
+	// (sparkplugb.ErrCallbackExited) or an unsupported Trust gives the zero
+	// Identity and an IdentityErr.
 	ResolveIdentity IdentityResolver
 	// BrokerContract, if set, names the User Properties the broker attests
 	// (TrustBrokerAttested). Unset, every User Property is an unverified
@@ -69,8 +79,11 @@ type Transport struct {
 	BrokerContract *BrokerContract
 
 	// Logger, if set, receives the panics of OnMessage and ResolveIdentity
-	// and why a connection ended. Nil logs nothing.
+	// and why a connection ended. Nil logs nothing. It is never called on
+	// the goroutine that delivers the messages to the handlers.
 	Logger sparkplugb.Logger
+
+	dropped atomic.Uint64 // Stats.ObservationsDropped
 }
 
 var (
@@ -385,8 +398,10 @@ func (t *Transport) Subscribe(ctx context.Context, topic string, qos byte, handl
 // OnMessage asks, and gives the same answer to both: a
 // sparkplugb.PublisherIdentity that is IdentityResolved, with the Identity
 // and the ClaimSource its Trust rests on, or IdentityFailed, with the
-// resolver's error, a panic (ErrResolverPanicked) or ErrUnsupportedTrust.
-// Without ResolveIdentity the ResolveFunc is nil, and the runtimes see the
+// resolver's error, a panic (ErrResolverPanicked), a runtime.Goexit
+// (sparkplugb.ErrCallbackExited) or ErrUnsupportedTrust. The ResolveFunc
+// may be called on any goroutine, also once the handler returned; a call
+// while the other one resolves waits for its answer. Without ResolveIdentity the ResolveFunc is nil, and the runtimes see the
 // publisher IdentityUnresolved.
 func (t *Transport) SubscribeIdentity(ctx context.Context, topic string, qos byte, handler mqtt.IdentityHandler) error {
 	c, client := t.current()
@@ -451,8 +466,11 @@ func (t *Transport) disconnect(reason byte) error {
 	return nil
 }
 
-// receiver returns paho's callback for the messages of c: it hands each to
-// OnMessage, when set, and to the handlers whose filters match its topic.
+// receiver returns paho's callback for the messages of c: it queues each
+// for OnMessage, when set, and hands it to the handlers whose filters match
+// its topic. It calls none of the application's callbacks: paho delivers
+// every message of the connection on this goroutine, and reads none of the
+// connection while it waits.
 func (t *Transport) receiver(c *conn) func(paho.PublishReceived) (bool, error) {
 	return func(pr paho.PublishReceived) (bool, error) {
 		select {
@@ -462,9 +480,9 @@ func (t *Transport) receiver(c *conn) func(paho.PublishReceived) (bool, error) {
 		}
 		p := pr.Packet
 		hs := c.handlers(p.Topic)
-		in := &inbound{t: t, p: p}
+		in := newInbound(t, p)
 		if t.OnMessage != nil {
-			t.observe(c, in)
+			t.enqueue(c, in)
 		}
 		var resolve mqtt.ResolveFunc
 		if t.ResolveIdentity != nil {
@@ -506,18 +524,38 @@ func (t *Transport) metadata(p *paho.Publish) Metadata {
 }
 
 // inbound is a received message whose Metadata and Identity are made once,
-// when first asked for, by OnMessage or by a runtime's handler (ResolveFunc),
-// on the goroutine that delivers the messages of the connection.
+// when first asked for, by OnMessage or by a runtime (ResolveFunc), on
+// whichever goroutine asks first; a second one waits for the first answer.
 type inbound struct {
-	t        *Transport
-	p        *paho.Publish
+	t    *Transport
+	p    *paho.Publish
+	size int // what it holds of the connection's queue for OnMessage
+
+	mu       sync.Mutex
 	meta     *Metadata
 	resolved bool
 	id       Identity
 	err      error
 }
 
+func newInbound(t *Transport, p *paho.Publish) *inbound {
+	in := &inbound{t: t, p: p, size: len(p.Topic) + len(p.Payload)}
+	if pp := p.Properties; pp != nil {
+		in.size += len(pp.ContentType) + len(pp.ResponseTopic) + len(pp.CorrelationData)
+		for _, u := range pp.User {
+			in.size += len(u.Key) + len(u.Value)
+		}
+	}
+	return in
+}
+
 func (in *inbound) metadata() Metadata {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.metadataLocked()
+}
+
+func (in *inbound) metadataLocked() Metadata {
 	if in.meta == nil {
 		m := in.t.metadata(in.p)
 		in.meta = &m
@@ -525,11 +563,16 @@ func (in *inbound) metadata() Metadata {
 	return *in.meta
 }
 
-// identity resolves the publisher once (ResolveIdentity is set).
+// identity resolves the publisher once (ResolveIdentity is set). A resolver
+// that calls runtime.Goexit leaves the identity failed with
+// sparkplugb.ErrCallbackExited, and is not asked again.
 func (in *inbound) identity() (Identity, error) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
 	if !in.resolved {
-		in.id, in.err = in.t.resolve(in.metadata())
 		in.resolved = true
+		in.err = errResolverExited // until the resolver returns
+		in.id, in.err = in.t.resolve(in.metadataLocked())
 	}
 	return in.id, in.err
 }
@@ -556,36 +599,9 @@ func sourceOf(t Trust) ClaimSource {
 	return 0
 }
 
-// observe resolves the identity of a message and hands it to OnMessage. A
-// panic is logged. A callback that calls runtime.Goexit ends the
-// connection, and the message goes no further: observe does not return.
-func (t *Transport) observe(c *conn, in *inbound) {
-	msg := Message{Metadata: in.metadata()}
-	stage := "ResolveIdentity"
-	returned := false
-	defer func() {
-		if returned {
-			return
-		}
-		if r := recover(); r != nil {
-			t.logger().Errorf("mqtt5: OnMessage panicked: %v", r)
-			return
-		}
-		// runtime.Goexit, which a deferred function cannot stop: the
-		// goroutine that delivers the connection's messages ends here.
-		t.exited(c, stage)
-	}()
-	if t.ResolveIdentity != nil {
-		msg.Identity, msg.IdentityErr = in.identity()
-	}
-	stage = "OnMessage"
-	t.OnMessage(msg)
-	returned = true
-}
-
 // resolve calls ResolveIdentity and checks the Trust it returns against the
 // claims of the message. A panic is an error; a runtime.Goexit goes on to
-// observe.
+// the caller.
 func (t *Transport) resolve(m Metadata) (id Identity, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -601,15 +617,4 @@ func (t *Transport) resolve(m Metadata) (id Identity, err error) {
 		return Identity{}, fmt.Errorf("%w: %s", ErrUnsupportedTrust, id.Trust)
 	}
 	return id, nil
-}
-
-// exited ends the connection whose goroutine a callback ended with
-// runtime.Goexit: paho delivers no more messages on it.
-func (t *Transport) exited(c *conn, what string) {
-	t.logger().Errorf("mqtt5: %s called runtime.Goexit: ending the connection", what)
-	lost := t.release(c)
-	c.end()
-	if lost != nil {
-		lost(fmt.Errorf("%w: %w", mqtt.ErrConnectionLost, sparkplugb.ErrCallbackExited))
-	}
 }

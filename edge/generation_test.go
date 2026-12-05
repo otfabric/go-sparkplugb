@@ -5,13 +5,11 @@ package edge
 import (
 	"context"
 	"errors"
-	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/fake"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	pb "github.com/otfabric/go-sparkplugb/proto"
@@ -263,18 +261,6 @@ func TestGenerationReconnectFromCallbacks(t *testing.T) {
 			}
 		}},
 		{"lost connection", func(_ *testing.T, tr *fake.Transport, _ *Node) { tr.Lose(1) }},
-		{"Goexit in the resolver", func(_ *testing.T, tr *fake.Transport, _ *Node) {
-			// The transport's resolver runs on the transport's goroutine:
-			// its Goexit ends the connection (the callbacks of the node no
-			// longer run there since v0.11.0).
-			tr.Resolve = func(string) sparkplugb.PublisherIdentity { runtime.Goexit(); return sparkplugb.PublisherIdentity{} }
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				tr.Deliver(1, genNCMD, command(t, intMetric(t, "x", 1)))
-			}()
-			<-done
-		}},
 	} {
 		for _, from := range []string{"OnState", "OnPublish"} {
 			if from == "OnPublish" && tc.name == "lost connection" {
@@ -408,7 +394,6 @@ func TestGenerationStaleCallbacks(t *testing.T) {
 			tp, _ := topic.Parse(genNCMD)
 			n.handleCommand(1, tp, command(t, boolMetric("Node Control/Rebirth", true)), nil)
 		}},
-		{"Goexit cleanup", func(_ *testing.T, _ *fake.Transport, n *Node) { n.callbackExited(1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

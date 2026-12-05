@@ -394,7 +394,14 @@ func TestE2E_hostAuthorizeNode(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if events[0].Kind != sparkplugb.EventNodeRefused || events[0].EdgeNodeID != "stranger" || events[1].Kind != sparkplugb.EventNodeAllowed {
+	// The edge nodes are decided each in its own lane: in either order.
+	kinds := map[string]sparkplugb.NodeEventKind{}
+	for _, e := range events {
+		if e.Kind == sparkplugb.EventNodeRefused || e.Kind == sparkplugb.EventNodeAllowed {
+			kinds[e.EdgeNodeID] = e.Kind
+		}
+	}
+	if kinds["stranger"] != sparkplugb.EventNodeRefused || kinds["known"] != sparkplugb.EventNodeAllowed {
 		t.Errorf("events %+v", events)
 	}
 }

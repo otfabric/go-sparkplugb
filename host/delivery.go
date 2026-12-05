@@ -19,7 +19,7 @@ var testNew func(*App)
 // initDelivery sets up the delivery worker and the decisions of a new
 // host (policy 1.8).
 func (a *App) initDelivery() {
-	a.worker = deliver.New(&a.owned, sparkplugb.MaxQueuedNotifications, func(name string, f func()) {
+	a.worker = deliver.New(&a.owned, sparkplugb.MaxQueuedNotifications, sparkplugb.MaxQueuedNotificationBytes, func(name string, f func()) {
 		callback.Run(a.cfg.Logger, name, f)
 	})
 	a.decider = deliver.NewDecider(&a.owned, sparkplugb.MaxAbandonedDecisions)
@@ -36,12 +36,14 @@ func (a *App) initDelivery() {
 	_, a.nopMetrics = a.cfg.Metrics.(NopMetrics)
 }
 
-// post queues f, the callback name of the message t, for the delivery
-// worker. One that does not fit is dropped and counted, and the edge node of
-// t asked for a rebirth (RebirthDeliveryOverflow): its NBIRTH gives the
-// application its state again.
-func (a *App) post(t topic.Topic, name string, f func()) {
-	if a.worker.Push(name, f) {
+// post queues f, the callback name of the message t, whose payload has
+// size bytes, for the delivery worker. One that does not fit, in number
+// (MaxQueuedNotifications) or in bytes (MaxQueuedNotificationBytes), is
+// dropped and counted, and the edge node of t asked for a rebirth
+// (RebirthDeliveryOverflow): its NBIRTH gives the application its state
+// again.
+func (a *App) post(t topic.Topic, size int, name string, f func()) {
+	if a.worker.PushSized(name, size, f) {
 		return
 	}
 	a.mu.Lock()
@@ -89,6 +91,7 @@ func (a *App) DeliveryStats() sparkplugb.DeliveryStats {
 		DecisionsRunning:     running,
 		DecisionsNotAsked:    notAsked,
 	}
+	s.TransportWaitsAbandoned = a.transportWaits.Load()
 	if a.logq != nil {
 		s.LogEntriesDropped = a.logq.Dropped()
 	}
