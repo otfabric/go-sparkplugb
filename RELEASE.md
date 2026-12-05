@@ -35,8 +35,9 @@ Consumers: sparkplugbctl, sparkplugb-interop and this repository's `mqtt5` and `
 
 - C1: `TestDecisionHoldsOnlyItsEdgeNode` (host, app), `TestCommandDecisionOffTheTransport`, `TestHostStateOffTheTransport` (edge): a decision that blocks holds no message of another edge node, and not the edge node's STATE. They fail on v0.12.0.
 - C6: `TestResolverWithinTheDecision` (host, app), `TestCommandResolverWithinTheDecision` (edge): a resolver that blocks has its decision refused at `DecisionTimeout`. `TestSessionChecksForOncePerBirth` (host, app).
-- C5: `TestDecisionLanesBound` (host, app), `TestCommandLaneBound`, `TestCommandLaneBytesBound` (edge); `TestDeliveryBytesBound` (host, app), `TestCommandBytesBound` (edge), `TestWorkerByteBound` (`internal/deliver`).
-- C11: `TestDisconnectBoundsItsWaitForAPublish`, `TestPublishWaitsForTheSequenceWithinItsContext`, `TestCloseWithStalledRebirth` (edge), `TestDisconnectBoundsItsWaitForTheStateBirth`, `TestConnectWaitsForTheStateLockWithinItsContext` (host), against a fake transport that ignores its context; `TestLock` (`internal/lock`).
+- C5: `TestDecisionLanesBound`, `TestSessionChecksLanesBound` (host, app), `TestCommandLaneBound`, `TestCommandLaneBytesBound` (edge); `TestDeliveryBytesBound` (host, app), `TestCommandBytesBound` (edge), `TestWorkerByteBound` (`internal/deliver`).
+- C11: `TestDisconnectBoundsItsWaitForAPublish`, `TestPublishWaitsForTheSequenceWithinItsContext`, `TestCloseWithStalledRebirth` (edge), `TestDisconnectBoundsItsWaitForTheStateBirth`, `TestConnectWaitsForTheStateLockWithinItsContext` (host), against a fake transport that ignores its context; `TestPublishWaitsForTheSequenceWithinItsContext` covers every publish and `Rebirth`; `TestLock` (`internal/lock`).
+- C7: `TestLaneOfAnEndedConnection` (host, app): the messages waiting in a lane when their connection ends are dropped and counted.
 - `mqtt`: `TestConnectWithHungTLSCallback` against a TLS listener on loopback, `TestTLSConfigCallbacks`, `TestTLSCallbackBudget`.
 - C10: `TestCommandPublisherResolverExits` (edge), `TestNodePublisherResolverFails` (host, app): a resolver's `Goexit` refuses its decision and the connection goes on. `TestDisconnectOfStaleConnection` (edge, host, app) replaces `TestCallbackExitedOnStaleConnection`.
 

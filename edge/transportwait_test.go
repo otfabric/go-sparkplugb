@@ -81,6 +81,19 @@ func TestPublishWaitsForTheSequenceWithinItsContext(t *testing.T) {
 		if err := n.PublishNodeData(ctx, data); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("publish behind the stalled one: %v, want its ctx's error", err)
 		}
+		for name, publish := range map[string]func(context.Context) error{
+			"PublishBirth":       func(ctx context.Context) error { return n.PublishBirth(ctx, data) },
+			"PublishDeviceBirth": func(ctx context.Context) error { return n.PublishDeviceBirth(ctx, "d", data) },
+			"PublishDeviceData":  func(ctx context.Context) error { return n.PublishDeviceData(ctx, "d", data) },
+			"PublishDeviceDeath": func(ctx context.Context) error { return n.PublishDeviceDeath(ctx, "d") },
+			"Rebirth":            n.Rebirth,
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			if err := publish(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s behind the stalled publish: %v, want its ctx's error", name, err)
+			}
+			cancel()
+		}
 		third := async(func() error { return n.PublishNodeData(context.Background(), data) })
 		synctest.Wait()
 		if err := n.Close(context.Background()); err != nil {

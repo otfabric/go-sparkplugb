@@ -260,3 +260,71 @@ func TestDecisionLanesBound(t *testing.T) {
 		}
 	})
 }
+
+// TestSessionChecksLanesBound (C5): with SessionChecksFor set and no
+// AuthorizeNode, an NBIRTH that finds every lane taken is applied at once
+// with the default SessionChecks, not asked, and counted.
+func TestSessionChecksLanesBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var asked atomic.Int32
+		a, tr := admissionRig(t, func(c *Config) {
+			c.DecisionTimeout = time.Minute
+			c.SessionChecksFor = func(_, _ string) sparkplugb.SessionChecks {
+				asked.Add(1)
+				<-release
+				return 0
+			}
+		})
+		birth := sessMsg(0, 100, payload.BdSeqMetric(1))
+		for i := range sparkplugb.MaxDecisionLanes {
+			deliverTimed(tr, topic.NBIRTH, "n"+string(rune('a'+i)), birth)
+		}
+		synctest.Wait()
+		if d := deliverTimed(tr, topic.NBIRTH, "other", birth); d != 0 {
+			t.Errorf("the transport's goroutine was held %v", d)
+		}
+		synctest.Wait()
+		if a.GetNode("g1", "other") == nil {
+			t.Error("the NBIRTH beyond the lanes was not applied")
+		}
+		if n := asked.Load(); n != int32(sparkplugb.MaxDecisionLanes) {
+			t.Errorf("SessionChecksFor asked %d times, want %d", n, sparkplugb.MaxDecisionLanes)
+		}
+		if s := a.DeliveryStats(); s.DecisionsNotAsked != 1 {
+			t.Errorf("DecisionsNotAsked %d, want 1", s.DecisionsNotAsked)
+		}
+		close(release)
+		synctest.Wait()
+	})
+}
+
+// TestLaneOfAnEndedConnection (C7): the messages that wait in a lane when
+// their connection ends are not applied: the one whose decision returns
+// after the end, and the one behind it, are dropped and counted.
+func TestLaneOfAnEndedConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		a, tr := admissionRig(t, func(c *Config) {
+			c.DecisionTimeout = time.Minute
+			c.SessionChecksFor = func(_, _ string) sparkplugb.SessionChecks {
+				<-release
+				return 0
+			}
+		})
+		deliverTimed(tr, topic.NBIRTH, "slow", sessMsg(0, 100, payload.BdSeqMetric(1)))
+		deliverTimed(tr, topic.NDATA, "slow", sessMsg(1, 101))
+		synctest.Wait()
+		tr.Lose(tr.Conn())
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		a.waitLanes()
+		if a.GetNode("g1", "slow") != nil {
+			t.Error("the NBIRTH of the ended connection was applied")
+		}
+		if n := a.lateDropped.Load(); n != 2 {
+			t.Errorf("lateDropped %d, want 2", n)
+		}
+	})
+}
