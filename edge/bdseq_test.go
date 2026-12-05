@@ -441,8 +441,15 @@ func TestCloseWithBlockedStore(t *testing.T) {
 
 // inStack reports whether a goroutine runs fn.
 func inStack(fn string) bool {
-	buf := make([]byte, 1<<20)
-	return strings.Contains(string(buf[:runtime.Stack(buf, true)]), fn)
+	// The whole dump: with -count, the goroutines that earlier runs of the
+	// package left (nodes their tests do not close) make it grow past any
+	// fixed size, and a cut one misses the goroutine.
+	for size := 1 << 20; ; size *= 2 {
+		buf := make([]byte, size)
+		if n := runtime.Stack(buf, true); n < size {
+			return strings.Contains(string(buf[:n]), fn)
+		}
+	}
 }
 
 // TestConnectEndedDuringStore: a Disconnect while the store runs ends that
