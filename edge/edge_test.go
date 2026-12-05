@@ -1630,6 +1630,115 @@ func TestPrimaryHostStateDuringSubscribe(t *testing.T) {
 	}
 }
 
+// retainingTransport keeps the last retained message of each topic and
+// delivers it when a handler subscribes to that topic, before Subscribe
+// returns, as a broker does with the primary host's STATE (Sparkplug B
+// 3.0: QoS 1, retained). Its holdAt-th Subscribe to a STATE topic waits
+// for release, after closing entered.
+type retainingTransport struct {
+	*mockTransport
+	rmu       sync.Mutex
+	retained  map[string][]byte
+	stateSubs int
+	holdAt    int
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func newRetainingTransport(holdAt int) *retainingTransport {
+	return &retainingTransport{
+		mockTransport: newMockTransport(),
+		retained:      map[string][]byte{},
+		holdAt:        holdAt,
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+}
+
+// publishRetained is a retained publish to t: the broker keeps it and
+// delivers it to the subscriptions there are now.
+func (r *retainingTransport) publishRetained(t string, data []byte) {
+	r.rmu.Lock()
+	r.retained[t] = data
+	r.rmu.Unlock()
+	r.deliver(t, data)
+}
+
+func (r *retainingTransport) Subscribe(ctx context.Context, t string, qos byte, h mqtt.MessageHandler) error {
+	if strings.HasPrefix(t, "spBv1.0/STATE/") {
+		r.rmu.Lock()
+		r.stateSubs++
+		hold := r.stateSubs == r.holdAt
+		r.rmu.Unlock()
+		if hold {
+			close(r.entered)
+			<-r.release
+		}
+	}
+	if err := r.mockTransport.Subscribe(ctx, t, qos, h); err != nil {
+		return err
+	}
+	r.rmu.Lock()
+	data, ok := r.retained[t]
+	r.rmu.Unlock()
+	if ok {
+		h(t, data)
+	}
+	return nil
+}
+
+// TestRetainedStateBeforeTheWalkSubscribes: the primary host comes back
+// online while the walk's connection waits for it but has not subscribed
+// to its STATE yet. The STATE reaches only the connection before, which
+// ignores it; the broker retains it and delivers it on the walk's
+// subscription, and the node goes online.
+func TestRetainedStateBeforeTheWalkSubscribes(t *testing.T) {
+	tr := newRetainingTransport(2) // the walk's STATE Subscribe is held
+	cfg := testConfig()
+	cfg.PrimaryHostID = "myHost"
+	n, err := New(tr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	defer n.Close(ctx)
+	stateTopic := topic.ForState("myHost")
+	state := func(online bool, ts int64) []byte {
+		b, _ := json.Marshal(statePayload{Online: online, Timestamp: ts})
+		return b
+	}
+
+	tr.publishRetained(stateTopic, state(true, 1))
+	if err := n.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n.State() != Online {
+		t.Fatalf("state = %s, want online: the retained STATE comes with the subscription", n.State())
+	}
+	m, _ := payload.NewMetric("x", pb.DataType_Int32, int32(0))
+	if err := n.PublishBirth(ctx, []*pb.Payload_Metric{m}); err != nil {
+		t.Fatal(err)
+	}
+
+	tr.publishRetained(stateTopic, state(false, 2))
+	<-tr.entered // the walk waits for the host, its STATE not subscribed yet
+	if n.State() != WaitingForPrimaryHost {
+		t.Fatalf("state = %s, want waiting for the primary host", n.State())
+	}
+	tr.publishRetained(stateTopic, state(true, 3))
+	if n.State() != WaitingForPrimaryHost {
+		t.Fatalf("state = %s: the connection before took the STATE", n.State())
+	}
+	close(tr.release)
+	eventually(t, "the end of the walk", func() bool { return walkDone(n) })
+	if n.State() != Online {
+		t.Fatalf("state = %s, want online: the retained STATE comes with the walk's subscription", n.State())
+	}
+	if err := n.PublishBirth(ctx, []*pb.Payload_Metric{m}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConnectPassesCredentials(t *testing.T) {
 	tr := newMockTransport()
 	n, err := New(tr, Config{GroupID: "g", EdgeNodeID: "n", BrokerURL: "tcp://b:1883", Username: "u", Password: "p"})
