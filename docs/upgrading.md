@@ -4,6 +4,17 @@ What to check before an upgrade. [RELEASE.md](../RELEASE.md) has every change; t
 
 The module is on v0: a minor release can change behaviour, and says so under "Breaking".
 
+## To v0.15.0
+
+| Change | What to do |
+|---|---|
+| `New` of `edge`, `host` and `app` rejects a `Config.DecisionTimeout` above `sparkplugb.MaxDecisionTimeout` (1 min) with an error that matches `sparkplugb.ErrInvalidConfig` | Set at most one minute. A decision that needs longer answers from state the program keeps up to date on its own goroutine (`AuthorizeNode` reads an allow list, say); a `RetryPolicy` returns at once with the wait the walk should make (`return true, 5 * time.Minute`) |
+| `Close` called from a callback of another runtime's delivery worker does not wait for this runtime's worker while it delivers a callback: what this runtime has queued (its `OnState` with `Disconnected` and `Closed`, say) is dropped and counted (`DeliveryStats().NotificationsDropped`) instead of being delivered within `MaxCloseDrain` | Close the other runtime from a goroutine of its own (`go other.Close(ctx)`), or after the callback returned |
+| `Close` counts the callback that called it in `DeliveryStats().CallbacksAbandoned` and `CallbacksLeftRunning` until it returns, and in its `close: N goroutines left running in application code` entry | Nothing, unless the program expects N, or `LogEntriesDropped`, to be 0 after such a `Close` |
+| A transport whose code calls its runtime's `Connect` or `Close` from within a call the runtime made is recognised by the context it was given, not by its goroutine | Pass the call's context, or one made from it (`context.WithoutCancel(ctx)`), to `Connect` or `Close` |
+| An edge node's configured `RetryPolicy` that gives no answer stops the walk to another server: one that does not return within `DecisionTimeout`, panics, calls `runtime.Goexit`, or is not asked while `sparkplugb.MaxAbandonedDecisions` earlier calls still run. `sparkplugb.ExponentialBackoff{}` no longer decides in its place; it decides only when no `RetryPolicy` is configured. A call abandoned at `DecisionTimeout` stays counted in `RetryDecisionsRunning` until it returns, and its answer is then ignored (`RetryDecisionsLate`). `Node.WalkErr` says why the walk stopped | Answer within `DecisionTimeout`, and handle the policy's own failures inside `ShouldRetry`: a policy that wants the walk to go on when its own evaluation fails (a lookup that times out, an error) catches that and returns its answer (`return true, 30 * time.Second`). After the walk stopped the node is `Disconnected`; read `WalkErr` and call `Connect` when the program decides to. No option makes a failed evaluation count as a retry |
+| mqtt5/v0.5.0: an entry on which the `Logger` panics or calls `runtime.Goexit` is counted in `Stats().LogEntriesDropped` | Nothing, unless the program reads `LogEntriesDropped` as the number of entries that found the queue full |
+
 ## To v0.14.0
 
 | Change | What to do |

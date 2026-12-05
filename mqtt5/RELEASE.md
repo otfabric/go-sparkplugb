@@ -4,6 +4,36 @@ The releases of the module `github.com/otfabric/go-sparkplugb/mqtt5`, tagged
 `mqtt5/vX.Y.Z` by the Release workflow with `module: mqtt5`. The root module's
 releases are in [../RELEASE.md](../RELEASE.md).
 
+## v0.5.0
+
+**Date:** 2026-12-05
+**Previous release:** mqtt5/v0.4.0
+
+A `Logger` panic's lost entry is counted, as is one lost to `runtime.Goexit`, with the entries the queue had no room for. Two corrections to earlier notes. A minor release: what `Stats().LogEntriesDropped` counts changes.
+
+Consumers: no otfabric repository requires the module outside this repository (an organisation search for `go-sparkplugb/mqtt5`); the root module's `interop` module uses the working tree. The module still requires go-sparkplugb v0.13.0; it works with v0.15.0, whose `DeliveryStats` it does not read.
+
+**Correction to mqtt5/v0.3.0.** Its notes listed the move of the `TLSConfig` callbacks under "Fixed". The move changes the goroutine the callbacks run on and adds a way for the handshake to fail, so it belonged under "Breaking", as the root module's v0.13.0 lists the same change of `mqtt.PahoTransport`:
+
+- **`TLSConfig`'s `VerifyPeerCertificate`, `VerifyConnection`, `GetClientCertificate` and `EncryptedClientHelloRejectionVerify` run on a goroutine of their own, on copies of what the handshake gives them, waited for within the Connect's `ctx` and `ConnectTimeout`** (since mqtt5/v0.3.0). One that has not returned by then fails the handshake and goes on unwaited for; at most `MaxAbandonedTLSCallbacks` (4) run so, after which the next fails at once, not called (`Stats().TLSCallbacksAbandoned`, `TLSCallbacksRunning`, `TLSCallbacksNotCalled`). A panic or a `runtime.Goexit` in one fails the handshake (`sparkplugb.ErrCallbackExited` for the latter). Before, they ran on the goroutine that called `Connect`, an edge node's walk to another server included, which waited for them without bound. Who notices: a callback that relies on the goroutine that called `Connect` (a lock that goroutine holds, state bound to it), one that keeps what it is given and expects the handshake's own values, or one slower than `ConnectTimeout`. Migration: keep no state on the calling goroutine, copy what the callback keeps, and answer within `ConnectTimeout` or raise it. No option brings back the wait without bound.
+
+**Correction to mqtt5/v0.4.0.** The second Breaking entry, the bound of `MaxQueuedLogEntries`, had no before, no who-notices and no migration line; they are added there.
+
+### Breaking
+
+- **An entry on which the `Logger` panics or calls `runtime.Goexit` is counted in `Stats().LogEntriesDropped`.** Before, such an entry was lost uncounted, and `LogEntriesDropped` counted only the entries the queue had no room for. Who notices: a program that reads `LogEntriesDropped` as the number of entries that found `MaxQueuedLogEntries` waiting. Migration: none needed; both are entries the `Logger` did not write.
+
+### Documentation
+
+- The doc comments of `Logger` and `MaxQueuedLogEntries`, README.md; in the root module: OBSERVABILITY.md, SECURITY.md (resource limits), TESTING.md (C10 and the lifecycle matrix's `mqtt5.Transport` column).
+
+### Tests
+
+- `TestLoggerExits` checks that both lost entries are counted; it fails on mqtt5/v0.4.0 ("LogEntriesDropped 0, want 2").
+- `TestDisconnectFromTwoGoroutines` (L2): two `Disconnect`s at once end the connection once.
+
+---
+
 ## v0.4.0
 
 **Date:** 2026-12-05
@@ -16,7 +46,7 @@ Consumers: no otfabric repository requires the module outside this repository (a
 ### Breaking
 
 - **`OnConnectionLost` is called before the `Logger`'s entry for the end of the connection, which is written on a goroutine of the transport, not on the one that reports the end.** Before, the entry was written first, on that goroutine, and `OnConnectionLost` waited for the `Logger` to return. Who notices: a program that relied on the "connection lost" line coming before its own reaction to `OnConnectionLost`. Migration: none needed; order such lines by their content, not by their arrival. No option brings back the old order: it would make the report of the end wait for the `Logger`.
-- **At most `MaxQueuedLogEntries` (64) of these entries wait for the `Logger`**; the next are not written, and counted (`Stats().LogEntriesDropped`). A `Logger` that panics or calls `runtime.Goexit` loses its entry only.
+- **At most `MaxQueuedLogEntries` (64) of these entries wait for the `Logger`**; the next are not written, and counted (`Stats().LogEntriesDropped`). A `Logger` that panics or calls `runtime.Goexit` loses its entry only. Before, every entry was written, on the goroutine that reported the end. Who notices: a program whose `Logger` is held while more than 64 connections end. Migration: read `Stats().LogEntriesDropped` for the entries not written; a `Logger` that must see every one returns at once (hands the entry to a queue of its own). No option removes the bound. (Migration line added in v0.5.0.)
 
 ### Added
 
@@ -56,7 +86,7 @@ No application code runs on the goroutine that delivers a connection's messages 
 
 ### Fixed
 
-- **`TLSConfig`'s `VerifyPeerCertificate`, `VerifyConnection`, `GetClientCertificate` and `EncryptedClientHelloRejectionVerify` are waited for within the Connect.** They run on a goroutine of their own, on copies of what the handshake gives them, within the Connect's `ctx` and `ConnectTimeout`. One that has not returned by then fails the handshake and goes on unwaited for; at most `MaxAbandonedTLSCallbacks` (4, new) run so, after which the next fails at once, not called. `Stats` counts them: `TLSCallbacksAbandoned`, `TLSCallbacksRunning`, `TLSCallbacksNotCalled` (new). A panic or a `runtime.Goexit` in one fails the handshake (`sparkplugb.ErrCallbackExited` for the latter). Before, they ran on the goroutine that called `Connect`, an edge node's walk to another server included, which waited for them without bound, and with it the transport's next Connect and the edge node's next connection and `Close`.
+- The `TLSConfig` callbacks are waited for within the Connect: moved to **Correction to mqtt5/v0.3.0** under [v0.5.0](#v050), as a Breaking entry; it changes the goroutine they run on and adds a failure mode.
 
 ### Changed
 

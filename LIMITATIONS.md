@@ -34,6 +34,11 @@ evidence in [INTEROPERABILITY.md](INTEROPERABILITY.md).
   `RequestRebirth`) are not bound to a connection: one on its way when the
   connection is replaced may go out on the next. They are not part of a
   Sparkplug session of the host.
+- An edge node with a `PrimaryHostID` relies on the host's STATE being
+  retained, as Sparkplug B 3.0 requires: with a host that publishes it
+  non-retained, an online STATE sent before the node subscribes (after a
+  connect or a walk to another server) is not seen, and the node waits in
+  `WaitingForPrimaryHost` for the next one.
 
 ## Decisions and facts
 

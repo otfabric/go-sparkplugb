@@ -91,6 +91,7 @@ func (a *Application) DeliveryStats() sparkplugb.DeliveryStats {
 		DecisionsRunning:     running,
 		DecisionsNotAsked:    notAsked,
 	}
+	s.CallbacksLeftRunning, s.CallbacksAbandoned = a.owned.Account()
 	if a.logq != nil {
 		s.LogEntriesDropped = a.logq.Dropped()
 	}

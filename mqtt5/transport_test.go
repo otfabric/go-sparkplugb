@@ -405,6 +405,35 @@ func TestDisconnect(t *testing.T) {
 	}
 }
 
+// TestDisconnectFromTwoGoroutines (L2): two Disconnects at once both
+// return nil; the connection ends once, with one DISCONNECT and one
+// OnConnectionLost.
+func TestDisconnectFromTwoGoroutines(t *testing.T) {
+	b := startFakeBroker(t)
+	var lost lostLog
+	tr := New()
+	connect(t, tr, opts(b, "c", &lost))
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Go(func() { errs <- tr.Disconnect(context.Background()) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("Disconnect: %v", err)
+		}
+	}
+	waitUntil(t, "the DISCONNECT", func() bool { return len(b.disconnects()) == 1 })
+	if errs := lost.get(); len(errs) != 1 {
+		t.Errorf("OnConnectionLost called %d times, want once", len(errs))
+	}
+	if d := b.disconnects(); len(d) != 1 {
+		t.Errorf("DISCONNECTs %v, want one", d)
+	}
+}
+
 func TestReceiverAfterTheEnd(t *testing.T) {
 	var got received
 	tr := New()

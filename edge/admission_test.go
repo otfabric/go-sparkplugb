@@ -154,7 +154,7 @@ func TestCommandLaneBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		r := newLaneRig(t, func(c *Config) {
-			c.DecisionTimeout = time.Hour
+			c.DecisionTimeout = sparkplugb.MaxDecisionTimeout
 			c.AuthorizeCommand = func(_ context.Context, cmd Command) error {
 				if cmd.ID == 1 {
 					<-release
@@ -194,7 +194,7 @@ func TestCommandLaneBytesBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		r := newLaneRig(t, func(c *Config) {
-			c.DecisionTimeout = time.Hour
+			c.DecisionTimeout = sparkplugb.MaxDecisionTimeout
 			c.AuthorizeCommand = func(_ context.Context, cmd Command) error {
 				if cmd.ID == 1 {
 					<-release

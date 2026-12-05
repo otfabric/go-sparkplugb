@@ -9,10 +9,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	pb "github.com/otfabric/go-sparkplugb/proto"
 	"github.com/otfabric/go-sparkplugb/topic"
@@ -331,6 +333,62 @@ func TestCloseFromTheWalk(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCloseFromTheTransportOnTheWalk: the application's transport, called
+// by the walk on a goroutine of the node, calls Close with the context it
+// was given (made from it, without its cancellation): Close recognises the
+// walk by that context, does not wait for it, and accounts for it until it
+// returns. Nothing identifies the goroutine.
+func TestCloseFromTheTransportOnTheWalk(t *testing.T) {
+	e := newEventTransport()
+	tr := &closingTransport{eventTransport: e}
+	var n *Node
+	closed := make(chan error, 1)
+	cfg := testConfig()
+	cfg.PrimaryHostID = "host"
+	n, err := New(tr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := n.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	subscribedTo(t, e, topic.ForState("host"))
+	e.deliver(topic.ForState("host"), hostState(true, 1))
+	if s := n.State(); s != Online {
+		t.Fatalf("state %s, want online", s)
+	}
+	var abandoned uint64
+	tr.close.Store(func(ctx context.Context) {
+		err := n.Close(context.WithoutCancel(ctx))
+		abandoned = n.DeliveryStats().CallbacksAbandoned
+		closed <- err
+	})
+	e.deliver(topic.ForState("host"), hostState(false, 2))
+	if err := wait(t, "Close called from the transport during the walk", closed); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	eventually(t, "the end of the walk", func() bool { return n.ownWork() == 0 })
+	if s := n.State(); s != Closed || abandoned < 1 {
+		t.Errorf("state %s, CallbacksAbandoned %d after Close; want closed, the walk counted", s, abandoned)
+	}
+}
+
+// closingTransport calls close, once it is set, from its Connect, with the
+// context of the Connect.
+type closingTransport struct {
+	*eventTransport
+	close atomic.Value // func(context.Context)
+	once  sync.Once
+}
+
+func (c *closingTransport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
+	if f, ok := c.close.Load().(func(context.Context)); ok {
+		c.once.Do(func() { f(ctx) })
+	}
+	return c.eventTransport.Connect(ctx, opts)
 }
 
 // closingMetrics calls close from OnConnect.

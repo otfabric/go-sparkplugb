@@ -9,23 +9,21 @@
 // Disconnect, publish or Subscribe of generation N never reaches the
 // connection of generation N+1.
 //
-// The work of a generation on the transport may call the application's
-// code on the same goroutine: a transport may deliver a message, or report
-// a lost connection, within Subscribe or Disconnect, and the runtime then
-// runs its callbacks, which may call Connect. WaitBefore does not wait for
-// work on the goroutine it is called on, which goes on once the callback
-// returns, as routine.Group.Wait does not wait for its caller's goroutine.
-// Publishes (Add, Done) are counted without their goroutine, which costs
-// nothing on the path of a publish: a Connect called on a goroutine that is
-// in the middle of a publish waits for that publish, for as long as its
-// context allows.
+// The work of a generation on the transport is the transport's code, which
+// may call the runtime's Connect before it returns. Begin returns a context
+// that carries the work, which the runtime passes to the transport for it:
+// WaitBefore does not wait for work its own context carries, which goes on
+// once that Connect returns. Nothing else tells the work of one goroutine
+// from another's: a Connect with a context that does not carry the work it
+// is called within waits for it within that context. Publishes (Add, Done)
+// are counted without a context, which costs nothing on the path of a
+// publish: a Connect called within a publish waits for that publish, for as
+// long as its context allows.
 package generation
 
 import (
 	"context"
 	"sync"
-
-	"github.com/otfabric/go-sparkplugb/internal/routine"
 )
 
 // Tracker records the work of the generations on a transport. Its zero
@@ -41,20 +39,35 @@ type Tracker struct {
 type Work struct {
 	t   *Tracker
 	gen uint64
-	g   uint64 // the goroutine that does it, 0 when unknown
+	in  *Work // the work whose context Begin was given, if any
 }
 
-// Begin records work of generation gen on the transport, done on the
-// calling goroutine.
-func (t *Tracker) Begin(gen uint64) *Work {
-	w := &Work{t: t, gen: gen, g: routine.ID()}
+type workKey struct{}
+
+// Begin records work of generation gen on the transport, and returns ctx
+// carrying it (and the work ctx carries already), the context of that work:
+// a WaitBefore with that context, or one made from it, does not wait for it.
+func (t *Tracker) Begin(ctx context.Context, gen uint64) (*Work, context.Context) {
+	in, _ := ctx.Value(workKey{}).(*Work)
+	w := &Work{t: t, gen: gen, in: in}
 	t.mu.Lock()
 	if t.work == nil {
 		t.work = make(map[*Work]struct{})
 	}
 	t.work[w] = struct{}{}
 	t.mu.Unlock()
-	return w
+	return w, context.WithValue(ctx, workKey{}, w)
+}
+
+// carries reports whether w is the work that ctx carries (Begin), or one
+// it was begun within.
+func carries(ctx context.Context, w *Work) bool {
+	for c, _ := ctx.Value(workKey{}).(*Work); c != nil; c = c.in {
+		if c == w {
+			return true
+		}
+	}
+	return false
 }
 
 // End ends the work. Calling it again does nothing.
@@ -116,16 +129,16 @@ func (t *Tracker) Idle() bool {
 	return len(t.work) == 0 && t.inflight == 0
 }
 
-// busyBefore reports whether a generation before gen has work on the
-// transport, other than on goroutine self, or a publish is under way.
-func (t *Tracker) busyBefore(gen, self uint64) bool {
+// runningBefore reports whether a generation before gen has work on the
+// transport, other than the work ctx carries, or a publish is under way.
+func (t *Tracker) runningBefore(ctx context.Context, gen uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.inflight > 0 {
 		return true
 	}
 	for w := range t.work {
-		if w.gen < gen && (self == 0 || w.g != self) {
+		if w.gen < gen && !carries(ctx, w) {
 			return true
 		}
 	}
@@ -134,12 +147,11 @@ func (t *Tracker) busyBefore(gen, self uint64) bool {
 
 // WaitBefore returns nil once no generation before gen has work on the
 // transport and no publish is under way, or ctx.Err() when ctx ends first.
-// It does not wait for work on the calling goroutine.
+// It does not wait for the work that ctx carries (Begin).
 func (t *Tracker) WaitBefore(ctx context.Context, gen uint64) error {
-	self := routine.ID()
 	for {
 		ch := t.Changed()
-		if !t.busyBefore(gen, self) {
+		if !t.runningBefore(ctx, gen) {
 			return nil
 		}
 		select {

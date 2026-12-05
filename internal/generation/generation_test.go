@@ -24,7 +24,7 @@ func TestWaitBefore(t *testing.T) {
 		// for it, generation 1 does not.
 		started, stop := make(chan struct{}), make(chan struct{})
 		go func() {
-			w := tr.Begin(1)
+			w, _ := tr.Begin(context.Background(), 1)
 			close(started)
 			<-stop
 			w.End()
@@ -56,22 +56,36 @@ func TestWaitBefore(t *testing.T) {
 	})
 }
 
-// Work on the calling goroutine is not waited for: a Connect from a callback
-// that the transport runs within the work of an earlier connection.
-func TestWaitBeforeOwnGoroutine(t *testing.T) {
-	var tr Tracker
-	w := tr.Begin(1)
-	if err := tr.WaitBefore(context.Background(), 2); err != nil {
-		t.Fatal(err)
-	}
-	if tr.Idle() {
-		t.Error("idle during the work")
-	}
-	w.End()
-	w.End() // again: nothing
-	if !tr.Idle() {
-		t.Error("not idle once the work ended")
-	}
+// The work a context carries is not waited for: a Connect that the
+// transport's code calls from within the runtime's work, with the context
+// it was given for it, or one made from it. With another context
+// the work is waited for, within that context.
+func TestWaitBeforeOwnWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var tr Tracker
+		w, wctx := tr.Begin(context.Background(), 1)
+		if err := tr.WaitBefore(wctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		inner, ictx := tr.Begin(context.WithoutCancel(wctx), 1)
+		if err := tr.WaitBefore(ictx, 2); err != nil {
+			t.Fatalf("WaitBefore within work begun within work: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := tr.WaitBefore(ctx, 2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("WaitBefore without the work's context: %v", err)
+		}
+		inner.End()
+		if tr.Idle() {
+			t.Error("idle during the work")
+		}
+		w.End()
+		w.End() // again: nothing
+		if !tr.Idle() {
+			t.Error("not idle once the work ended")
+		}
+	})
 }
 
 // A publish under way (Add) is waited for, on any goroutine.

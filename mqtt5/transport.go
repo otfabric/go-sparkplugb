@@ -93,7 +93,9 @@ type Transport struct {
 	// connection ended is written after OnConnectionLost was called, on a
 	// goroutine of the transport, and at most MaxQueuedLogEntries of these
 	// entries wait for it, the rest dropped and counted
-	// (Stats.LogEntriesDropped; since mqtt5/v0.4.0).
+	// (Stats.LogEntriesDropped; since mqtt5/v0.4.0). Such an entry on which
+	// the Logger panics or calls runtime.Goexit is lost, and counted there
+	// too (since mqtt5/v0.5.0).
 	Logger sparkplugb.Logger
 
 	dropped atomic.Uint64 // Stats.ObservationsDropped

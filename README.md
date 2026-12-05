@@ -333,7 +333,7 @@ MQTT_BROKER=tcp://localhost:1883 go run ./examples/edge-node
 | `ClientID` | `string` | `sparkplug_<group>_<node>` | MQTT client ID |
 | `PrimaryHostID` | `string` | | Primary Host Application ID, as `GroupID`: births wait for its STATE online; its STATE offline makes the node disconnect and walk to the next server |
 | `BdSeqStore` | `BdSeqStore` | in memory | Where `bdSeq` is kept across restarts |
-| `RetryPolicy` | `sparkplugb.RetryPolicy` | `ExponentialBackoff{}` | Reconnect policy while walking servers |
+| `RetryPolicy` | `sparkplugb.RetryPolicy` | `ExponentialBackoff{}` | Reconnect policy while walking servers; a configured one that gives no answer within `DecisionTimeout` (or panics) stops the walk (`Node.WalkErr`) |
 | `Logger` | `sparkplugb.Logger` | none | Logger (`NewSlogLogger`, `NewStdLogger`) |
 | `Metrics` | `edge.Metrics` | none | Connect, publish, message and state-change callbacks |
 | `OnState` | `func` | | State change callback, called without the node's locks held: it may call the node, and publishes the NBIRTH when the state becomes `Online` |

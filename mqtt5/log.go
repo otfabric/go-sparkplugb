@@ -6,7 +6,9 @@ import "sync"
 
 // MaxQueuedLogEntries bounds the entries of a Transport that wait for its
 // Logger, why each connection ended (since mqtt5/v0.4.0): beyond it, an entry
-// is not written, and counted (Stats.LogEntriesDropped).
+// is not written, and counted (Stats.LogEntriesDropped). An entry on which
+// the Logger panics or calls runtime.Goexit is lost, and counted there too
+// (since mqtt5/v0.5.0; before, it was lost uncounted).
 const MaxQueuedLogEntries = 64
 
 // logLane is the queue of a transport's entries that wait for its Logger,
@@ -65,11 +67,13 @@ func (l *logLane) next() (logEntry, bool) {
 
 // writeLogs writes the queued entries, in order, until none waits. A Logger
 // that panics loses its entry; one that ends the goroutine (runtime.Goexit)
-// too, and the next entries go on on a new goroutine.
+// too, and the next entries go on on a new goroutine. Each entry lost so is
+// counted with the dropped ones.
 func (t *Transport) writeLogs() {
 	returned := false
 	defer func() {
 		if !returned {
+			t.logs.lost()
 			go t.writeLogs()
 		}
 	}()
@@ -83,7 +87,20 @@ func (t *Transport) writeLogs() {
 	}
 }
 
+// writeLog writes e. A Logger that panics loses e, counted; one that calls
+// runtime.Goexit is counted by writeLogs.
 func (t *Transport) writeLog(e logEntry) {
-	defer func() { _ = recover() }() // a Logger that panics loses its entry
+	defer func() {
+		if recover() != nil {
+			t.logs.lost()
+		}
+	}()
 	t.Logger.Infof(e.format, e.args...)
+}
+
+// lost counts an entry the Logger did not return from (Stats.LogEntriesDropped).
+func (l *logLane) lost() {
+	l.mu.Lock()
+	l.dropped++
+	l.mu.Unlock()
 }

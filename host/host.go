@@ -138,7 +138,9 @@ type Config struct {
 	// with the publisher's resolution, and SessionChecksFor, each on the
 	// lane of its edge node, which the transport's goroutine does not wait
 	// for (since v0.13.0; admission.go).
-	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
+	// Zero is sparkplugb.DefaultDecisionTimeout; above
+	// sparkplugb.MaxDecisionTimeout, New returns an error that matches
+	// sparkplugb.ErrInvalidConfig (since v0.15.0). A decision that does not
 	// return in time has refused, and SessionChecksFor gives SessionChecks;
 	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).
 	DecisionTimeout time.Duration
@@ -292,6 +294,9 @@ func New(transport mqtt.Transport, cfg Config) (*App, error) {
 	if cfg.Password != "" && cfg.Username == "" {
 		return nil, errors.New("sparkplugb: Password requires Username")
 	}
+	if cfg.DecisionTimeout > sparkplugb.MaxDecisionTimeout {
+		return nil, fmt.Errorf("%w: DecisionTimeout %v is above MaxDecisionTimeout (%v)", sparkplugb.ErrInvalidConfig, cfg.DecisionTimeout, sparkplugb.MaxDecisionTimeout)
+	}
 	if cfg.BrokerURL == "" && len(cfg.ServerURLs) == 0 {
 		return nil, errors.New("sparkplugb: BrokerURL or ServerURLs required")
 	}
@@ -374,21 +379,23 @@ func (a *App) Connect(ctx context.Context) error {
 
 		OnConnectionLost: a.makeConnLostHandler(gen),
 	}
-	if err := a.use(gen, func() error { return a.transport.Connect(ctx, opts) }); err != nil {
+	if err := a.use(ctx, gen, func(ctx context.Context) error { return a.transport.Connect(ctx, opts) }); err != nil {
 		return a.connectFailed(gen, fmt.Errorf("sparkplugb: host connect: %w", err))
 	}
 	if a.connEnded(gen) {
 		return a.abortConnect(ctx, gen, false, errConnectEnded)
 	}
 
-	if err := a.use(gen, func() error { return ident.Subscribe(ctx, a.transport, stateTopic, 1, handler) }); err != nil {
+	if err := a.use(ctx, gen, func(ctx context.Context) error { return ident.Subscribe(ctx, a.transport, stateTopic, 1, handler) }); err != nil {
 		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: subscribe STATE: %w", err))
 	}
 	if a.connEnded(gen) {
 		return a.abortConnect(ctx, gen, false, errConnectEnded)
 	}
 
-	if err := a.use(gen, func() error { return ident.Subscribe(ctx, a.transport, topic.Namespace+"/#", 1, handler) }); err != nil {
+	if err := a.use(ctx, gen, func(ctx context.Context) error {
+		return ident.Subscribe(ctx, a.transport, topic.Namespace+"/#", 1, handler)
+	}); err != nil {
 		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
 	}
 
@@ -402,7 +409,7 @@ func (a *App) Connect(ctx context.Context) error {
 		return a.abortConnect(ctx, gen, false, errConnectEnded)
 	}
 	birthPayload, _ := json.Marshal(statePayload{Online: true, Timestamp: ts})
-	if err := a.use(gen, func() error { return a.transport.Publish(ctx, stateTopic, 1, true, birthPayload) }); err != nil {
+	if err := a.use(ctx, gen, func(ctx context.Context) error { return a.transport.Publish(ctx, stateTopic, 1, true, birthPayload) }); err != nil {
 		err = a.abortConnect(ctx, gen, true, fmt.Errorf("sparkplugb: publish STATE birth: %w", err))
 		a.stateMu.Unlock()
 		a.notify()
@@ -427,11 +434,11 @@ func (a *App) Connect(ctx context.Context) error {
 }
 
 // use runs f, work of connection gen on the transport, recorded for the
-// connections after it (WaitBefore).
-func (a *App) use(gen uint64, f func() error) error {
-	w := a.gens.Begin(gen)
+// connections after it (WaitBefore), with ctx carrying that work.
+func (a *App) use(ctx context.Context, gen uint64, f func(context.Context) error) error {
+	w, ctx := a.gens.Begin(ctx, gen)
 	defer w.End()
-	return f()
+	return f(ctx)
 }
 
 // connectFailed ends a Connect of connection gen whose transport did not
@@ -491,15 +498,16 @@ func (a *App) abortConnect(ctx context.Context, gen uint64, birthSent bool, err 
 		err = ErrClosed
 	}
 	var w *generation.Work
+	var wctx context.Context
 	if current {
-		w = a.gens.Begin(gen)
+		w, wctx = a.gens.Begin(context.WithoutCancel(ctx), gen)
 	}
 	a.unlock()
 
 	if current {
 		func() {
 			defer w.End()
-			ctx := context.WithoutCancel(ctx)
+			ctx := wctx
 			if birthSent {
 				deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: time.Now().UnixMilli()})
 				_ = a.transport.Publish(ctx, topic.ForState(a.cfg.HostID), 1, true, deathPayload)
@@ -543,11 +551,12 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 	}
 	a.setState(Disconnected)
 	a.stopTimers()
-	w := a.gens.Begin(a.gen)
+	w, wctx := a.gens.Begin(ctx, a.gen)
 	a.unlock()
 
 	var err error
 	func() {
+		ctx := wctx
 		defer w.End()
 		ts := time.Now().UnixMilli()
 		deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: ts})
@@ -591,7 +600,8 @@ func (a *App) lockState(ctx context.Context) bool {
 // the timers of the host, which it stops. It does not wait for the
 // application's code those goroutines run (OnNodeEvent, the Logger): a
 // goroutine in such a call when Close is ready to return is left running
-// and counted, and once the call returns it sends nothing and ends (since
+// and counted (DeliveryStats.CallbacksAbandoned, CallbacksLeftRunning;
+// since v0.15.0), and once the call returns it sends nothing and ends (since
 // v0.11.0; before, Close waited for it). When ctx ends before the host's
 // own work, Close stops waiting and returns an error that matches ctx's. A
 // message the transport delivers after Close, or after Disconnect, is
@@ -604,7 +614,11 @@ func (a *App) lockState(ctx context.Context) bool {
 // up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the
 // delivery worker that calls Close is not waited for. What is still queued
 // then is dropped and counted (DeliveryStats, NodeEventsDropped), and a
-// callback still running is left running and counted. Once Close has
+// callback still running is left running and counted
+// (DeliveryStats.CallbacksAbandoned). A callback called from the delivery
+// worker of another runtime that calls Close is not told apart from this
+// runtime's: while this one's worker delivers, Close does not wait for it
+// either, and counts what that leaves. Once Close has
 // returned, neither the host's goroutines nor the transport's call a
 // callback, but one left running: what they find is dropped and counted
 // (since v0.12.0; before, Close called the transitions, the facts and the

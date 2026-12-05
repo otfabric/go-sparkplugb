@@ -138,7 +138,9 @@ type Config struct {
 	// with the publisher's resolution, and SessionChecksFor, each on the
 	// lane of its edge node, which the transport's goroutine does not wait
 	// for (since v0.13.0; admission.go).
-	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
+	// Zero is sparkplugb.DefaultDecisionTimeout; above
+	// sparkplugb.MaxDecisionTimeout, New returns an error that matches
+	// sparkplugb.ErrInvalidConfig (since v0.15.0). A decision that does not
 	// return in time has refused, and SessionChecksFor gives SessionChecks;
 	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).
 	DecisionTimeout time.Duration
@@ -282,6 +284,9 @@ func New(transport mqtt.Transport, cfg Config) (*Application, error) {
 	if cfg.Password != "" && cfg.Username == "" {
 		return nil, errors.New("sparkplugb: Password requires Username")
 	}
+	if cfg.DecisionTimeout > sparkplugb.MaxDecisionTimeout {
+		return nil, fmt.Errorf("%w: DecisionTimeout %v is above MaxDecisionTimeout (%v)", sparkplugb.ErrInvalidConfig, cfg.DecisionTimeout, sparkplugb.MaxDecisionTimeout)
+	}
 	if cfg.ClientID == "" {
 		cfg.ClientID = randomClientID()
 	}
@@ -362,14 +367,16 @@ func (a *Application) Connect(ctx context.Context) error {
 
 		OnConnectionLost: a.makeConnLostHandler(gen),
 	}
-	if err := a.use(gen, func() error { return a.transport.Connect(ctx, opts) }); err != nil {
+	if err := a.use(ctx, gen, func(ctx context.Context) error { return a.transport.Connect(ctx, opts) }); err != nil {
 		return a.connectFailed(gen, fmt.Errorf("sparkplugb: application connect: %w", err))
 	}
 	if a.connEnded(gen) {
 		return a.abortConnect(ctx, gen, errConnectEnded)
 	}
 
-	if err := a.use(gen, func() error { return ident.Subscribe(ctx, a.transport, topic.Namespace+"/#", 0, a.makeHandler(gen)) }); err != nil {
+	if err := a.use(ctx, gen, func(ctx context.Context) error {
+		return ident.Subscribe(ctx, a.transport, topic.Namespace+"/#", 0, a.makeHandler(gen))
+	}); err != nil {
 		return a.abortConnect(ctx, gen, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
 	}
 
@@ -386,11 +393,11 @@ func (a *Application) Connect(ctx context.Context) error {
 }
 
 // use runs f, work of connection gen on the transport, recorded for the
-// connections after it (WaitBefore).
-func (a *Application) use(gen uint64, f func() error) error {
-	w := a.gens.Begin(gen)
+// connections after it (WaitBefore), with ctx carrying that work.
+func (a *Application) use(ctx context.Context, gen uint64, f func(context.Context) error) error {
+	w, ctx := a.gens.Begin(ctx, gen)
 	defer w.End()
-	return f()
+	return f(ctx)
 }
 
 // connectFailed ends a Connect of connection gen whose transport did not
@@ -447,14 +454,15 @@ func (a *Application) abortConnect(ctx context.Context, gen uint64, err error) e
 		err = ErrClosed
 	}
 	var w *generation.Work
+	var wctx context.Context
 	if current {
-		w = a.gens.Begin(gen)
+		w, wctx = a.gens.Begin(context.WithoutCancel(ctx), gen)
 	}
 	a.unlock()
 	if current {
 		func() {
 			defer w.End()
-			_ = a.transport.Disconnect(context.WithoutCancel(ctx))
+			_ = a.transport.Disconnect(wctx)
 		}()
 	}
 	// Delivered once the connection has ended: a StateHandler that calls
@@ -482,13 +490,13 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 	}
 	a.setState(Disconnected)
 	a.stopSessionTimers()
-	w := a.gens.Begin(a.gen)
+	w, wctx := a.gens.Begin(ctx, a.gen)
 	a.unlock()
 
 	var err error
 	func() {
 		defer w.End()
-		err = a.transport.Disconnect(ctx)
+		err = a.transport.Disconnect(wctx)
 	}()
 	a.notifyFrom(ctx) // once the connection has ended, as in abortConnect
 	return err
@@ -511,7 +519,8 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 // the timers of the application, which it stops. It does not wait for the
 // application's code those goroutines run (OnNodeEvent, the Logger): a
 // goroutine in such a call when Close is ready to return is left running
-// and counted, and once the call returns it sends nothing and ends (since
+// and counted (DeliveryStats.CallbacksAbandoned, CallbacksLeftRunning;
+// since v0.15.0), and once the call returns it sends nothing and ends (since
 // v0.11.0; before, Close waited for it). When ctx ends before the application's
 // own work, Close stops waiting and returns an error that matches ctx's. A
 // message the transport delivers after Close, or after Disconnect, is
@@ -524,7 +533,11 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 // up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the
 // delivery worker that calls Close is not waited for. What is still queued
 // then is dropped and counted (DeliveryStats, NodeEventsDropped), and a
-// callback still running is left running and counted. Once Close has
+// callback still running is left running and counted
+// (DeliveryStats.CallbacksAbandoned). A callback called from the delivery
+// worker of another runtime that calls Close is not told apart from this
+// runtime's: while this one's worker delivers, Close does not wait for it
+// either, and counts what that leaves. Once Close has
 // returned, neither the application's goroutines nor the transport's call a
 // callback, but one left running: what they find is dropped and counted
 // (since v0.12.0; before, Close called the transitions, the facts and the

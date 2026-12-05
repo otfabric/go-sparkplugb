@@ -56,7 +56,8 @@ the `Logger`'s entry for it is written afterwards, on a goroutine of the
 transport (since mqtt5/v0.4.0), so a `Logger` that blocks does not hold the
 runtime's notice of the end. At most `MaxQueuedLogEntries` (64) of these
 entries wait for the `Logger`; the next are dropped and counted
-(`Stats().LogEntriesDropped`).
+(`Stats().LogEntriesDropped`), and so is an entry on which the `Logger`
+panics or calls `runtime.Goexit` (since mqtt5/v0.5.0).
 
 An edge node's DISCONNECT carries reason code 0x04, "Disconnect with Will
 Message", as Sparkplug B 3.0.0 requires over MQTT 5.0 (6.4.25): the broker

@@ -245,6 +245,11 @@ func TestCloseFromCallbackDoesNotWaitForItself(t *testing.T) {
 				t.Errorf("Close: %v", err)
 			}
 			took <- time.Since(start)
+			// Close returned without the callback that called it, which
+			// runs on: it is accounted for until it returns.
+			if s := n.DeliveryStats(); s.CallbacksLeftRunning != 1 || s.CallbacksAbandoned != 1 {
+				t.Errorf("from the callback after Close: CallbacksLeftRunning %d, CallbacksAbandoned %d; want 1, 1", s.CallbacksLeftRunning, s.CallbacksAbandoned)
+			}
 		}
 		n, err := New(tr, cfg)
 		if err != nil {
@@ -261,6 +266,122 @@ func TestCloseFromCallbackDoesNotWaitForItself(t *testing.T) {
 		synctest.Wait()
 		if n.State() != Closed || n.owned.Len() != 0 {
 			t.Errorf("state %s, %d goroutines left", n.State(), n.owned.Len())
+		}
+		if s := n.DeliveryStats(); s.CallbacksLeftRunning != 0 || s.CallbacksAbandoned != 1 {
+			t.Errorf("once the callback returned: CallbacksLeftRunning %d, CallbacksAbandoned %d; want 0, 1", s.CallbacksLeftRunning, s.CallbacksAbandoned)
+		}
+	})
+}
+
+// TestCloseFromCallbackThroughAnotherGoroutine (C4): a callback on the
+// delivery worker that calls Close on another goroutine and waits for it
+// is not recognised as the worker. Close waits for the worker within
+// sparkplugb.MaxCloseDrain, no longer, and accounts for the callback it
+// leaves running.
+func TestCloseFromCallbackThroughAnotherGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &fake.Transport{NoSettle: true}
+		var n *Node
+		took := make(chan time.Duration, 1)
+		cfg := testConfig()
+		cfg.OnNodeCmd = func(string, []*pb.Payload_Metric) {
+			start := time.Now()
+			done := make(chan struct{})
+			go func() {
+				if err := n.Close(context.Background()); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+				close(done)
+			}()
+			<-done
+			took <- time.Since(start)
+			if s := n.DeliveryStats(); s.CallbacksLeftRunning != 1 || s.CallbacksAbandoned != 1 {
+				t.Errorf("after Close: CallbacksLeftRunning %d, CallbacksAbandoned %d; want 1, 1", s.CallbacksLeftRunning, s.CallbacksAbandoned)
+			}
+		}
+		n, err := New(tr, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ncmd := topic.Topic{GroupID: "testGroup", Type: topic.NCMD, EdgeNodeID: "testNode"}.String()
+		tr.Deliver(tr.Conn(), ncmd, command(t, boolMetric("x", true)))
+		if d := <-took; d != sparkplugb.MaxCloseDrain {
+			t.Errorf("Close through another goroutine took %v, want MaxCloseDrain", d)
+		}
+		synctest.Wait()
+		if s := n.DeliveryStats(); n.owned.Len() != 0 || s.CallbacksLeftRunning != 0 || s.CallbacksAbandoned != 1 {
+			t.Errorf("%d goroutines left, CallbacksLeftRunning %d, CallbacksAbandoned %d; want 0, 0, 1", n.owned.Len(), s.CallbacksLeftRunning, s.CallbacksAbandoned)
+		}
+	})
+}
+
+// TestCloseFromAnotherNodesCallback (C4): a callback of node a's delivery
+// worker that closes node b, whose worker is held by a callback of its own,
+// is not told apart from b's worker: b's Close does not wait for b's
+// worker, and counts what that leaves: the callback it runs
+// (CallbacksLeftRunning, CallbacksAbandoned) and the notification queued
+// behind it (NotificationsDropped).
+func TestCloseFromAnotherNodesCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ta, tb := &fake.Transport{NoSettle: true}, &fake.Transport{NoSettle: true}
+		entered, release := make(chan struct{}), make(chan struct{})
+		var bCalls atomic.Int32
+		cb := testConfig()
+		cb.OnNodeCmd = func(string, []*pb.Payload_Metric) {
+			if bCalls.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+		}
+		b, err := New(tb, cb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		took := make(chan time.Duration, 1)
+		ca := testConfig()
+		ca.OnNodeCmd = func(string, []*pb.Payload_Metric) {
+			start := time.Now()
+			if err := b.Close(context.Background()); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			took <- time.Since(start)
+		}
+		a, err := New(ta, ca)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		if err := a.Connect(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Connect(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ncmd := topic.Topic{GroupID: "testGroup", Type: topic.NCMD, EdgeNodeID: "testNode"}.String()
+		tb.Deliver(tb.Conn(), ncmd, command(t, boolMetric("x", true)))
+		<-entered
+		tb.Deliver(tb.Conn(), ncmd, command(t, boolMetric("y", true)))
+		ta.Deliver(ta.Conn(), ncmd, command(t, boolMetric("x", true)))
+		if d := <-took; d != 0 {
+			t.Errorf("b's Close from a's callback took %v, want no wait", d)
+		}
+		s := b.DeliveryStats()
+		if s.CallbacksLeftRunning != 1 || s.CallbacksAbandoned != 1 || s.NotificationsDropped < 1 {
+			t.Errorf("b after Close: CallbacksLeftRunning %d, CallbacksAbandoned %d, NotificationsDropped %d; want 1, 1, at least 1", s.CallbacksLeftRunning, s.CallbacksAbandoned, s.NotificationsDropped)
+		}
+		close(release)
+		synctest.Wait()
+		if n := bCalls.Load(); n != 1 {
+			t.Errorf("b's OnNodeCmd called %d times, want 1: the second was dropped", n)
+		}
+		if s := b.DeliveryStats(); b.owned.Len() != 0 || s.CallbacksLeftRunning != 0 || s.CallbacksAbandoned != 1 {
+			t.Errorf("b once its callback returned: %d goroutines, CallbacksLeftRunning %d, CallbacksAbandoned %d; want 0, 0, 1", b.owned.Len(), s.CallbacksLeftRunning, s.CallbacksAbandoned)
+		}
+		if err := a.Close(ctx); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

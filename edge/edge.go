@@ -121,6 +121,12 @@ type Config struct {
 	BrokerURL  string
 	ClientID   string
 
+	// PrimaryHostID, if set, is the Host ID whose STATE the node waits for:
+	// after each connect it stays WaitingForPrimaryHost until that host's
+	// online STATE arrives, which Sparkplug B 3.0 requires the host to
+	// publish retained, so the broker delivers it when the node subscribes.
+	// With a host that publishes STATE non-retained, a STATE sent before the
+	// node subscribes is not seen, and the node waits for the next one.
 	PrimaryHostID string
 	ServerURLs    []string
 
@@ -134,13 +140,19 @@ type Config struct {
 	Metrics Metrics
 	// RetryPolicy decides whether, and after how long, a walk to another
 	// server connects again after a failed attempt; nil is
-	// sparkplugb.ExponentialBackoff{}. It is a decision: it runs on a
-	// goroutine of its own, waited for within DecisionTimeout (since
-	// v0.14.0). One that has not returned by then goes on unwaited for,
-	// counted (DeliveryStats.RetryDecisionsAbandoned), and
-	// sparkplugb.ExponentialBackoff{} decides for it, as it does without
-	// asking while sparkplugb.MaxAbandonedDecisions of them run. One that
-	// panics or calls runtime.Goexit ends the walk.
+	// sparkplugb.ExponentialBackoff{}, called on the walk's goroutine. A
+	// configured one is a decision: it runs on a goroutine of its own,
+	// waited for within DecisionTimeout (since v0.14.0), and only its own
+	// answer lets the walk go on (since v0.15.0; before, the default
+	// policy decided when it gave none). One that has not returned by then
+	// goes on unwaited for, counted (DeliveryStats.RetryDecisionsAbandoned,
+	// RetryDecisionsRunning until it returns; its late answer is ignored,
+	// RetryDecisionsLate); one that panics or calls runtime.Goexit is
+	// counted (RetryDecisionsFailed); while sparkplugb.MaxAbandonedDecisions
+	// of them run, the next is not asked (RetryDecisionsNotAsked). Each of
+	// those ends the walk, and Node.WalkErr says why. A policy that wants
+	// the walk to go on when its own evaluation fails (a lookup that times
+	// out, say) handles that failure itself and answers.
 	RetryPolicy sparkplugb.RetryPolicy
 	OnState     StateHandler
 	OnNodeCmd   CommandHandler
@@ -153,7 +165,9 @@ type Config struct {
 	// DecisionTimeout bounds a decision: the publisher's resolution and
 	// AuthorizeCommand together, on the command lane, which the transport's
 	// goroutine does not wait for (since v0.13.0). Zero is
-	// sparkplugb.DefaultDecisionTimeout. A command whose decision does not
+	// sparkplugb.DefaultDecisionTimeout; above sparkplugb.MaxDecisionTimeout,
+	// New returns an error that matches sparkplugb.ErrInvalidConfig (since
+	// v0.15.0). A command whose decision does not
 	// return in time is not acted on (CommandDecisionEnded); see
 	// sparkplugb.MaxAbandonedDecisions (since v0.11.0). Without
 	// AuthorizeCommand it bounds the resolution of the publisher for the
@@ -269,6 +283,7 @@ type Node struct {
 	// Server walking
 	serverIdx int
 	walking   bool
+	walkErr   error              // why the last walk stopped reconnecting (WalkErr)
 	walkStop  context.CancelFunc // ends the walk in progress: Disconnect
 
 	// hostOnlineTS is the timestamp of the last online STATE of the primary
@@ -328,6 +343,7 @@ type Node struct {
 	logq            *deliver.Logger
 	decider         *deliver.Decider
 	retryDecider    *deliver.Decider // RetryPolicy.ShouldRetry (retry.go)
+	retryFailed     atomic.Uint64    // RetryPolicy calls that panicked or exited
 	decisionTimeout time.Duration
 	nopMetrics      bool // Metrics is NopMetrics: nothing to observe
 }
@@ -360,6 +376,9 @@ func New(transport mqtt.Transport, cfg Config) (*Node, error) {
 	if cfg.Password != "" && cfg.Username == "" {
 		return nil, errors.New("sparkplugb: Password requires Username")
 	}
+	if cfg.DecisionTimeout > sparkplugb.MaxDecisionTimeout {
+		return nil, fmt.Errorf("%w: DecisionTimeout %v is above MaxDecisionTimeout (%v)", sparkplugb.ErrInvalidConfig, cfg.DecisionTimeout, sparkplugb.MaxDecisionTimeout)
+	}
 	for _, id := range []struct{ name, value string }{
 		{"GroupID", cfg.GroupID},
 		{"EdgeNodeID", cfg.EdgeNodeID},
@@ -374,9 +393,6 @@ func New(transport mqtt.Transport, cfg Config) (*Node, error) {
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = NopMetrics{}
-	}
-	if cfg.RetryPolicy == nil {
-		cfg.RetryPolicy = sparkplugb.ExponentialBackoff{}
 	}
 	cfg.Logger = callback.Logger(sparkplugb.ComponentLogger(cfg.Logger, "edge"))
 	if cfg.ClientID == "" {
@@ -478,7 +494,7 @@ func (n *Node) Connect(ctx context.Context) error {
 
 		OnConnectionLost: n.makeConnLostHandler(connGen),
 	}
-	if err := n.use(connGen, func() error { return n.transport.Connect(ctx, opts) }); err != nil {
+	if err := n.use(ctx, connGen, func(ctx context.Context) error { return n.transport.Connect(ctx, opts) }); err != nil {
 		return n.connectFailed(ctx, connGen, fmt.Errorf("sparkplugb: connect: %w", err))
 	}
 
@@ -525,16 +541,16 @@ func (n *Node) Connect(ctx context.Context) error {
 }
 
 // use runs f, work of connection gen on the transport, recorded for the
-// connections after it (WaitBefore).
-func (n *Node) use(gen uint64, f func() error) error {
-	w := n.gens.Begin(gen)
+// connections after it (WaitBefore), with ctx carrying that work.
+func (n *Node) use(ctx context.Context, gen uint64, f func(context.Context) error) error {
+	w, ctx := n.gens.Begin(ctx, gen)
 	defer w.End()
-	return f()
+	return f(ctx)
 }
 
 // subscribe is a Subscribe of connection gen to t at QoS 1.
 func (n *Node) subscribe(ctx context.Context, gen uint64, t string, h mqtt.IdentityHandler) error {
-	return n.use(gen, func() error { return ident.Subscribe(ctx, n.transport, t, 1, h) })
+	return n.use(ctx, gen, func(ctx context.Context) error { return ident.Subscribe(ctx, n.transport, t, 1, h) })
 }
 
 // connectFailed ends a Connect of connection gen whose transport did not
@@ -599,14 +615,15 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 		err = ErrClosed
 	}
 	var w *generation.Work
+	var wctx context.Context
 	if current {
-		w = n.gens.Begin(gen)
+		w, wctx = n.gens.Begin(context.WithoutCancel(ctx), gen)
 	}
 	n.mu.Unlock()
 	if current {
 		func() {
 			defer w.End()
-			_ = n.endConnection(context.WithoutCancel(ctx))
+			_ = n.endConnection(wctx)
 		}()
 	}
 	// Delivered once the connection has ended: a StateHandler that calls
@@ -1039,12 +1056,13 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 	}
 	n.endSession()
 	n.setState(Disconnected)
-	w := n.gens.Begin(n.gen)
+	w, wctx := n.gens.Begin(ctx, n.gen)
 	n.mu.Unlock()
 
 	var pub *publication
 	var err error
 	func() {
+		ctx := wctx
 		defer w.End()
 		if ndeath != nil {
 			t := topic.Topic{
@@ -1083,7 +1101,8 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 // for the application's code those goroutines run (Metrics.OnPublish,
 // OnState, Metrics.OnConnect, a RetryPolicy, the Logger, a BdSeqStore call):
 // a goroutine in such a call when Close is ready to return is left running
-// and counted, and once the call returns it changes nothing of the closed
+// and counted (DeliveryStats.CallbacksAbandoned, CallbacksLeftRunning;
+// since v0.15.0), and once the call returns it changes nothing of the closed
 // node and ends (since v0.11.0; before, Close waited for it). So Close
 // called from such a callback, directly or through another goroutine, does
 // not wait for itself. When ctx ends before the node's own work, Close
@@ -1097,8 +1116,12 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 // sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery
 // worker that calls Close is not waited for. What is still queued then is
 // dropped and counted (DeliveryStats), and a callback still running is left
-// running and counted. Once Close has returned, neither the node's
-// goroutines nor the transport's call a callback, but one left running: a
+// running and counted (DeliveryStats.CallbacksAbandoned). A callback
+// called from the delivery worker of another runtime that calls Close is
+// not told apart from this runtime's: while this one's worker delivers,
+// Close does not wait for it either, and counts what that leaves. Once
+// Close has returned, neither the node's goroutines nor the transport's
+// call a callback, but one left running: a
 // command the transport delivers after that is reported to no one, and
 // counted (since v0.12.0; before, Close called
 // those callbacks on its caller's goroutine and waited for them without
@@ -1651,6 +1674,9 @@ func (n *Node) brokerURL() string {
 // Close and Disconnect (walkStop), which end the walk; stop releases it.
 func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.CancelFunc, gen uint64) {
 	ctx = r.Context(ctx) // the application's code the walk calls is marked (routine)
+	n.mu.Lock()
+	n.walkErr = nil
+	n.mu.Unlock()
 	defer func() {
 		n.mu.Lock()
 		n.walking = false
@@ -1701,11 +1727,20 @@ func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.Can
 		}
 		r.App(func() { n.cfg.Logger.Warnf("walk connect failed: %v", err) })
 
-		// A RetryPolicy that does not return normally ends the walk; one
-		// that does not answer within the DecisionTimeout is abandoned, and
-		// the default policy decides (retry.go).
-		retry, wait := n.shouldRetry(ctx, attempt, err)
+		// A RetryPolicy that gives no answer (it does not return within the
+		// DecisionTimeout, panics, calls runtime.Goexit, or is not asked)
+		// ends the walk; the default policy decides only when none is
+		// configured (retry.go).
+		retry, wait, stop := n.shouldRetry(ctx, attempt, err)
+		if errors.Is(stop, errWalkEnded) {
+			return // ended by Close or Disconnect: no more application code
+		}
 		if !retry {
+			if stop != nil {
+				n.mu.Lock()
+				n.walkErr = fmt.Errorf("sparkplugb: walk stopped after attempt %d: %w: %w", attempt, stop, err)
+				n.mu.Unlock()
+			}
 			r.App(func() { n.cfg.Logger.Errorf("walk giving up after %d attempts", attempt+1) })
 			return
 		}
@@ -1737,15 +1772,16 @@ func (n *Node) abandonConnect(ctx context.Context, gen uint64) {
 	n.mu.Lock()
 	pending := n.gen == gen && (n.state == Connecting || n.state == Subscribing || n.state == WaitingForPrimaryHost)
 	var w *generation.Work
+	var wctx context.Context
 	if pending {
 		n.setState(Disconnected)
-		w = n.gens.Begin(gen)
+		w, wctx = n.gens.Begin(context.WithoutCancel(ctx), gen)
 	}
 	n.mu.Unlock()
 	if pending {
 		func() {
 			defer w.End()
-			_ = n.endConnection(context.WithoutCancel(ctx))
+			_ = n.endConnection(wctx)
 		}()
 	}
 	n.notify(ctx)

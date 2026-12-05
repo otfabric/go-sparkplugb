@@ -33,6 +33,7 @@ type Decider struct {
 	mu        sync.Mutex
 	abandoned int    // decisions that did not return in time and still run
 	timedOut  uint64 // decisions that did not return in time
+	late      uint64 // of those, the ones that returned since (Late)
 	busy      uint64 // decisions not asked (ErrBusy)
 }
 
@@ -73,6 +74,9 @@ func (d *Decider) Decide(ctx context.Context, timeout time.Duration, f func(ctx 
 			exited = !returned
 			if gaveUp {
 				d.abandoned--
+				if returned {
+					d.late++
+				}
 			}
 			close(done)
 			d.mu.Unlock()
@@ -108,6 +112,14 @@ func (d *Decider) Stats() (running int, abandoned, notAsked uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.abandoned, d.timedOut, d.busy
+}
+
+// Late returns the number of decisions abandoned at their deadline that
+// have returned since: their answer came late, and nobody read it.
+func (d *Decider) Late() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.late
 }
 
 // Refuse counts a decision that the runtime refused without asking it, as

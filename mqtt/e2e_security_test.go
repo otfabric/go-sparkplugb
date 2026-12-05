@@ -388,19 +388,25 @@ func TestE2E_hostAuthorizeNode(t *testing.T) {
 	b.push(t, "spBv1.0/g/NDATA/stranger", data(1))
 	b.push(t, "spBv1.0/g/NDATA/known", data(1))
 	waitUntil(t, "a rebirth request to the admitted node", func() bool { return b.count("/NCMD/known") == 1 })
-	waitUntil(t, "two decisions", func() bool { mu.Lock(); defer mu.Unlock(); return len(events) >= 2 })
+	// The edge nodes are decided each in its own lane, in either order, and
+	// the rebirth request's event can come before the other node's
+	// decision: wait for a decision of each.
+	kinds := map[string]sparkplugb.NodeEventKind{}
+	waitUntil(t, "a decision for each edge node", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Kind == sparkplugb.EventNodeRefused || e.Kind == sparkplugb.EventNodeAllowed {
+				kinds[e.EdgeNodeID] = e.Kind
+			}
+		}
+		return len(kinds) == 2
+	})
 	if b.count("/NCMD/stranger") != 0 {
 		t.Error("a rebirth request to a refused edge node")
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	// The edge nodes are decided each in its own lane: in either order.
-	kinds := map[string]sparkplugb.NodeEventKind{}
-	for _, e := range events {
-		if e.Kind == sparkplugb.EventNodeRefused || e.Kind == sparkplugb.EventNodeAllowed {
-			kinds[e.EdgeNodeID] = e.Kind
-		}
-	}
 	if kinds["stranger"] != sparkplugb.EventNodeRefused || kinds["known"] != sparkplugb.EventNodeAllowed {
 		t.Errorf("events %+v", events)
 	}

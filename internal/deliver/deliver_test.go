@@ -290,8 +290,41 @@ func TestDecideBudget(t *testing.T) {
 		}
 		close(release)
 		synctest.Wait()
+		if running, _, _ := d.Stats(); running != 0 || d.Late() != 2 {
+			t.Errorf("once they returned: %d running, %d late, want 0 and 2", running, d.Late())
+		}
 		if err := d.Decide(context.Background(), time.Hour, func(context.Context) { asked = true }); err != nil || !asked {
 			t.Errorf("after the abandoned returned: %v, asked %v", err, asked)
+		}
+	})
+}
+
+// TestDecideLateCountsOnlyAbandoned: a decision that returns in time is
+// not late; one abandoned at its deadline is, once it returns, and not
+// before; one abandoned that calls runtime.Goexit is not.
+func TestDecideLateCountsOnlyAbandoned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		d := NewDecider(&g, 2)
+		if err := d.Decide(context.Background(), time.Second, func(context.Context) {}); err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		exit := make(chan struct{})
+		if err := d.Decide(context.Background(), time.Second, func(context.Context) { <-release }); err == nil {
+			t.Fatal("not abandoned")
+		}
+		if err := d.Decide(context.Background(), time.Second, func(context.Context) { <-exit; runtime.Goexit() }); err == nil {
+			t.Fatal("not abandoned")
+		}
+		if d.Late() != 0 {
+			t.Errorf("late %d before they returned, want 0", d.Late())
+		}
+		close(release)
+		close(exit)
+		synctest.Wait()
+		if running, _, _ := d.Stats(); running != 0 || d.Late() != 1 {
+			t.Errorf("%d running, %d late, want 0 and 1", running, d.Late())
 		}
 	})
 }

@@ -21,7 +21,9 @@
 // once nothing is left, so that a runtime that was disconnected and dropped
 // without Close leaves no goroutine. It runs each call as the application's
 // code of its run (routine.Run.App), so the runtime's Close does not wait
-// for a call that blocks. The runtime's Close waits for what is queued
+// for a call that blocks, and through appframe.Call, so that Settle called
+// from such a call (a callback that calls the runtime's Close) does not
+// wait for the worker it holds. The runtime's Close waits for what is queued
 // within its bound (Settle), then Stop drops what is left and ends it.
 package deliver
 
@@ -29,6 +31,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/otfabric/go-sparkplugb/internal/appframe"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 )
 
@@ -52,7 +55,6 @@ type Worker struct {
 	stopped    bool
 	keep       bool // the goroutine waits for the next delivery (Keep)
 	dropped    uint64
-	gid        uint64        // the worker's goroutine while it runs (routine.ID), 0 if unknown
 	idle       sync.Cond     // broadcast once nothing is queued or delivered (WaitIdle)
 	idled      chan struct{} // closed, and cleared, once nothing is queued or delivered (Settle)
 }
@@ -164,10 +166,6 @@ func (w *Worker) wakeLocked() {
 // of g. A call that ends the goroutine with runtime.Goexit cannot be
 // stopped: the rest is delivered on a new goroutine.
 func (w *Worker) deliver(r *routine.Run) {
-	id := routine.ID()
-	w.mu.Lock()
-	w.gid = id
-	w.mu.Unlock()
 	returned := false
 	defer func() {
 		if returned {
@@ -222,9 +220,9 @@ func (w *Worker) deliver(r *routine.Run) {
 		w.delivering = true
 		w.mu.Unlock()
 		if e.d != nil {
-			r.App(e.d.f)
+			r.App(func() { appframe.Call(e.d.f) })
 		} else {
-			r.App(func() { w.guard(e.name, e.f) })
+			r.App(func() { appframe.Call(func() { w.guard(e.name, e.f) }) })
 		}
 	}
 }
@@ -239,17 +237,24 @@ func (w *Worker) idleLocked() {
 
 // Settle waits until nothing is queued or being delivered, and reports
 // whether that came: false when ctx ended first, and at once, without
-// waiting, when it is called on the worker's goroutine (a callback that
-// called the runtime's Close), which cannot deliver while it waits.
+// waiting, when it is called from a call that a delivery worker makes
+// (appframe.On: a callback that called the runtime's Close) while this
+// worker delivers, since that call may be this worker's, which cannot
+// deliver while it waits. The call may be another runtime's worker's: then
+// too Settle does not wait, and what this worker has not delivered when
+// the runtime stops it is dropped and counted (Stop, Dropped), the call
+// it runs left running and counted (routine.Group.Wait). A callback that
+// calls Close through another goroutine is not recognised: Settle waits
+// for its own worker until ctx ends.
 func (w *Worker) Settle(ctx context.Context) bool {
-	self := routine.ID()
+	fromCall := appframe.On()
 	w.mu.Lock()
 	for {
 		if w.stopped || !w.delivering && w.head == len(w.queue) {
 			w.mu.Unlock()
 			return true
 		}
-		if w.started && self != 0 && w.gid == self {
+		if fromCall && w.delivering {
 			w.mu.Unlock()
 			return false
 		}
