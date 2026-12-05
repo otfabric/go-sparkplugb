@@ -166,6 +166,8 @@ type conn struct {
 	subs   []subscription
 	nextID uint64
 	ended  bool // end has run: whatever is set after it is shut by its setter
+
+	obs observer // the messages that wait for OnMessage
 }
 
 func newConn() *conn {

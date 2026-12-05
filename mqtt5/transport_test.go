@@ -318,32 +318,47 @@ func TestOnMessagePanicChangesNothing(t *testing.T) {
 	waitUntil(t, "both messages", func() bool { return got.count() == 2 })
 }
 
-func TestGoexitEndsTheConnection(t *testing.T) {
+// A callback that calls runtime.Goexit ends the observation of its message
+// only: the handlers receive every message, OnMessage the next ones, and
+// the connection goes on.
+func TestObserverGoexit(t *testing.T) {
 	for _, where := range []string{"OnMessage", "ResolveIdentity"} {
 		t.Run(where, func(t *testing.T) {
 			b := startFakeBroker(t)
 			var got received
 			var lost lostLog
-			tr := &Transport{OnMessage: func(Message) {}}
+			var obs observed
+			tr := &Transport{Logger: sparkplugb.NopLogger()}
 			if where == "OnMessage" {
-				tr.OnMessage = func(Message) { runtime.Goexit() }
+				tr.OnMessage = func(m Message) {
+					obs.add(m)
+					if m.Topic == "t/1" {
+						runtime.Goexit()
+					}
+				}
 			} else {
-				tr.ResolveIdentity = func(Metadata) (Identity, error) { runtime.Goexit(); return Identity{}, nil }
+				tr.OnMessage = obs.add
+				tr.ResolveIdentity = func(m Metadata) (Identity, error) {
+					if m.Topic == "t/1" {
+						runtime.Goexit()
+					}
+					return Identity{}, nil
+				}
 			}
 			connect(t, tr, opts(b, "sub", &lost))
-			subscribe(t, tr, "t", got.handler)
-			b.inject("t", []byte("1"))
-			waitUntil(t, "the connection to end", func() bool { return len(lost.get()) == 1 })
-			err := lost.get()[0]
-			if !errors.Is(err, mqtt.ErrConnectionLost) || !errors.Is(err, sparkplugb.ErrCallbackExited) {
-				t.Errorf("lost: %v", err)
+			subscribe(t, tr, "t/+", got.handler)
+			b.inject("t/1", []byte("1"))
+			b.inject("t/2", []byte("2"))
+			waitUntil(t, "both messages", func() bool { return got.count() == 2 })
+			want := map[string]int{"OnMessage": 2, "ResolveIdentity": 1}[where]
+			if msgs := obs.wait(t, want); len(msgs) != want || msgs[want-1].Topic != "t/2" {
+				t.Errorf("observed %+v", msgs)
 			}
-			if got.count() != 0 {
-				t.Error("the handler got the message")
+			if errs := lost.get(); len(errs) != 0 {
+				t.Errorf("lost: %v", errs)
 			}
-			waitUntil(t, "the DISCONNECT", func() bool { return slices.Equal(b.disconnects(), []byte{0}) })
-			if err := tr.Publish(context.Background(), "t", 0, false, nil); err == nil {
-				t.Error("publish after the end")
+			if err := tr.Publish(context.Background(), "t", 0, false, nil); err != nil {
+				t.Errorf("publish: %v", err)
 			}
 		})
 	}
@@ -735,4 +750,16 @@ func TestDisconnectAsConnectEnds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// observing returns the number of messages of the current connection that
+// wait for OnMessage.
+func (t *Transport) observing() int {
+	c, _ := t.current()
+	if c == nil {
+		return 0
+	}
+	c.obs.mu.Lock()
+	defer c.obs.mu.Unlock()
+	return len(c.obs.queue)
 }
