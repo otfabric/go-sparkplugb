@@ -36,10 +36,16 @@ type Stats struct {
 	TLSCallbacksAbandoned uint64
 	TLSCallbacksRunning   int
 	TLSCallbacksNotCalled uint64
+	// LogEntriesDropped counts the entries not written to the Logger:
+	// MaxQueuedLogEntries of them waited (since mqtt5/v0.4.0).
+	LogEntriesDropped uint64
 }
 
 // Stats returns the counters of t. It is safe to call at any time.
 func (t *Transport) Stats() Stats {
+	t.logs.mu.Lock()
+	logsDropped := t.logs.dropped
+	t.logs.mu.Unlock()
 	t.tlsb.mu.Lock()
 	defer t.tlsb.mu.Unlock()
 	return Stats{
@@ -47,6 +53,7 @@ func (t *Transport) Stats() Stats {
 		TLSCallbacksAbandoned: t.tlsb.abandoned,
 		TLSCallbacksRunning:   t.tlsb.running,
 		TLSCallbacksNotCalled: t.tlsb.notCalled,
+		LogEntriesDropped:     logsDropped,
 	}
 }
 

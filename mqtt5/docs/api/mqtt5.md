@@ -79,6 +79,12 @@ const MaxAbandonedTLSCallbacks = 4
 
 MaxAbandonedTLSCallbacks bounds the callbacks of a Transport's TLSConfig that did not return within their Connect's ConnectTimeout and still run, over all its connections (since mqtt5/v0.3.0). While that many run, a handshake that would call one fails at once, without calling it. A callback that does not return holds a goroutine each, and no more.
 
+```go
+const MaxQueuedLogEntries = 64
+```
+
+MaxQueuedLogEntries bounds the entries of a Transport that wait for its Logger, why each connection ended (since mqtt5/v0.4.0): beyond it, an entry is not written, and counted (Stats.LogEntriesDropped).
+
 ## Variables
 
 ```go
@@ -226,6 +232,9 @@ type Stats struct {
 	TLSCallbacksAbandoned uint64
 	TLSCallbacksRunning   int
 	TLSCallbacksNotCalled uint64
+	// LogEntriesDropped counts the entries not written to the Logger:
+	// MaxQueuedLogEntries of them waited (since mqtt5/v0.4.0).
+	LogEntriesDropped uint64
 }
 ```
 
@@ -287,13 +296,19 @@ type Transport struct {
 	// claim.
 	BrokerContract *BrokerContract
 
-	// Logger, if set, receives the panics of OnMessage and ResolveIdentity
-	// and why a connection ended. Nil logs nothing. It is never called on
-	// the goroutine that delivers the messages to the handlers.
+	// Logger, if set, receives the panics of OnMessage and ResolveIdentity,
+	// on their goroutine, and why a connection ended. Nil logs nothing. It
+	// is never called on the goroutine that delivers the messages to the
+	// handlers, nor on the one that reports the end of a connection: why a
+	// connection ended is written after OnConnectionLost was called, on a
+	// goroutine of the transport, and at most MaxQueuedLogEntries of these
+	// entries wait for it, the rest dropped and counted
+	// (Stats.LogEntriesDropped; since mqtt5/v0.4.0).
 	Logger sparkplugb.Logger
 
 	// Stats.ObservationsDropped
 	// Stats.TLSCallbacks*
+	// the entries for Logger; Stats.LogEntriesDropped
 
 }
 ```

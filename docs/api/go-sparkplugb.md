@@ -155,6 +155,16 @@ type DeliveryStats struct {
 	// (since v0.13.0): a transport that does not return when its context
 	// ends.
 	TransportWaitsAbandoned uint64
+	// RetryDecisionsAbandoned counts the calls of an edge node's
+	// RetryPolicy.ShouldRetry that did not return within the
+	// DecisionTimeout, after which the default policy decided;
+	// RetryDecisionsRunning those of them still running;
+	// RetryDecisionsNotAsked the calls not made, the default policy
+	// deciding, while MaxAbandonedDecisions of them ran (since v0.14.0).
+	// Zero for host and app, which take no RetryPolicy.
+	RetryDecisionsAbandoned uint64
+	RetryDecisionsRunning   int
+	RetryDecisionsNotAsked  uint64
 }
 ```
 

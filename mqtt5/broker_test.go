@@ -251,6 +251,18 @@ func (b *fakeBroker) route(p *packets.Publish) {
 	}
 }
 
+// subscribed reports whether a client holds a subscription to filter.
+func (b *fakeBroker) subscribed(filter string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for c := range b.clients {
+		if slices.Contains(c.subs, filter) {
+			return true
+		}
+	}
+	return false
+}
+
 // inject publishes as the broker would forward a message of another client.
 func (b *fakeBroker) inject(topic string, payload []byte, props ...packets.User) {
 	b.route(&packets.Publish{Topic: topic, Payload: payload, Properties: &packets.Properties{User: props}})

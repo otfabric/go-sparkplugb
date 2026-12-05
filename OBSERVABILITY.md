@@ -19,7 +19,7 @@ A `Logger` is called from many goroutines, with no lock of the runtime held (sin
 `Close` logs at warn level how many goroutines of the runtime it left running in application code, `close: N goroutines left running in application code` (since v0.11.0; [API.md](API.md)): each ends when its callback returns. The entry is written by the delivery worker within `Close`'s bound, `sparkplugb.MaxCloseDrain`, like every entry: when the worker is held by a callback, it is dropped and counted in `DeliveryStats().LogEntriesDropped` (since v0.12.0). An edge node's `Connect` that gave up on a call of its `BdSeqStore` returns `edge.ErrBdSeqUncertain` ([ERRORS.md](ERRORS.md)); a `BdSeqStore` that does not return normally is reported as any callback, `callback=BdSeqStore.Load` or `BdSeqStore.Store`.
 
 The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error), never on the goroutine that delivers the messages (since mqtt5/v0.3.0); not User Properties or credentials.
-`mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, in order, on a goroutine of the transport, from a queue bounded by count and bytes; a message that does not fit is counted in `Stats().ObservationsDropped` (since mqtt5/v0.3.0; before, on the goroutine that delivers the messages, before the runtime's handler): [mqtt5/README.md](mqtt5/README.md).
+`mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, in order, on a goroutine of the transport, from a queue bounded by count and bytes; a message that does not fit is counted in `Stats().ObservationsDropped` (since mqtt5/v0.3.0; before, on the goroutine that delivers the messages, before the runtime's handler): [mqtt5/README.md](mqtt5/README.md). Its `Logger` receives why a connection ended after `OnConnectionLost` was called, on a goroutine of the transport, from a queue of `mqtt5.MaxQueuedLogEntries`; an entry that does not fit is counted in `Stats().LogEntriesDropped` (since mqtt5/v0.4.0; before, on the goroutine that reports the end, before `OnConnectionLost`).
 
 ## Metrics
 
@@ -77,7 +77,12 @@ after it), `DecisionsAbandoned` and
 was spent, or, since v0.13.0, a decision lane had no room) and
 `TransportWaitsAbandoned` (since v0.13.0: waits for a transport call of
 another goroutine given up after `sparkplugb.MaxTransportWait` or the end of
-their context, also logged at warn level). `mqtt.PahoTransport.Stats()`
+their context, also logged at warn level), and, for an edge node,
+`RetryDecisionsAbandoned` and `RetryDecisionsRunning` (since v0.14.0: calls
+of `RetryPolicy.ShouldRetry` that did not return within the
+`DecisionTimeout`, the default policy deciding instead, logged at warn level)
+and `RetryDecisionsNotAsked` (not asked while
+`sparkplugb.MaxAbandonedDecisions` of them ran). `mqtt.PahoTransport.Stats()`
 counts the `TLSConfig` callbacks that did not return within the
 `ConnectTimeout` (`TLSCallbacksAbandoned`, `TLSCallbacksRunning`) and those
 not called while `mqtt.MaxAbandonedTLSCallbacks` ran

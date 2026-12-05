@@ -205,6 +205,9 @@ func TestWalkWithHungTLSCallback(t *testing.T) {
 	}
 	go func() { _ = n.Connect(context.Background()) }()
 	waitUntil(t, "waiting for the primary host", func() bool { return n.State() == edge.WaitingForPrimaryHost })
+	// The node waits for its primary host before it subscribes to its
+	// STATE: the STATE goes out once the broker holds the subscription.
+	waitUntil(t, "the STATE subscription", func() bool { return b.subscribed("spBv1.0/STATE/h") })
 	b.inject("spBv1.0/STATE/h", []byte(`{"online":true,"timestamp":1}`))
 	waitUntil(t, "online", func() bool { return n.State() == edge.Online })
 	block.Store(true)
