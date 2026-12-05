@@ -123,6 +123,7 @@ func TestHostConnectAndState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	if err := app.Connect(ctx); err != nil {
@@ -196,6 +197,7 @@ func TestHostNodeDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -233,6 +235,7 @@ func TestHostNodeDeath(t *testing.T) {
 	cfg := testConfig()
 	cfg.OnNodeDeath = func(g, n string) { deathCalled = true }
 	app, _ := New(tr, cfg)
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -260,6 +263,7 @@ func TestHostNodeDeath(t *testing.T) {
 func TestHostSeqValidation(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -292,6 +296,7 @@ func TestHostSeqValidation(t *testing.T) {
 func TestHostSendCommand(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -322,6 +327,7 @@ func TestHostSendCommand(t *testing.T) {
 func TestHostSendDeviceCommand(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -346,6 +352,7 @@ func TestHostSendDeviceCommand(t *testing.T) {
 func TestHostRequestRebirth(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -403,6 +410,7 @@ func TestHostDeviceBirthAndData(t *testing.T) {
 	cfg.OnDeviceBirth = func(g, n, d string, _ []*pb.Payload_Metric) { dbirthCalled = true }
 	cfg.OnDeviceData = func(g, n, d string, _ []*pb.Payload_Metric) { ddataCalled = true }
 	app, _ := New(tr, cfg)
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -443,6 +451,7 @@ func TestHostDeviceBirthAndData(t *testing.T) {
 func TestHostNodes(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -479,6 +488,7 @@ func TestHostNDeathBdSeqMismatch(t *testing.T) {
 	cfg := testConfig()
 	cfg.OnNodeDeath = func(g, n string) { deathCalled = true }
 	app, _ := New(tr, cfg)
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -615,6 +625,7 @@ func TestHostDisconnectWhenAlreadyDisconnected(t *testing.T) {
 func TestHostHandleMalformedPayloads(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -631,6 +642,7 @@ func TestHostHandleMalformedPayloads(t *testing.T) {
 func TestHostHandleMessagesWithoutNode(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -676,6 +688,7 @@ func (l *testLogger) Errorf(format string, args ...any) {}
 func TestHostSTATEMessageIgnored(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 	// STATE messages are silently returned from handleMessage
@@ -692,6 +705,7 @@ func TestHostNDATAUpdatesMetrics(t *testing.T) {
 	cfg := testConfig()
 	cfg.OnNodeData = func(g, n string, metrics []*pb.Payload_Metric) { dataCalled = true }
 	app, _ := New(tr, cfg)
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -722,6 +736,7 @@ func TestHostNDATAUpdatesMetrics(t *testing.T) {
 func TestHostDDATAUpdatesDeviceMetrics(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -755,6 +770,7 @@ func TestHostDDATAUpdatesDeviceMetrics(t *testing.T) {
 func TestHostDDATAUnknownDevice(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -774,6 +790,7 @@ func TestHostDDATAUnknownDevice(t *testing.T) {
 func TestHostNDeathDevicesGoOffline(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -808,6 +825,7 @@ func TestHostDeviceDeath(t *testing.T) {
 	cfg := testConfig()
 	cfg.OnDeviceDeath = func(g, n, d string) { deathCalled = true }
 	app, _ := New(tr, cfg)
+	closeAtEnd(t, app)
 
 	ctx := context.Background()
 	_ = app.Connect(ctx)
@@ -845,6 +863,7 @@ func TestHostDeviceDeath(t *testing.T) {
 func TestHostStaleOnNDEATH(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -873,6 +892,7 @@ func TestHostStaleOnNDEATH(t *testing.T) {
 func TestHostStaleClearedOnRebirth(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -904,6 +924,7 @@ func TestHostStaleClearedOnRebirth(t *testing.T) {
 func TestHostAliasResolution(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -947,6 +968,7 @@ func TestHostAliasResolution(t *testing.T) {
 func TestHostNDATAAliasResolution(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -992,6 +1014,7 @@ func TestHostNDATAAliasResolution(t *testing.T) {
 func TestHostDeviceAliasResolution(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -1053,6 +1076,7 @@ func TestHostServerURLsFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, app)
 	if err := app.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1069,6 +1093,7 @@ func TestHostBrokerURLTakesPrecedence(t *testing.T) {
 		ServerURLs: []string{"tcp://backup:1883"},
 	}
 	app, _ := New(tr, cfg)
+	closeAtEnd(t, app)
 	_ = app.Connect(context.Background())
 	if tr.opts.BrokerURL != "tcp://primary:1883" {
 		t.Errorf("BrokerURL = %q, want tcp://primary:1883", tr.opts.BrokerURL)
@@ -1234,6 +1259,7 @@ func TestHostConnectionLost(t *testing.T) {
 func TestHostAliasDataKeepsBirthNameAndDatatype(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	ctx := context.Background()
 	_ = app.Connect(ctx)
 
@@ -1398,6 +1424,7 @@ func TestHostAppliesNextSessionDBIRTHBeforeNBIRTH(t *testing.T) {
 func TestHostAppliesReorderedMessagesInSequence(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	_ = app.Connect(context.Background())
 
 	enc := func(seq uint64, ms ...*pb.Payload_Metric) []byte {
@@ -1439,6 +1466,7 @@ func TestHostAppliesReorderedMessagesInSequence(t *testing.T) {
 func TestHostDropsHeldMessagesThatWaitedTooLong(t *testing.T) {
 	tr := newMockTransport()
 	app, _ := New(tr, testConfig())
+	closeAtEnd(t, app)
 	_ = app.Connect(context.Background())
 
 	enc := func(seq uint64, ms ...*pb.Payload_Metric) []byte {
@@ -1481,6 +1509,7 @@ func TestConnectPassesCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, c)
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}

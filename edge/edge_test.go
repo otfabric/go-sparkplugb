@@ -137,6 +137,7 @@ func TestConnectAndBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -210,6 +211,7 @@ func TestConnectAndBirth(t *testing.T) {
 func TestBirthKeepsCallerRebirthMetric(t *testing.T) {
 	tr := newMockTransport()
 	n, _ := New(tr, testConfig())
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -232,6 +234,7 @@ func TestSequenceNumbering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -273,6 +276,7 @@ func TestSequenceWrapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -305,6 +309,7 @@ func TestBdSeqIncrementsOnReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -364,6 +369,7 @@ func TestRebirthCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -414,6 +420,7 @@ func TestRebirthWithDevices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -457,6 +464,7 @@ func TestRebirthDeviceOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -517,6 +525,7 @@ func TestRebirthPublishErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		closeAtEnd(t, n)
 		ctx := context.Background()
 		if err := n.Connect(ctx); err != nil {
 			t.Fatal(err)
@@ -563,6 +572,7 @@ func TestPublishBeforeBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -584,6 +594,7 @@ func TestPrimaryHostWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -610,6 +621,7 @@ func TestDeviceDeath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -708,6 +720,7 @@ func TestSubscriptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -751,6 +764,7 @@ func TestBdSeqMatchesBetweenWillAndBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -796,6 +810,7 @@ func TestNDeathHasNoSeq(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
@@ -835,6 +850,7 @@ func TestNewWithServerURLs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -943,6 +959,7 @@ func TestHandleUnparseableTopic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -961,6 +978,7 @@ func TestHandleMalformedPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -983,6 +1001,7 @@ func TestHandleDCMD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1015,6 +1034,7 @@ func TestNCMDNonRebirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1037,6 +1057,7 @@ func TestStaleConnectionGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1084,6 +1105,7 @@ func TestPrimaryHostGoesOffline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1189,6 +1211,7 @@ func TestHandleMalformedStatePayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1210,6 +1233,7 @@ func TestPublishBirthNotOnline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1228,6 +1252,7 @@ func TestPublishDeviceDataBeforeBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1246,6 +1271,7 @@ func TestPublishDeviceDeathBeforeBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1263,6 +1289,7 @@ func TestPublishDeviceBirthBeforeBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1294,6 +1321,7 @@ func TestWithLogger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1325,6 +1353,7 @@ func TestAliasTracking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1357,6 +1386,7 @@ func TestDeviceAliasTracking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1398,6 +1428,7 @@ func TestServerWalking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1449,6 +1480,7 @@ func TestServerWalkingSingleServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1477,6 +1509,7 @@ func TestStampMetricsOnPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1508,6 +1541,7 @@ func TestDeviceDeathUnknownDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1528,6 +1562,7 @@ func TestConnectionLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1562,6 +1597,7 @@ func TestConnectionLost(t *testing.T) {
 func TestRebirthPublishesCurrentValues(t *testing.T) {
 	tr := newMockTransport()
 	n, _ := New(tr, testConfig())
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
@@ -1622,6 +1658,7 @@ func TestPrimaryHostStateDuringSubscribe(t *testing.T) {
 	cfg := testConfig()
 	cfg.PrimaryHostID = "scada"
 	n, _ := New(retainedTransport{newMockTransport()}, cfg)
+	closeAtEnd(t, n)
 	if err := n.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1745,6 +1782,7 @@ func TestConnectPassesCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	if err := n.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1762,6 +1800,7 @@ func TestAliasUniqueness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}

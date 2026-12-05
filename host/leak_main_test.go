@@ -3,21 +3,28 @@
 package host
 
 import (
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
 )
 
-// TestMain fails the test binary if a goroutine is still running after the
+// TestMain fails the test binary if a test left a runtime it made
+// connected (leftConnected), or if a goroutine is still running after the
 // tests finished (a Close that did not stop everything, or a runtime that
-// kept a goroutine once disconnected). The runtimes the tests left
-// connected are closed first (closeConnected).
-func TestMain(m *testing.M) { goleak.VerifyTestMain(closingConnected{m}) }
+// kept a goroutine once disconnected).
+func TestMain(m *testing.M) { goleak.VerifyTestMain(checkingConnected{m}) }
 
-type closingConnected struct{ *testing.M }
+type checkingConnected struct{ *testing.M }
 
-func (c closingConnected) Run() int {
+func (c checkingConnected) Run() int {
 	code := c.M.Run()
-	closeConnected()
+	if left := leftConnected(); len(left) > 0 {
+		fmt.Fprintf(os.Stderr, "FAIL: %d tests left a runtime they made connected; close it in t.Cleanup:\n\t%s\n",
+			len(left), strings.Join(left, "\n\t"))
+		code = 1
+	}
 	return code
 }

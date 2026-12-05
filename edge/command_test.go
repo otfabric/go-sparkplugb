@@ -687,6 +687,7 @@ func commandPathAllocs(t *testing.T, handler CommandHandler, budget int) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	ctx := context.Background()
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)

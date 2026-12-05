@@ -39,6 +39,7 @@ func TestApplicationSubscribeFailureDisconnects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, a)
 	if err := a.Connect(context.Background()); err == nil {
 		t.Fatal("Connect succeeded")
 	}
