@@ -366,6 +366,51 @@ func TestConnectWhileRetryPolicyBlocks(t *testing.T) {
 	})
 }
 
+// TestCloseEndsTheWalkWithoutApplicationCode (C11): Close while the walk
+// waits for a held RetryPolicy ends the walk, which then returns without
+// calling the application's code (the Logger's "walk giving up"): Close
+// leaves exactly the policy's call running, every time. Before, the walk
+// logged on its way out, and Close counted it as left running whenever it
+// was in that call.
+func TestCloseEndsTheWalkWithoutApplicationCode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newHeldRetry()
+		t.Cleanup(p.free)
+		var log logRecorder
+		tr := &fake.Transport{}
+		n := genNode(t, tr, func(c *Config) {
+			c.BrokerURL = ""
+			c.ServerURLs = []string{"tcp://a:1883", "tcp://b:1883"}
+			c.PrimaryHostID = "h"
+			c.RetryPolicy = p
+			c.Logger = &log
+		})
+		tr.HoldConnect()
+		tr.Deliver(1, "spBv1.0/STATE/h", hostState(false, 2))
+		<-p.entered
+		synctest.Wait()
+		if err := n.Close(context.Background()); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		synctest.Wait()
+		s := n.DeliveryStats()
+		if s.CallbacksLeftRunning != 1 || s.CallbacksAbandoned != 1 {
+			t.Errorf("left running %d, abandoned %d: want the policy's call only", s.CallbacksLeftRunning, s.CallbacksAbandoned)
+		}
+		if log.has("walk giving up") || s.LogEntriesDropped != 0 {
+			t.Errorf("the walk called the Logger after Close (dropped %d)", s.LogEntriesDropped)
+		}
+		if err := n.WalkErr(); err != nil {
+			t.Errorf("WalkErr %v, want nil: Close ended the walk", err)
+		}
+		p.free()
+		synctest.Wait()
+		if s := n.DeliveryStats(); s.CallbacksLeftRunning != 0 || s.CallbacksAbandoned != 1 {
+			t.Errorf("once it returned: left running %d, abandoned %d, want 0 and 1", s.CallbacksLeftRunning, s.CallbacksAbandoned)
+		}
+	})
+}
+
 // exitingRetry ends its call with a panic or runtime.Goexit.
 type exitingRetry struct {
 	goexit bool

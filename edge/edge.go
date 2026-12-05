@@ -1726,8 +1726,11 @@ func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.Can
 		// ends the walk; the default policy decides only when none is
 		// configured (retry.go).
 		retry, wait, stop := n.shouldRetry(ctx, attempt, err)
+		if errors.Is(stop, errWalkEnded) {
+			return // ended by Close or Disconnect: no more application code
+		}
 		if !retry {
-			if stop != nil && !errors.Is(stop, errWalkEnded) {
+			if stop != nil {
 				n.mu.Lock()
 				n.walkErr = fmt.Errorf("sparkplugb: walk stopped after attempt %d: %w: %w", attempt, stop, err)
 				n.mu.Unlock()
