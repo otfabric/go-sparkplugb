@@ -32,10 +32,6 @@ No application code runs on the goroutine that delivers a connection's messages 
 - `TestHandlersDoNotWaitForTheObserver`: an `OnMessage` and a `ResolveIdentity` that block hold no handler; it fails on mqtt5/v0.2.0.
 - `TestResolveFuncOffTheHandler`, `TestResolveFuncGoexit`, `TestObserverGoexit` (replaces `TestGoexitEndsTheConnection`), `TestObservationsBoundedByCount`, `TestObservationsBoundedBySize`, `TestObservationsEndWithTheConnection`.
 
-### Security
-
-- Closes GHSA-85qq-4vcw-56qx for this module, with go-sparkplugb v0.13.0 for the root module.
-
 ---
 
 ## v0.2.0

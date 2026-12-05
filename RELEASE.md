@@ -41,10 +41,6 @@ Consumers: sparkplugbctl, sparkplugb-interop and this repository's `mqtt5` and `
 - `mqtt`: `TestConnectWithHungTLSCallback` against a TLS listener on loopback, `TestTLSConfigCallbacks`, `TestTLSCallbackBudget`.
 - C10: `TestCommandPublisherResolverExits` (edge), `TestNodePublisherResolverFails` (host, app): a resolver's `Goexit` refuses its decision and the connection goes on. `TestDisconnectOfStaleConnection` (edge, host, app) replaces `TestCallbackExitedOnStaleConnection`.
 
-### Security
-
-- Closes GHSA-85qq-4vcw-56qx for this module, with mqtt5/v0.3.0 for the `mqtt5` module, and GHSA-j56h-h672-fjcc.
-
 ---
 
 ## v0.12.0
