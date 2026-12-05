@@ -61,15 +61,23 @@ The keys of the claims of a Sparkplug topic (SourceTopic).
 
 ```go
 const (
-	// MaxQueuedObservations bounds the messages of a connection that wait
+	// MaxQueuedObservations bounds the messages of a Transport that wait
 	// for OnMessage: beyond it, a message is not observed, and counted
 	// (Stats.ObservationsDropped). Its handlers receive it either way.
 	MaxQueuedObservations = 1024
 	// MaxQueuedObservationBytes bounds the size of the messages of a
-	// connection that wait for OnMessage, their topics, payloads and
+	// Transport that wait for OnMessage, their topics, payloads and
 	// properties: beyond it, a message is not observed, and counted. A
 	// message is queued when none waits, whatever its size.
 	MaxQueuedObservationBytes = 16 << 20
+	// MaxAbandonedObservations bounds the calls of OnMessage (with
+	// ResolveIdentity) that did not return within ObservationTimeout and
+	// still run, over all the connections of a Transport (since
+	// mqtt5/v0.5.0). While that many run, a message is not observed, and
+	// counted (Stats.ObservationsDropped). A call that does not return holds
+	// a goroutine each, and no more: the messages that waited behind it go
+	// on without it, or are dropped.
+	MaxAbandonedObservations = 4
 )
 ```
 
@@ -221,8 +229,15 @@ Metadata is what an MQTT 5 PUBLISH tells a subscriber besides its payload, and t
 type Stats struct {
 	// ObservationsDropped counts the messages that OnMessage did not
 	// receive: MaxQueuedObservations or MaxQueuedObservationBytes were
-	// reached, or their connection ended before their turn.
+	// reached, their connection ended before their turn, or
+	// MaxAbandonedObservations calls ran (since mqtt5/v0.5.0).
 	ObservationsDropped uint64
+	// ObservationsAbandoned counts the calls of OnMessage, with
+	// ResolveIdentity, that did not return within ObservationTimeout: the
+	// next messages went on without them. ObservationsRunning are those of
+	// them still running (since mqtt5/v0.5.0).
+	ObservationsAbandoned uint64
+	ObservationsRunning   int
 	// TLSCallbacksAbandoned counts the TLSConfig callbacks that did not
 	// return within their Connect: their handshake failed, and they went on
 	// unwaited for. TLSCallbacksRunning are those of them still running.
@@ -275,13 +290,23 @@ type Transport struct {
 	// received, and the Identity ResolveIdentity gave it, in the order the
 	// messages arrived, on a goroutine of the transport: not on the one that
 	// delivers them to the handlers, which neither waits for it nor for
-	// ResolveIdentity. The messages wait for it in a queue of each
-	// connection, bounded by MaxQueuedObservations and
-	// MaxQueuedObservationBytes; one that does not fit, or whose connection
-	// ended first, is not observed, and is counted (Stats). A panic, or a
-	// runtime.Goexit, is logged and changes nothing else. Unset, the
-	// transport builds no Metadata.
+	// ResolveIdentity. The messages wait for it in one queue of the
+	// transport, across its connections, bounded by MaxQueuedObservations
+	// and MaxQueuedObservationBytes; one that does not fit, or whose
+	// connection ended first, is not observed, and is counted (Stats): the
+	// messages of a connection that ends are dropped when it ends. A call
+	// that does not return within ObservationTimeout is left running,
+	// counted (Stats.ObservationsAbandoned, ObservationsRunning), and the
+	// next message is handed to OnMessage on another goroutine, so it may
+	// run beside the call left running; while MaxAbandonedObservations of
+	// them run, the messages are not observed, and counted (since
+	// mqtt5/v0.5.0). A panic, or a runtime.Goexit, is logged and changes
+	// nothing else. Unset, the transport builds no Metadata.
 	OnMessage func(Message)
+	// ObservationTimeout bounds each call of OnMessage, with
+	// ResolveIdentity for its message (since mqtt5/v0.5.0). Zero or less
+	// means 5 seconds.
+	ObservationTimeout time.Duration
 	// ResolveIdentity, if set, is the application's resolution of the
 	// publisher of each message, from its Metadata (IdentityResolver). It is
 	// called at most once per message, when OnMessage is set, on OnMessage's
@@ -309,6 +334,7 @@ type Transport struct {
 	Logger sparkplugb.Logger
 
 	// Stats.ObservationsDropped
+	// the messages that wait for OnMessage; Stats.Observations*
 	// Stats.TLSCallbacks*
 	// the entries for Logger; Stats.LogEntriesDropped
 
