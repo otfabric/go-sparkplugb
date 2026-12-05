@@ -15,19 +15,17 @@
 // Close may be called by the application's code that one of these goroutines
 // runs (an edge node's StateHandler during a walk to another server, say),
 // directly or through another goroutine: that goroutine is in the
-// application's code, and Wait does not wait for it. Wait also skips the
-// goroutine it is called on: it reads the identifier of the calling
-// goroutine from the header of its stack, once per call; so does each
-// goroutine of the group when it starts. That check predates the accounting
-// and is kept as it was (policy 1.8 accepts it as transitional); no new one
-// is added.
+// application's code, and Wait does not wait for it; it counts it as
+// abandoned until it returns, as any other. Code of a run that calls Close
+// outside App (the application's transport, which a run calls as library
+// work) is recognised by the run its context carries (Run.Context), when
+// it passes Close that context or one made from it. Nothing here tells one
+// goroutine from another: a run is recognised by its mark (App) and by the
+// context it gave, never by an identifier of the goroutine or its stack.
 package routine
 
 import (
-	"bytes"
 	"context"
-	"runtime"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -40,13 +38,13 @@ type Group struct {
 	changed   chan struct{} // closed when a run enters the application's code (Wait)
 	abandoned int           // runs Wait left running, not yet returned
 	released  uint64        // abandoned runs that have returned since
+	total     uint64        // runs Wait ever left running: never decreases
 }
 
 // Run is a goroutine of the group, or the function of a timer that has not
 // fired yet.
 type Run struct {
 	g         *Group
-	id        uint64        // the goroutine, once it runs; 0 before
 	done      chan struct{} // closed when it has returned, or its timer was stopped
 	app       int           // calls of the application's code under way (App)
 	abandoned bool          // Wait returned while it ran
@@ -76,10 +74,6 @@ func (g *Group) remove(r *Run) {
 
 // call runs f as r, on the calling goroutine.
 func (g *Group) call(r *Run, f func(*Run)) {
-	id := goroutineID()
-	g.mu.Lock()
-	r.id = id
-	g.mu.Unlock()
 	defer g.remove(r)
 	f(r)
 }
@@ -180,8 +174,12 @@ func (t *Timer) Stop() bool {
 // Wait returns once every goroutine of the group has returned or is in the
 // application's code (App), and every timer has been stopped or has called
 // its function and that has returned or is in the application's code, those
-// that they start meanwhile included. It does not wait for the goroutine it
-// is called on.
+// that they start meanwhile included. Called from the application's code of
+// a run (App), it does not wait for that run, which is in the application's
+// code, and counts it as abandoned; nor, counted too, for the run that ctx
+// carries (Run.Context): code of that run that called Wait with a context
+// it was given. Called on a run with another context, outside App, Wait
+// waits for that run, its caller, until ctx ends.
 //
 // The runs it does not wait for are abandoned: Wait returns how many there
 // are, and Abandoned counts them until they return. When ctx ends first,
@@ -190,18 +188,18 @@ func (t *Timer) Stop() bool {
 // A timer that is neither stopped nor fired is waited for: stop the timers
 // first. A goroutine started after Wait returned is not waited for.
 func (g *Group) Wait(ctx context.Context) (abandoned int, err error) {
-	self := goroutineID()
+	self, _ := ctx.Value(runKey{}).(*Run)
 	for {
 		var next chan struct{}
 		g.mu.Lock()
 		for r := range g.runs {
-			if (self == 0 || r.id != self) && r.app == 0 {
+			if r != self && r.app == 0 {
 				next = r.done
 				break
 			}
 		}
 		if next == nil {
-			n := g.abandonLocked(self)
+			n := g.abandonLocked()
 			g.mu.Unlock()
 			return n, nil
 		}
@@ -215,24 +213,24 @@ func (g *Group) Wait(ctx context.Context) (abandoned int, err error) {
 		case <-changed:
 		case <-ctx.Done():
 			g.mu.Lock()
-			n := g.abandonLocked(self)
+			n := g.abandonLocked()
 			g.mu.Unlock()
 			return n, ctx.Err()
 		}
 	}
 }
 
-// abandonLocked marks every run but the caller's abandoned, and returns how
-// many there are. Called with g.mu held.
-func (g *Group) abandonLocked(self uint64) int {
+// abandonLocked marks every run abandoned, and returns how many there are.
+// The total is raised with the number running, under g.mu, so that no
+// reader (Abandoned, Total) sees more running than abandoned in all.
+// Called with g.mu held.
+func (g *Group) abandonLocked() int {
 	n := 0
 	for r := range g.runs {
-		if self != 0 && r.id == self {
-			continue
-		}
 		n++
 		if !r.abandoned {
 			r.abandoned = true
+			g.total++
 			g.abandoned++
 		}
 	}
@@ -255,31 +253,12 @@ func (g *Group) Abandoned() (running int, returned uint64) {
 	return g.abandoned, g.released
 }
 
-// ID returns the identifier of the calling goroutine, 0 if it cannot be
-// read: package generation tells the work of a runtime on the caller's
-// goroutine from the rest, as Wait does.
-func ID() uint64 { return goroutineID() }
-
-// goroutineID returns the identifier of the calling goroutine, from the
-// first line of its stack ("goroutine 12 [running]:"), 0 if that cannot be
-// read.
-func goroutineID() uint64 {
-	var buf [64]byte
-	return parseID(buf[:runtime.Stack(buf[:], false)])
-}
-
-func parseID(stack []byte) uint64 {
-	rest, ok := bytes.CutPrefix(stack, []byte("goroutine "))
-	if !ok {
-		return 0
-	}
-	n := bytes.IndexByte(rest, ' ')
-	if n < 0 {
-		return 0
-	}
-	id, err := strconv.ParseUint(string(rest[:n]), 10, 64)
-	if err != nil {
-		return 0
-	}
-	return id
+// Account returns the number of runs that Wait left running and that have
+// not returned yet (a gauge), and the number of runs Wait ever left running
+// (a total, which never decreases), read together: running is never above
+// total.
+func (g *Group) Account() (running int, total uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.abandoned, g.total
 }

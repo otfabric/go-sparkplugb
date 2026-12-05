@@ -16,10 +16,11 @@ Set `Config.Logger` (`sparkplugb.Logger`). `sparkplugb.NewSlogLogger` adapts an 
 
 A `Logger` is called from many goroutines, with no lock of the runtime held (since v0.10.2): it must not block, and it may call the runtime. An entry made while the runtime holds a lock is written by the same goroutine once it has released it; a state transition is logged after `OnState` has been called with it. A `Logger` method that does not return normally loses its entry, and is reported once through the `Logger`'s `Errorf`. Credentials are never logged (`TestE2E_brokerLogin` checks that). Broker URLs are, so keep credentials out of them.
 
-`Close` logs at warn level how many goroutines of the runtime it left running in application code, `close: N goroutines left running in application code` (since v0.11.0; [API.md](API.md)): each ends when its callback returns. The entry is written by the delivery worker within `Close`'s bound, `sparkplugb.MaxCloseDrain`, like every entry: when the worker is held by a callback, it is dropped and counted in `DeliveryStats().LogEntriesDropped` (since v0.12.0). An edge node's `Connect` that gave up on a call of its `BdSeqStore` returns `edge.ErrBdSeqUncertain` ([ERRORS.md](ERRORS.md)); a `BdSeqStore` that does not return normally is reported as any callback, `callback=BdSeqStore.Load` or `BdSeqStore.Store`.
+`Close` logs at warn level how many goroutines of the runtime it left running in application code, `close: N goroutines left running in application code` (since v0.11.0; [API.md](API.md)): each ends when its callback returns. The entry is written by the delivery worker within `Close`'s bound, `sparkplugb.MaxCloseDrain`, like every entry: when the worker is held by a callback, it is dropped and counted in `DeliveryStats().LogEntriesDropped` (since v0.12.0). The goroutines themselves are counted in `DeliveryStats().CallbacksAbandoned` and `CallbacksLeftRunning` whether the entry is written or not (since v0.15.0). An edge node's `Connect` that gave up on a call of its `BdSeqStore` returns `edge.ErrBdSeqUncertain` ([ERRORS.md](ERRORS.md)); a `BdSeqStore` that does not return normally is reported as any callback, `callback=BdSeqStore.Load` or `BdSeqStore.Store`.
 
 The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error), never on the goroutine that delivers the messages (since mqtt5/v0.3.0); not User Properties or credentials.
 `mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, in order, on a goroutine of the transport, from a queue bounded by count and bytes; a message that does not fit is counted in `Stats().ObservationsDropped` (since mqtt5/v0.3.0; before, on the goroutine that delivers the messages, before the runtime's handler): [mqtt5/README.md](mqtt5/README.md). Its `Logger` receives why a connection ended after `OnConnectionLost` was called, on a goroutine of the transport, from a queue of `mqtt5.MaxQueuedLogEntries`; an entry that does not fit is counted in `Stats().LogEntriesDropped` (since mqtt5/v0.4.0; before, on the goroutine that reports the end, before `OnConnectionLost`).
+A `Logger` panic's lost entry is counted there too, as is one lost to `runtime.Goexit` (since mqtt5/v0.5.0; before, lost uncounted).
 
 ## Metrics
 
@@ -80,9 +81,20 @@ another goroutine given up after `sparkplugb.MaxTransportWait` or the end of
 their context, also logged at warn level), and, for an edge node,
 `RetryDecisionsAbandoned` and `RetryDecisionsRunning` (since v0.14.0: calls
 of `RetryPolicy.ShouldRetry` that did not return within the
-`DecisionTimeout`, the default policy deciding instead, logged at warn level)
-and `RetryDecisionsNotAsked` (not asked while
-`sparkplugb.MaxAbandonedDecisions` of them ran). `mqtt.PahoTransport.Stats()`
+`DecisionTimeout`, logged at warn level; the walk stops, since v0.15.0,
+where before the default policy decided instead), `RetryDecisionsNotAsked`
+(not asked while `sparkplugb.MaxAbandonedDecisions` of them ran; the walk
+stops), `RetryDecisionsLate` (since v0.15.0: abandoned calls that returned
+since, their answer ignored) and `RetryDecisionsFailed` (since v0.15.0:
+calls that panicked or called `runtime.Goexit`). An edge node's
+`WalkErr()` (since v0.15.0) says why its last walk to another server
+stopped reconnecting: `ErrRetryDeclined`, or one of the kinds of
+`ErrRetryPolicyFailed`. `CallbacksAbandoned` and
+`CallbacksLeftRunning` (since v0.15.0) count the goroutines of the runtime
+that `Close` returned without, in application code or, when `Close`'s
+context ended first, anywhere: a cumulative total that never decreases, and
+a gauge of those that have not returned yet, never above the total.
+`mqtt.PahoTransport.Stats()`
 counts the `TLSConfig` callbacks that did not return within the
 `ConnectTimeout` (`TLSCallbacksAbandoned`, `TLSCallbacksRunning`) and those
 not called while `mqtt.MaxAbandonedTLSCallbacks` ran

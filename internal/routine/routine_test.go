@@ -80,26 +80,35 @@ func TestWaitForGoroutinesStartedMeanwhile(t *testing.T) {
 	})
 }
 
-// Wait called on a goroutine of the group does not wait for that goroutine,
-// and still waits for the others.
-func TestWaitOnAGoroutineOfTheGroup(t *testing.T) {
+// Wait called from the application's code of a run (App) does not wait for
+// that run, and still waits for the others; the run is counted as abandoned
+// until it returns. Nothing identifies the calling goroutine: the run's mark
+// is all Wait reads.
+func TestWaitFromTheApplicationCodeOfARun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g Group
 		other := make(chan struct{})
 		g.Go(func(*Run) { <-other })
 		waitedInside := make(chan struct{})
-		g.Go(func(*Run) {
-			g.Wait(context.Background())
+		var n int
+		g.Go(func(r *Run) {
+			r.App(func() { n, _ = g.Wait(context.Background()) })
 			close(waitedInside)
 		})
 		synctest.Wait()
 		if returned(waitedInside) {
-			t.Fatal("Wait on a goroutine of the group returned while another runs")
+			t.Fatal("Wait from a run's application code returned while another runs")
 		}
 		close(other)
 		synctest.Wait()
 		if !returned(waitedInside) {
-			t.Fatal("Wait on a goroutine of the group waits for itself")
+			t.Fatal("Wait from a run's application code waits for itself")
+		}
+		if n != 1 {
+			t.Errorf("Wait = %d, want 1 (its own run, in the application's code)", n)
+		}
+		if running, total := g.Account(); running != 0 || total != 1 {
+			t.Errorf("Account = %d, %d once the run returned; want 0, 1", running, total)
 		}
 		g.Wait(context.Background())
 	})
@@ -227,33 +236,67 @@ func TestAppWithoutRun(t *testing.T) {
 	}
 }
 
-func TestGoroutineID(t *testing.T) {
-	id := goroutineID()
-	if id == 0 {
-		t.Fatal("goroutineID() = 0 on the test goroutine")
-	}
-	if again := goroutineID(); again != id {
-		t.Errorf("goroutineID() = %d, then %d", id, again)
-	}
-	other := make(chan uint64)
-	go func() { other <- goroutineID() }()
-	if o := <-other; o == 0 || o == id {
-		t.Errorf("goroutineID() of another goroutine = %d, want neither 0 nor %d", o, id)
-	}
-	for _, tc := range []struct {
-		stack string
-		want  uint64
-	}{
-		{"goroutine 12 [running]:\n", 12},
-		{"goroutine 18446744073709551615 [select]:\n", 18446744073709551615},
-		{"goroutine 18446744073709551616 [select]:\n", 0},
-		{"goroutine x [running]", 0},
-		{"goroutine 12", 0},
-		{"thread 12 [running]", 0},
-		{"", 0},
-	} {
-		if got := parseID([]byte(tc.stack)); got != tc.want {
-			t.Errorf("parseID(%q) = %d, want %d", tc.stack, got, tc.want)
+// Account reads the gauge and the total together: the total never
+// decreases, counts a run once however many Waits abandon it, and is never
+// below the gauge.
+func TestAccount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Group
+		if running, total := g.Account(); running != 0 || total != 0 {
+			t.Fatalf("Account of an empty group = %d, %d", running, total)
 		}
-	}
+		release := make(chan struct{})
+		for range 2 {
+			g.Go(func(r *Run) { r.App(func() { <-release }) })
+		}
+		synctest.Wait()
+		g.Wait(context.Background())
+		g.Wait(context.Background())
+		if running, total := g.Account(); running != 2 || total != 2 {
+			t.Fatalf("Account = %d, %d while they run; want 2, 2", running, total)
+		}
+		close(release)
+		synctest.Wait()
+		if running, total := g.Account(); running != 0 || total != 2 {
+			t.Fatalf("Account = %d, %d once they returned; want 0, 2", running, total)
+		}
+		again := make(chan struct{})
+		g.Go(func(r *Run) { r.App(func() { <-again }) })
+		synctest.Wait()
+		g.Wait(context.Background())
+		if running, total := g.Account(); running != 1 || total != 3 {
+			t.Fatalf("Account = %d, %d after a later Wait; want 1, 3", running, total)
+		}
+		close(again)
+		synctest.Wait()
+	})
+}
+
+// Wait with a context that carries a run (Run.Context) does not wait for
+// that run, its caller, outside App too, and counts it; with another
+// context it waits for it until that context ends.
+func TestWaitFromTheContextOfARun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g Group
+		res := make(chan error, 2)
+		var n int
+		g.Go(func(r *Run) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, err := g.Wait(ctx) // its own run, not carried: waited for
+			res <- err
+			n, err = g.Wait(r.Context(context.Background()))
+			res <- err
+		})
+		if err := <-res; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Wait on a run without its context: %v, want the deadline", err)
+		}
+		if err := <-res; err != nil || n != 1 {
+			t.Errorf("Wait with the run's context = %d, %v; want 1, nil", n, err)
+		}
+		synctest.Wait()
+		if running, total := g.Account(); running != 0 || total != 1 || g.Len() != 0 {
+			t.Errorf("Account = %d, %d, Len %d; want 0, 1, 0", running, total, g.Len())
+		}
+	})
 }

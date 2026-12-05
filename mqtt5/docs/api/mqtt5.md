@@ -83,7 +83,7 @@ MaxAbandonedTLSCallbacks bounds the callbacks of a Transport's TLSConfig that di
 const MaxQueuedLogEntries = 64
 ```
 
-MaxQueuedLogEntries bounds the entries of a Transport that wait for its Logger, why each connection ended (since mqtt5/v0.4.0): beyond it, an entry is not written, and counted (Stats.LogEntriesDropped).
+MaxQueuedLogEntries bounds the entries of a Transport that wait for its Logger, why each connection ended (since mqtt5/v0.4.0): beyond it, an entry is not written, and counted (Stats.LogEntriesDropped). An entry on which the Logger panics or calls runtime.Goexit is lost, and counted there too (since mqtt5/v0.5.0; before, it was lost uncounted).
 
 ## Variables
 
@@ -303,7 +303,9 @@ type Transport struct {
 	// connection ended is written after OnConnectionLost was called, on a
 	// goroutine of the transport, and at most MaxQueuedLogEntries of these
 	// entries wait for it, the rest dropped and counted
-	// (Stats.LogEntriesDropped; since mqtt5/v0.4.0).
+	// (Stats.LogEntriesDropped; since mqtt5/v0.4.0). Such an entry on which
+	// the Logger panics or calls runtime.Goexit is lost, and counted there
+	// too (since mqtt5/v0.5.0).
 	Logger sparkplugb.Logger
 
 	// Stats.ObservationsDropped

@@ -67,6 +67,9 @@ func (n *Node) DeliveryStats() sparkplugb.DeliveryStats {
 	}
 	s.TransportWaitsAbandoned = n.transportWaits.Load()
 	s.RetryDecisionsRunning, s.RetryDecisionsAbandoned, s.RetryDecisionsNotAsked = n.retryDecider.Stats()
+	s.RetryDecisionsLate = n.retryDecider.Late()
+	s.RetryDecisionsFailed = n.retryFailed.Load()
+	s.CallbacksLeftRunning, s.CallbacksAbandoned = n.owned.Account()
 	if n.logq != nil {
 		s.LogEntriesDropped = n.logq.Dropped()
 	}

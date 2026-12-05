@@ -70,7 +70,8 @@ func (l *exitingLogger) Infof(format string, args ...any) {
 }
 
 // TestLoggerExits (C10): a Logger that panics or calls runtime.Goexit loses
-// its entry only; the next is written.
+// its entry only, and each entry lost is counted (LogEntriesDropped); the
+// next is written.
 func TestLoggerExits(t *testing.T) {
 	l := &exitingLogger{Logger: sparkplugb.NopLogger()}
 	tr := &Transport{Logger: l}
@@ -82,4 +83,7 @@ func TestLoggerExits(t *testing.T) {
 		defer l.mu.Unlock()
 		return slices.Equal(l.written, []string{"entry 2"})
 	})
+	if d := tr.Stats().LogEntriesDropped; d != 2 {
+		t.Errorf("LogEntriesDropped %d, want 2: the entry of the panic and the entry of the Goexit", d)
+	}
 }

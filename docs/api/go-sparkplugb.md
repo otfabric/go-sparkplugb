@@ -44,6 +44,12 @@ const MaxDecisionLanes = 16
 MaxDecisionLanes is how many edge nodes may have messages waiting for a decision of the application at once in a host or app runtime (since v0.13.0). A message that needs a decision (AuthorizeNode for an NBIRTH or a message of an edge node the runtime does not track, SessionChecksFor for an NBIRTH) waits in the lane of its edge node, off the transport's goroutine, with the messages of that edge node after it; the transport's goroutine goes on with the messages of the other edge nodes. While this many edge nodes have a lane, a message of another one that needs AuthorizeNode is refused unasked (ErrDecisionBusy), and an NBIRTH that needs only SessionChecksFor is applied with the default SessionChecks.
 
 ```go
+const MaxDecisionTimeout = time.Minute
+```
+
+MaxDecisionTimeout is the largest DecisionTimeout a runtime's Config may set: New rejects a larger one with ErrInvalidConfig (since v0.15.0; before, any duration was taken, and a decision, or an edge node's RetryPolicy, could hold its lane or walk for as long).
+
+```go
 const MaxQueuedLogEntries = 1024
 ```
 
@@ -103,6 +109,12 @@ var ErrIdentityRequired = errors.New("sparkplugb: publisher identity required")
 
 ErrIdentityRequired is the error of PublisherIdentity.Require for a publisher whose identity is unresolved, failed, or rests on a Trust the policy does not accept.
 
+```go
+var ErrInvalidConfig = errors.New("sparkplugb: invalid config")
+```
+
+ErrInvalidConfig is the error of the New of edge, host and app for a Config value outside its range (since v0.15.0): a DecisionTimeout above MaxDecisionTimeout.
+
 ## Types
 
 ### type ClaimSource
@@ -157,14 +169,40 @@ type DeliveryStats struct {
 	TransportWaitsAbandoned uint64
 	// RetryDecisionsAbandoned counts the calls of an edge node's
 	// RetryPolicy.ShouldRetry that did not return within the
-	// DecisionTimeout, after which the default policy decided;
+	// DecisionTimeout, after which the walk stopped (since v0.15.0; before,
+	// the default policy decided);
 	// RetryDecisionsRunning those of them still running;
-	// RetryDecisionsNotAsked the calls not made, the default policy
-	// deciding, while MaxAbandonedDecisions of them ran (since v0.14.0).
-	// Zero for host and app, which take no RetryPolicy.
+	// RetryDecisionsNotAsked the calls not made, the walk stopping (before
+	// v0.15.0, the default policy deciding), while MaxAbandonedDecisions of
+	// them ran (since v0.14.0). Zero for host and app, which take no
+	// RetryPolicy.
 	RetryDecisionsAbandoned uint64
 	RetryDecisionsRunning   int
 	RetryDecisionsNotAsked  uint64
+	// RetryDecisionsLate counts the calls of RetryDecisionsAbandoned that
+	// have returned since: whatever they answered came after the walk had
+	// stopped, and was ignored. RetryDecisionsFailed counts the calls that
+	// panicked or called runtime.Goexit within the DecisionTimeout (both
+	// since v0.15.0). A configured RetryPolicy that does not answer
+	// (abandoned, not asked, failed) stops the walk: the default policy
+	// decides only for an edge node that configures none (since v0.15.0;
+	// before, it decided in place of the configured one). Zero for host
+	// and app.
+	RetryDecisionsLate   uint64
+	RetryDecisionsFailed uint64
+	// CallbacksAbandoned counts the goroutines of the runtime that its
+	// Close returned without: those in the application's code then (a
+	// callback or Metrics method on the delivery worker, the Logger, a
+	// decision, a RetryPolicy or BdSeqStore call, the callback that called
+	// Close among them), and, when the context of Close ended first, every
+	// other one left. It never decreases. CallbacksLeftRunning counts those
+	// of them that have not returned yet; it is never above
+	// CallbacksAbandoned, and goes back to 0 once they all have (since
+	// v0.15.0; before, Close wrote their number to the Logger only, through
+	// the delivery worker, which dropped the entry when the worker was the
+	// goroutine left running).
+	CallbacksAbandoned   uint64
+	CallbacksLeftRunning int
 }
 ```
 

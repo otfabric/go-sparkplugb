@@ -34,6 +34,19 @@ var (
 ```
 
 ```go
+var (
+	ErrRetryDeclined       = errors.New("sparkplugb: walk: the retry policy declined to retry")
+	ErrRetryPolicyFailed   = errors.New("sparkplugb: walk: RetryPolicy.ShouldRetry gave no answer")
+	ErrRetryPolicyTimeout  = fmt.Errorf("%w: no answer within the DecisionTimeout", ErrRetryPolicyFailed)
+	ErrRetryPolicyPanicked = fmt.Errorf("%w: it panicked", ErrRetryPolicyFailed)
+	ErrRetryPolicyExited   = fmt.Errorf("%w: %w", ErrRetryPolicyFailed, sparkplugb.ErrCallbackExited)
+	ErrRetryPolicyNotAsked = fmt.Errorf("%w: not asked while earlier calls still run", ErrRetryPolicyFailed)
+)
+```
+
+Why a walk to another server stopped reconnecting (WalkErr, since v0.15.0). ErrRetryDeclined: the RetryPolicy, or the default policy when none is configured, answered not to retry. The others match ErrRetryPolicyFailed: a configured RetryPolicy gave no answer, and the walk stops, since a policy evaluation that failed never authorizes a reconnection. ErrRetryPolicyTimeout: it did not return within the DecisionTimeout. ErrRetryPolicyPanicked: it panicked. ErrRetryPolicyExited (also sparkplugb.ErrCallbackExited): it called runtime.Goexit. ErrRetryPolicyNotAsked: it was not called, while sparkplugb.MaxAbandonedDecisions earlier calls that did not return within the DecisionTimeout still ran.
+
+```go
 var ErrBdSeqChanged = errors.New("sparkplugb: the stored bdSeq changed")
 ```
 
@@ -276,13 +289,19 @@ type Config struct {
 	Metrics Metrics
 	// RetryPolicy decides whether, and after how long, a walk to another
 	// server connects again after a failed attempt; nil is
-	// sparkplugb.ExponentialBackoff{}. It is a decision: it runs on a
-	// goroutine of its own, waited for within DecisionTimeout (since
-	// v0.14.0). One that has not returned by then goes on unwaited for,
-	// counted (DeliveryStats.RetryDecisionsAbandoned), and
-	// sparkplugb.ExponentialBackoff{} decides for it, as it does without
-	// asking while sparkplugb.MaxAbandonedDecisions of them run. One that
-	// panics or calls runtime.Goexit ends the walk.
+	// sparkplugb.ExponentialBackoff{}, called on the walk's goroutine. A
+	// configured one is a decision: it runs on a goroutine of its own,
+	// waited for within DecisionTimeout (since v0.14.0), and only its own
+	// answer lets the walk go on (since v0.15.0; before, the default
+	// policy decided when it gave none). One that has not returned by then
+	// goes on unwaited for, counted (DeliveryStats.RetryDecisionsAbandoned,
+	// RetryDecisionsRunning until it returns; its late answer is ignored,
+	// RetryDecisionsLate); one that panics or calls runtime.Goexit is
+	// counted (RetryDecisionsFailed); while sparkplugb.MaxAbandonedDecisions
+	// of them run, the next is not asked (RetryDecisionsNotAsked). Each of
+	// those ends the walk, and Node.WalkErr says why. A policy that wants
+	// the walk to go on when its own evaluation fails (a lookup that times
+	// out, say) handles that failure itself and answers.
 	RetryPolicy sparkplugb.RetryPolicy
 	OnState     StateHandler
 	OnNodeCmd   CommandHandler
@@ -295,7 +314,9 @@ type Config struct {
 	// DecisionTimeout bounds a decision: the publisher's resolution and
 	// AuthorizeCommand together, on the command lane, which the transport's
 	// goroutine does not wait for (since v0.13.0). Zero is
-	// sparkplugb.DefaultDecisionTimeout. A command whose decision does not
+	// sparkplugb.DefaultDecisionTimeout; above sparkplugb.MaxDecisionTimeout,
+	// New returns an error that matches sparkplugb.ErrInvalidConfig (since
+	// v0.15.0). A command whose decision does not
 	// return in time is not acted on (CommandDecisionEnded); see
 	// sparkplugb.MaxAbandonedDecisions (since v0.11.0). Without
 	// AuthorizeCommand it bounds the resolution of the publisher for the
@@ -443,6 +464,7 @@ type Node struct {
 
 	// Server walking
 
+	// why the last walk stopped reconnecting (WalkErr)
 	// ends the walk in progress: Disconnect
 
 	// hostOnlineTS is the timestamp of the last online STATE of the primary
@@ -487,6 +509,7 @@ type Node struct {
 	// by the command lane (lane.go) or the delivery worker.
 
 	// RetryPolicy.ShouldRetry (retry.go)
+	// RetryPolicy calls that panicked or exited
 
 	// Metrics is NopMetrics: nothing to observe
 
@@ -515,9 +538,9 @@ Close disconnects the node, as Disconnect does, and closes it: Connect then retu
 
 A publish on its way to the transport when Close is called ends with it: the context the transport has for it ends, and Close waits for the transport to return before it publishes the NDEATH. An error the transport then returns comes back wrapped, so that it matches ErrClosed as well as the transport's error.
 
-Close returns once the work of the node on the goroutines it started has ended: a rebirth an NCMD asked for, whose publishes end with Close, and a walk to another server, which publishes its NDEATH first. It does not wait for the application's code those goroutines run (Metrics.OnPublish, OnState, Metrics.OnConnect, a RetryPolicy, the Logger, a BdSeqStore call): a goroutine in such a call when Close is ready to return is left running and counted, and once the call returns it changes nothing of the closed node and ends (since v0.11.0; before, Close waited for it). So Close called from such a callback, directly or through another goroutine, does not wait for itself. When ctx ends before the node's own work, Close stops waiting and returns an error that matches ctx's.
+Close returns once the work of the node on the goroutines it started has ended: a rebirth an NCMD asked for, whose publishes end with Close, and a walk to another server, which publishes its NDEATH first. It does not wait for the application's code those goroutines run (Metrics.OnPublish, OnState, Metrics.OnConnect, a RetryPolicy, the Logger, a BdSeqStore call): a goroutine in such a call when Close is ready to return is left running and counted (DeliveryStats.CallbacksAbandoned, CallbacksLeftRunning; since v0.15.0), and once the call returns it changes nothing of the closed node and ends (since v0.11.0; before, Close waited for it). So Close called from such a callback, directly or through another goroutine, does not wait for itself. When ctx ends before the node's own work, Close stops waiting and returns an error that matches ctx's.
 
-Close calls no callback on its caller's goroutine. The delivery worker calls what was queued before Close (the command handlers, OnCommand, OnHostState) and what Close makes (OnState and Metrics.OnStateChange with Disconnected and Closed, Metrics.OnPublish of the NDEATH, the Logger's entries), in order, and Close waits for it for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery worker that calls Close is not waited for. What is still queued then is dropped and counted (DeliveryStats), and a callback still running is left running and counted. Once Close has returned, neither the node's goroutines nor the transport's call a callback, but one left running: a command the transport delivers after that is reported to no one, and counted (since v0.12.0; before, Close called those callbacks on its caller's goroutine and waited for them without bound, and dropped what was queued, and a late command's OnCommand was called on the transport's goroutine).
+Close calls no callback on its caller's goroutine. The delivery worker calls what was queued before Close (the command handlers, OnCommand, OnHostState) and what Close makes (OnState and Metrics.OnStateChange with Disconnected and Closed, Metrics.OnPublish of the NDEATH, the Logger's entries), in order, and Close waits for it for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery worker that calls Close is not waited for. What is still queued then is dropped and counted (DeliveryStats), and a callback still running is left running and counted (DeliveryStats.CallbacksAbandoned). A callback called from the delivery worker of another runtime that calls Close is not told apart from this runtime's: while this one's worker delivers, Close does not wait for it either, and counts what that leaves. Once Close has returned, neither the node's goroutines nor the transport's call a callback, but one left running: a command the transport delivers after that is reported to no one, and counted (since v0.12.0; before, Close called those callbacks on its caller's goroutine and waited for them without bound, and dropped what was queued, and a late command's OnCommand was called on the transport's goroutine).
 
 Close is safe to call more than once and from several goroutines: the first call closes the node, the others return nil at once.
 
@@ -624,6 +647,14 @@ func (n *Node) WaitDisconnected(ctx context.Context) error
 WaitDisconnected returns nil once the node is Disconnected or Closed and has let go of the transport: the NDEATH of the connection that ended handed to the transport, the transport's Disconnect returned, and no publish of that connection still with the transport. It returns ctx.Err() if ctx ends first, and waits for as long as the node is connecting or connected.
 
 Connect waits for the same before it opens a connection, so a Connect right after the node became Disconnected does not have the end of the previous connection end the new one. WaitDisconnected is for a program that wants to know when the transport is free without connecting: to use or replace the transport, or to tell that the NDEATH was handed over. It may return before OnState is called with Disconnected. A walk to another server may connect the node again afterwards, unless Disconnect or Close ended it.
+
+#### func (Node) WalkErr
+
+```go
+func (n *Node) WalkErr() error
+```
+
+WalkErr returns why the last walk to another server stopped reconnecting (since v0.15.0): an error that matches ErrRetryDeclined or ErrRetryPolicyFailed (and which of its kinds), and the error of the last attempt to connect. It returns nil while a walk runs, when none ran, and when the last one connected or was ended by Close, Disconnect or the program's own Connect.
 
 ### type NopMetrics
 
