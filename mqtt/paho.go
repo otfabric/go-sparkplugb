@@ -10,6 +10,9 @@ import (
 	"time"
 
 	paho "github.com/eclipse/paho.mqtt.golang"
+
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
+	"github.com/otfabric/go-sparkplugb/internal/routine"
 )
 
 // PahoTransport is a Transport over the Eclipse Paho MQTT client, one
@@ -23,8 +26,21 @@ type PahoTransport struct {
 	closed     chan struct{} // closed when the current connection ends
 	connecting chan struct{} // holds a token while a Connect runs: one at a time
 
+	// The callbacks of TLSConfig, each asked as a decision (tls.go).
+	tlsMu     sync.Mutex
+	tlsDecide *deliver.Decider
+	tlsGroup  routine.Group
+
 	// TLSConfig, if set, is the TLS configuration of a connection to an
-	// ssl://, tls://, mqtts:// or wss:// broker. It is used as it is.
+	// ssl://, tls://, mqtts:// or wss:// broker. A copy is used (since
+	// v0.13.0), whose client-side callbacks (VerifyPeerCertificate,
+	// VerifyConnection, GetClientCertificate,
+	// EncryptedClientHelloRejectionVerify) are called on a goroutine of
+	// their own with copies of their inputs, and waited for within the
+	// ConnectTimeout: one that has not returned by then fails the handshake
+	// and goes on unwaited for, counted (Stats); while
+	// MaxAbandonedTLSCallbacks of them run, the next is not called and the
+	// handshake fails. Time and ClientSessionCache are used as they are.
 	TLSConfig *tls.Config
 	// ConnectTimeout bounds a Connect: the dial, the handshake and Paho's
 	// fallback to MQTT 3.1 together. Zero or less means 10 seconds.
@@ -101,7 +117,7 @@ func (t *PahoTransport) Connect(ctx context.Context, opts ConnectOpts) error {
 	}
 
 	if t.TLSConfig != nil {
-		pahoOpts.SetTLSConfig(t.TLSConfig)
+		pahoOpts.SetTLSConfig(t.tlsConfig(ctx, connectTimeout))
 	}
 
 	pahoOpts.SetConnectTimeout(connectTimeout)
