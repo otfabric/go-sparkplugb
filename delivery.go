@@ -32,6 +32,16 @@ const MaxAbandonedDecisions = 4
 // counted in DeliveryStats.NotificationsDropped.
 const MaxQueuedNotifications = 1024
 
+// MaxQueuedNotificationBytes is how many bytes of message payloads the
+// notifications a runtime's delivery worker holds may keep: a callback of a
+// message (OnNodeData, OnNodeCmd, say) keeps what was decoded from its
+// payload until it is called. A notification that would take the queue
+// beyond it is not delivered, and counted in
+// DeliveryStats.NotificationsDropped, as one beyond MaxQueuedNotifications
+// is, unless nothing is queued: a message larger than this on its own is
+// still delivered (since v0.13.0; before, only the number was bounded).
+const MaxQueuedNotificationBytes = 16 << 20
+
 // MaxCloseDrain bounds how long the Close of a runtime waits for its
 // delivery worker to call what is queued for it: the callbacks of the
 // messages received before Close, the transitions Close makes (OnState,
@@ -50,7 +60,8 @@ const MaxQueuedLogEntries = 1024
 // application's code (since v0.11.0).
 type DeliveryStats struct {
 	// NotificationsDropped counts the callbacks not called: the delivery
-	// worker held MaxQueuedNotifications, or Close dropped them once
+	// worker held MaxQueuedNotifications, or MaxQueuedNotificationBytes
+	// with it, or Close dropped them once
 	// MaxCloseDrain had passed, or they came after Close.
 	NotificationsDropped uint64
 	// LogEntriesDropped counts the log entries not written: the Logger's

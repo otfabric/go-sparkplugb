@@ -8,8 +8,9 @@
 // applies the messages, and the runtime's own goroutines and timers only
 // queue: a callback that blocks holds the worker, not them.
 //
-// The queue is bounded. A notification that does not fit is dropped and
-// counted, and the runtime that queued it says what that means for it (a
+// The queue is bounded, by the number of notifications and by the bytes
+// of the messages they hold (the size the runtime gives PushSized). A
+// notification that does not fit is dropped and counted, and the runtime that queued it says what that means for it (a
 // host requests a rebirth, an edge node reports the command dropped). A
 // Drain (the delivery of a runtime's own bounded queue: its transitions, its
 // facts, its log entries) is queued once until it runs, whatever the bound.
@@ -33,8 +34,9 @@ import (
 
 // Worker is the delivery worker of a runtime.
 type Worker struct {
-	g     *routine.Group
-	max   int
+	g        *routine.Group
+	max      int
+	maxBytes int // of the notifications queued (PushSized); 0: no byte bound
 	guard func(name string, f func()) // calls a notification f, named name
 	run   func(*routine.Run)          // w.deliver, bound once
 	wake  chan struct{}               // a token: there is something to deliver, or Stop
@@ -43,6 +45,7 @@ type Worker struct {
 	queue      []entry
 	head       int  // the next entry of queue
 	items      int  // notifications in queue (Push)
+	bytes      int  // the sizes of the notifications in queue (PushSized)
 	reports    int  // reports in queue (PushReport)
 	started    bool // the worker's goroutine runs
 	delivering bool // and calls f of an entry
@@ -56,16 +59,18 @@ type Worker struct {
 
 type entry struct {
 	name   string // of the notification f
+	size   int    // the bytes of the message it holds (PushSized)
 	f      func()
 	d      *Drain
 	report bool
 }
 
 // New returns a worker that runs on a goroutine of g and holds at most max
-// notifications, each of which it calls through guard, which must not
-// panic: it guards the application's code (callback.Run).
-func New(g *routine.Group, max int, guard func(name string, f func())) *Worker {
-	w := &Worker{g: g, max: max, guard: guard, wake: make(chan struct{}, 1)}
+// notifications, and at most maxBytes of the messages they hold (0: no byte
+// bound), each of which it calls through guard, which must not panic: it
+// guards the application's code (callback.Run).
+func New(g *routine.Group, max, maxBytes int, guard func(name string, f func())) *Worker {
+	w := &Worker{g: g, max: max, maxBytes: maxBytes, guard: guard, wake: make(chan struct{}, 1)}
 	w.run = w.deliver
 	w.idle.L = &w.mu
 	return w
@@ -75,14 +80,24 @@ func New(g *routine.Group, max int, guard func(name string, f func())) *Worker {
 // when max notifications are queued already, or the worker was stopped. A
 // notification that is not queued is counted (Dropped).
 func (w *Worker) Push(name string, f func()) bool {
+	return w.PushSized(name, 0, f)
+}
+
+// PushSized is Push for a notification that holds size bytes of a message
+// (the payload of the message whose callback it is): it is not queued
+// either when the notifications queued hold maxBytes with it, unless none
+// is queued, so that a message larger than maxBytes on its own is delivered
+// when the worker has nothing else.
+func (w *Worker) PushSized(name string, size int, f func()) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stopped || w.items >= w.max {
+	if w.stopped || w.items >= w.max || w.maxBytes > 0 && w.items > 0 && w.bytes+size > w.maxBytes {
 		w.dropped++
 		return false
 	}
 	w.items++
-	w.queue = append(w.queue, entry{name: name, f: f})
+	w.bytes += size
+	w.queue = append(w.queue, entry{name: name, f: f, size: size})
 	w.wakeLocked()
 	return true
 }
@@ -202,6 +217,7 @@ func (w *Worker) deliver(r *routine.Run) {
 			w.reports--
 		default:
 			w.items--
+			w.bytes -= e.size
 		}
 		w.delivering = true
 		w.mu.Unlock()
@@ -267,7 +283,7 @@ func (w *Worker) Stop() {
 			e.d.queued = false
 		}
 	}
-	w.queue, w.head, w.items, w.reports = nil, 0, 0, 0
+	w.queue, w.head, w.items, w.reports, w.bytes = nil, 0, 0, 0, 0
 	if w.started {
 		w.wakeLocked()
 	}

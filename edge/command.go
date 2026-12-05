@@ -314,7 +314,7 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 		name = "Config.OnDeviceCmd"
 	}
 	queued := rep // a copy the closure holds: rep itself stays on the stack
-	if n.worker.Push(name, func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
+	if n.worker.PushSized(name, len(data), func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
 		return
 	}
 	rep.Outcome = CommandDropped

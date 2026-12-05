@@ -18,7 +18,7 @@ var testNew func(*Node)
 // initDelivery sets up the delivery worker and the decisions of a new node
 // (policy 1.8).
 func (n *Node) initDelivery() {
-	n.worker = deliver.New(&n.owned, sparkplugb.MaxQueuedNotifications, func(name string, f func()) {
+	n.worker = deliver.New(&n.owned, sparkplugb.MaxQueuedNotifications, sparkplugb.MaxQueuedNotificationBytes, func(name string, f func()) {
 		callback.Run(n.cfg.Logger, name, f)
 	})
 	n.decider = deliver.NewDecider(&n.owned, sparkplugb.MaxAbandonedDecisions)

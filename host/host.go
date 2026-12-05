@@ -1534,7 +1534,7 @@ func (a *App) handleNBIRTH(t topic.Topic, data []byte) {
 		a.observe("Metrics.OnNodeBirth", func() { a.cfg.Metrics.OnNodeBirth(t.GroupID, t.EdgeNodeID) })
 	}
 	if a.cfg.OnNodeBirth != nil {
-		a.post(t, "Config.OnNodeBirth", func() { a.cfg.OnNodeBirth(t.GroupID, t.EdgeNodeID, p.Metrics) })
+		a.post(t, len(data), "Config.OnNodeBirth", func() { a.cfg.OnNodeBirth(t.GroupID, t.EdgeNodeID, p.Metrics) })
 	}
 }
 
@@ -1545,7 +1545,7 @@ func (a *App) nodeDied(t topic.Topic) {
 		a.observe("Metrics.OnNodeDeath", func() { a.cfg.Metrics.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
 	}
 	if a.cfg.OnNodeDeath != nil {
-		a.post(t, "Config.OnNodeDeath", func() { a.cfg.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
+		a.post(t, 0, "Config.OnNodeDeath", func() { a.cfg.OnNodeDeath(t.GroupID, t.EdgeNodeID) })
 	}
 }
 
@@ -1650,7 +1650,7 @@ func (a *App) handleDBIRTH(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnDeviceBirth != nil {
-		a.post(t, "Config.OnDeviceBirth", func() { a.cfg.OnDeviceBirth(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
+		a.post(t, len(data), "Config.OnDeviceBirth", func() { a.cfg.OnDeviceBirth(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
 	}
 }
 
@@ -1680,7 +1680,7 @@ func (a *App) handleDDEATH(t topic.Topic, data []byte) {
 	a.unlock()
 
 	if a.cfg.OnDeviceDeath != nil {
-		a.post(t, "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
+		a.post(t, len(data), "Config.OnDeviceDeath", func() { a.cfg.OnDeviceDeath(t.GroupID, t.EdgeNodeID, t.DeviceID) })
 	}
 }
 
@@ -1720,7 +1720,7 @@ func (a *App) handleNDATA(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnNodeData != nil {
-		a.post(t, "Config.OnNodeData", func() { a.cfg.OnNodeData(t.GroupID, t.EdgeNodeID, p.Metrics) })
+		a.post(t, len(data), "Config.OnNodeData", func() { a.cfg.OnNodeData(t.GroupID, t.EdgeNodeID, p.Metrics) })
 	}
 }
 
@@ -1762,7 +1762,7 @@ func (a *App) handleDDATA(t topic.Topic, data []byte) {
 		}
 	}
 	if a.cfg.OnDeviceData != nil {
-		a.post(t, "Config.OnDeviceData", func() { a.cfg.OnDeviceData(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
+		a.post(t, len(data), "Config.OnDeviceData", func() { a.cfg.OnDeviceData(t.GroupID, t.EdgeNodeID, t.DeviceID, p.Metrics) })
 	}
 }
 

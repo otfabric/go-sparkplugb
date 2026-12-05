@@ -43,7 +43,7 @@ func (r *record) get() []string {
 func TestWorkerOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 8, guard)
+		w := New(&g, 8, 0, guard)
 		var r record
 		d := w.Drain(func() { r.add("drain") })
 		w.Push("a", func() { r.add("a") })
@@ -67,7 +67,7 @@ func TestWorkerOrder(t *testing.T) {
 func TestWorkerBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 2, guard)
+		w := New(&g, 2, 0, guard)
 		w.Keep(true)
 		entered, release := make(chan struct{}), make(chan struct{})
 		var r record
@@ -103,7 +103,7 @@ func TestWorkerBound(t *testing.T) {
 func TestWorkerKeep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 4, guard)
+		w := New(&g, 4, 0, guard)
 		w.Keep(true)
 		w.Keep(true) // no change
 		var r record
@@ -130,7 +130,7 @@ func TestWorkerKeep(t *testing.T) {
 func TestWorkerGoexit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 4, guard)
+		w := New(&g, 4, 0, guard)
 		var r record
 		w.Push("exit", func() { runtime.Goexit() })
 		w.Push("a", func() { r.add("a") })
@@ -160,7 +160,7 @@ func TestWorkerGoexit(t *testing.T) {
 func TestWorkerStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 4, guard)
+		w := New(&g, 4, 0, guard)
 		w.Keep(true)
 		entered, release := make(chan struct{}), make(chan struct{})
 		d := w.Drain(func() { t.Error("drain delivered after Stop") })
@@ -191,7 +191,7 @@ func TestWorkerStop(t *testing.T) {
 		}
 		// Stopped while idle and kept: the goroutine ends too.
 		var g2 routine.Group
-		w2 := New(&g2, 4, guard)
+		w2 := New(&g2, 4, 0, guard)
 		w2.Keep(true)
 		w2.Push("a", func() {})
 		synctest.Wait()
@@ -327,7 +327,7 @@ var _ sparkplugb.Logger = (*logRecorder)(nil)
 func TestLogger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 4, guard)
+		w := New(&g, 4, 0, guard)
 		l := &logRecorder{}
 		q := NewLogger(w, l, 2)
 		q.Debugf("d%d", 1)
@@ -370,7 +370,7 @@ func TestLogger(t *testing.T) {
 func TestLoggerAfterStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 4, guard)
+		w := New(&g, 4, 0, guard)
 		l := &logRecorder{block: make(chan struct{}), exit: true}
 		q := NewLogger(w, l, 8)
 		q.Warnf("exits")
@@ -398,7 +398,7 @@ func TestLoggerAfterStop(t *testing.T) {
 func TestWorkerSettle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
-		w := New(&g, 4, guard)
+		w := New(&g, 4, 0, guard)
 		if !w.Settle(context.Background()) {
 			t.Error("Settle false on an idle worker")
 		}
@@ -437,5 +437,35 @@ func TestWorkerSettle(t *testing.T) {
 		if g.Len() != 0 {
 			t.Errorf("%d goroutines left", g.Len())
 		}
+	})
+}
+
+// TestWorkerByteBound: PushSized keeps the sizes queued within maxBytes, a
+// notification that would pass it is counted as dropped, and one larger
+// than maxBytes is queued when nothing else is.
+func TestWorkerByteBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		entered, release := make(chan struct{}), make(chan struct{})
+		var ran []int
+		w := New(&g, 100, 10, func(_ string, f func()) { f() })
+		w.Keep(true)
+		w.Push("block", func() { close(entered); <-release })
+		<-entered
+		for i, size := range []int{4, 4, 4, 2, 20} {
+			w.PushSized("n", size, func() { ran = append(ran, i) })
+		}
+		if got := w.Dropped(); got != 2 {
+			t.Errorf("Dropped %d, want 2 (the third 4 and the 20)", got)
+		}
+		close(release)
+		synctest.Wait()
+		w.PushSized("large", 20, func() { ran = append(ran, 9) })
+		synctest.Wait()
+		if !slices.Equal(ran, []int{0, 1, 3, 9}) {
+			t.Errorf("ran %v, want [0 1 3 9]", ran)
+		}
+		w.Stop()
+		synctest.Wait()
 	})
 }
