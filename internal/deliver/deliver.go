@@ -36,10 +36,10 @@ import (
 type Worker struct {
 	g        *routine.Group
 	max      int
-	maxBytes int // of the notifications queued (PushSized); 0: no byte bound
-	guard func(name string, f func()) // calls a notification f, named name
-	run   func(*routine.Run)          // w.deliver, bound once
-	wake  chan struct{}               // a token: there is something to deliver, or Stop
+	maxBytes int                         // of the notifications queued (PushSized); 0: no byte bound
+	guard    func(name string, f func()) // calls a notification f, named name
+	run      func(*routine.Run)          // w.deliver, bound once
+	wake     chan struct{}               // a token: there is something to deliver, or Stop
 
 	mu         sync.Mutex
 	queue      []entry
