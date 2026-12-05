@@ -1107,6 +1107,10 @@ func TestPrimaryHostGoesOffline(t *testing.T) {
 	b, _ = json.Marshal(statePayload{Online: false, Timestamp: 2})
 	tr.deliver(stateTopic, b)
 	waitState(t, n, WaitingForPrimaryHost)
+	// The state is WaitingForPrimaryHost before the walk subscribes to the
+	// STATE on its connection: wait for the walk to end, or the STATE below
+	// can reach only the connection before it.
+	eventually(t, "the end of the walk", func() bool { return walkDone(n) })
 	if !publishedTo(tr, "spBv1.0/testGroup/NDEATH/testNode") {
 		t.Error("no NDEATH before the disconnect")
 	}
