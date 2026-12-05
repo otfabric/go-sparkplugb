@@ -48,19 +48,33 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   claimed, and `PublisherIdentity` is `IdentityUnresolved`. The decision points
   see a resolved identity only through a transport that implements
   `mqtt.IdentitySubscriber`; this module's `PahoTransport` does not, and the
-  `mqtt5` module does not yet ([MQTT 5](#mqtt-5)). The runtimes resolve only for
-  their decisions (and every command and STATE of an edge node): the messages
-  of an admitted edge node's session carry no identity.
+  `mqtt5` module does since mqtt5/v0.2.0 ([MQTT 5](#mqtt-5)). The runtimes
+  resolve only for their decisions, within the decision's deadline (and, for
+  the reports, every command and STATE of an edge node): the messages of an
+  admitted edge node's session carry no identity.
 - No refusal on the wire: Sparkplug acknowledges neither a command nor a
   birth. A refused command, or a refused edge node, learns nothing.
 - A decision refuses a command or a message whole: Sparkplug has no partial
   acknowledgement, and a command whose metrics are allowed in part is not
   split.
-- A transport's resolver (`mqtt.ResolveFunc`) that calls `runtime.Goexit` on
-  the transport's goroutine ends the connection, whether or not the transport
-  goes on delivering: the runtime cannot tell, and `PahoTransport` does not.
-  The callbacks of `Config`, `Metrics` and the `Logger` no longer run there
-  (since v0.11.0).
+- A message that needs a decision waits in a lane (since v0.13.0): the
+  messages of the same edge node (in the edge node, every command) wait behind
+  it, up to `sparkplugb.MaxQueuedForDecision` and
+  `sparkplugb.MaxQueuedForDecisionBytes`, and at most
+  `sparkplugb.MaxDecisionLanes` edge nodes wait at once. Beyond that, a
+  message is refused unasked (`sparkplugb.ErrDecisionBusy`): many edge nodes
+  that need a decision at once, a node's birth storm, can be refused while
+  the decisions are slow, and are asked again with their next NBIRTH (a host
+  requests one).
+- A transport that does not return when the context of its call ends cannot
+  be stopped: since v0.13.0 the runtimes wait for its calls on other
+  goroutines at most `sparkplugb.MaxTransportWait` and go on without them,
+  counted, and a message it sends late may follow the NDEATH or the STATE
+  death. `PahoTransport` returns within its `PublishTimeout`.
+- `PahoTransport` waits for a callback of its `TLSConfig` within the
+  `ConnectTimeout` (since v0.13.0); one that does not return runs on, and while
+  `mqtt.MaxAbandonedTLSCallbacks` run, the handshakes fail. `Time` and
+  `ClientSessionCache` are called as they are, on Paho's goroutine.
 - `Close` does not wait for application code (since v0.11.0): a callback
   running on a goroutine of the runtime when `Close` returns, and a `BdSeqStore`
   call that ignores its context, go on until they return; Go cannot stop them.
@@ -74,9 +88,9 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   the next are not called: `host` and `app` request a rebirth of the edge node
   concerned, and an edge node drops the command (`CommandDropped`); a burst
   that a slow callback lets pile up costs rebirths, not the connection. A
-  decision holds the transport's goroutine for up to `DecisionTimeout`, and the
-  messages behind it wait that long: keep `DecisionTimeout` well below the
-  keep-alive of the connection. A decision or callback that does not return
+  decision holds its lane for up to `DecisionTimeout`, not the transport's
+  goroutine (since v0.13.0; before, it held the connection), and the messages
+  of its edge node behind it wait that long. A decision or callback that does not return
   goes on running after it was abandoned: Go cannot stop it; at most
   `sparkplugb.MaxAbandonedDecisions` decisions run so, after which the next
   are refused without being asked.
@@ -114,8 +128,10 @@ MQTT 5.0. What it does not do:
   `CleanSession: false` is refused), no enhanced authentication, no outbound
   topic aliases, no Maximum Packet Size of its own toward the broker.
 - The runtimes do not see the metadata: an application reads it in
-  `mqtt5.Transport.OnMessage`, which runs just before the runtime's handler for the
-  same message. The decision points receive the resolved identity
+  `mqtt5.Transport.OnMessage`, which runs on a goroutine of the transport, in
+  the order of the messages but not in step with the runtime's handler (since
+  mqtt5/v0.3.0); a message that does not fit its queue is not observed
+  (`Stats().ObservationsDropped`). The decision points receive the resolved identity
   (`sparkplugb.PublisherIdentity`, since mqtt5/v0.2.0) when
   `ResolveIdentity` is set, and not the metadata itself.
 

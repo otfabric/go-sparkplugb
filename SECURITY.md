@@ -49,19 +49,26 @@ this documentation say.
 
 For both:
 
-- **Where it runs and what it holds.** On the transport's goroutine, with none
-  of the runtime's locks held. `PahoTransport` delivers the messages of a
-  connection on one goroutine, so every message of the connection waits for
-  the decision: for an edge node its other commands and its primary host's
-  STATE, for a host or an application every edge node. It must return
-  quickly. It holds the payload of the message it decides, nothing else of
-  the runtime.
-- **Its context.** It ends when `Close` is called or the connection the
-  message arrived on ends (`Disconnect`, a lost connection, an edge node's
-  walk to another server); it has no deadline. A decision that returns nil
-  after that has refused, with `sparkplugb.ErrDecisionEnded`. A decision that
-  blocks grants nothing, and holds the transport's goroutine until it returns:
-  the runtime cannot end it.
+- **Where it runs and what it holds.** On a goroutine of its own, with none
+  of the runtime's locks held, waited for by a lane of the runtime, not by
+  the transport's goroutine (since v0.13.0; [API.md](API.md#callbacks)). The
+  edge node has one command lane: its commands wait for the decision before
+  them, its primary host's STATE does not. `host` and `app` have a lane per
+  edge node with a message waiting for a decision: that edge node's later
+  messages wait behind it, the other edge nodes' messages do not. The lanes
+  are bounded (`sparkplugb.MaxDecisionLanes`, `MaxQueuedForDecision`,
+  `MaxQueuedForDecisionBytes`); a message that finds no room is refused
+  unasked (`sparkplugb.ErrDecisionBusy`). It holds the payload of the message
+  it decides, nothing else of the runtime.
+- **Its context and its time.** It ends when `Close` is called, the
+  connection the message arrived on ends (`Disconnect`, a lost connection, an
+  edge node's walk to another server), or `Config.DecisionTimeout` passes. A
+  decision that has not returned by then has refused; one that returns nil
+  after that has refused, with `sparkplugb.ErrDecisionEnded`. While
+  `sparkplugb.MaxAbandonedDecisions` decisions run past their deadline, over
+  all connections, the next is refused without being asked. The publisher is
+  resolved (`mqtt.ResolveFunc`) within the decision, on its goroutine and
+  within its time and budget (since v0.13.0).
 - **Its input** is a description: copies of the metrics (an NBIRTH's, a
   command's, with the values to be written), and the IDs of the topic.
   Changing it changes nothing the runtime does. `edge.Command` says whether the
@@ -69,7 +76,8 @@ For both:
   in their birth; `sparkplugb.NodeRequest` says whether the runtime tracks the
   edge node.
 - **A failure never grants.** An error refuses; so does a panic
-  (`CommandDecisionFailed`, `EventNodeDecisionFailed`), `runtime.Goexit`, and a
+  (`CommandDecisionFailed`, `EventNodeDecisionFailed`), `runtime.Goexit` (in the
+  decision or in its resolver), and a
   decision that has not returned within `DecisionTimeout`
   (`CommandDecisionEnded`, `EventNodeDecisionEnded`); the connection goes on
   (since v0.11.0; [API.md](API.md#callbacks)).
@@ -94,7 +102,9 @@ For both:
 - Unresolved is the normal result over MQTT 3.1.1, which does not tell a
   subscriber who published, and with any transport that does not implement
   `mqtt.IdentitySubscriber` (`mqtt.PahoTransport`; `mqtt5.Transport` implements
-  it since mqtt5/v0.2.0, and resolves when its `ResolveIdentity` is set). Unresolved is not a failure and never
+  it since mqtt5/v0.2.0, and resolves when its `ResolveIdentity` is set; since
+  mqtt5/v0.3.0 it resolves on the goroutine that asks, never on the goroutine
+  that receives the connection's messages). Unresolved is not a failure and never
   stands for an authenticated publisher. A decision that requires an identity
   returns `Publisher.Require(levels...)`: it refuses an unresolved or failed
   identity and one with a `Trust` not listed (`sparkplugb.ErrIdentityRequired`).
@@ -147,7 +157,11 @@ For both:
 
 - The transport is chosen by the scheme of the broker URL. `tcp://` is plaintext:
   use `ssl://` outside a closed network.
-- `mqtt.PahoTransport.TLSConfig` is passed to Paho as given. The library never
+- `mqtt.PahoTransport.TLSConfig` is passed to Paho as a copy (since v0.13.0)
+  whose client-side verification and certificate callbacks are waited for
+  within `ConnectTimeout` and `Connect`'s `ctx`, on copies of what the
+  handshake gives them; one that has not returned by then fails the handshake,
+  and at most `mqtt.MaxAbandonedTLSCallbacks` run past it. The library never
   sets `InsecureSkipVerify`.
 - The runtimes log nothing unless a `Logger` is set.
 - `Config.Username` and `Config.Password` of `edge`, `host` and `app` reach the
@@ -176,6 +190,12 @@ For both:
 | Connect timeout (`PahoTransport`) | 10 s | `ConnectTimeout` |
 | Publish and subscribe timeout (`PahoTransport`) | 5 s | `PublishTimeout` |
 | Connect timeout, publish and subscribe timeout (`mqtt5.Transport`) | 10 s, 5 s | `ConnectTimeout`, `PublishTimeout` |
+| Callbacks waiting for the delivery worker (`edge`, `host`, `app`) | `sparkplugb.MaxQueuedNotifications` (1024) and `MaxQueuedNotificationBytes` (16 MiB, since v0.13.0) of payload, the next counted and dropped | none |
+| Messages waiting for a decision (`edge`, `host`, `app`; since v0.13.0) | `sparkplugb.MaxDecisionLanes` (16) edge nodes, `MaxQueuedForDecision` (64) per lane, `MaxQueuedForDecisionBytes` (4 MiB) of payload; the next refused unasked | none |
+| Decisions and resolvers past their deadline | `Config.DecisionTimeout` (2 s); `sparkplugb.MaxAbandonedDecisions` (4) over all connections | `DecisionTimeout` |
+| Wait for a transport call another goroutine made (`edge`, `host`; since v0.13.0) | `sparkplugb.MaxTransportWait` (10 s), within the caller's `ctx` | none |
+| `TLSConfig` callbacks (`PahoTransport`; since v0.13.0) | `ConnectTimeout`; `mqtt.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
+| Messages waiting for `OnMessage` (`mqtt5.Transport`; since mqtt5/v0.3.0) | `mqtt5.MaxQueuedObservations` (1024) and `MaxQueuedObservationBytes` (16 MiB) per connection, the next counted (`Stats().ObservationsDropped`) and dropped | none |
 
 ## Static analysis
 

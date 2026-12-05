@@ -59,6 +59,20 @@ const (
 
 The keys of the claims of a Sparkplug topic (SourceTopic).
 
+```go
+const (
+	// MaxQueuedObservations bounds the messages of a connection that wait
+	// for OnMessage: beyond it, a message is not observed, and counted
+	// (Stats.ObservationsDropped). Its handlers receive it either way.
+	MaxQueuedObservations = 1024
+	// MaxQueuedObservationBytes bounds the size of the messages of a
+	// connection that wait for OnMessage, their topics, payloads and
+	// properties: beyond it, a message is not observed, and counted. A
+	// message is queued when none waits, whatever its size.
+	MaxQueuedObservationBytes = 16 << 20
+)
+```
+
 ## Variables
 
 ```go
@@ -189,6 +203,19 @@ type Metadata struct {
 
 Metadata is what an MQTT 5 PUBLISH tells a subscriber besides its payload, and the identity claims in it.
 
+### type Stats
+
+```go
+type Stats struct {
+	// ObservationsDropped counts the messages that OnMessage did not
+	// receive: MaxQueuedObservations or MaxQueuedObservationBytes were
+	// reached, or their connection ended before their turn.
+	ObservationsDropped uint64
+}
+```
+
+Stats are counters of a Transport, across its connections.
+
 ### type Transport
 
 ```go
@@ -213,15 +240,24 @@ type Transport struct {
 	UserProperties []UserProperty
 
 	// OnMessage, if set, is called with the Metadata of every message
-	// received, and the Identity ResolveIdentity gave it, before the
-	// message's handlers, on the same goroutine. It must return; a panic is
-	// logged and changes nothing, a runtime.Goexit ends the connection.
-	// Unset, the transport builds no Metadata.
+	// received, and the Identity ResolveIdentity gave it, in the order the
+	// messages arrived, on a goroutine of the transport: not on the one that
+	// delivers them to the handlers, which neither waits for it nor for
+	// ResolveIdentity. The messages wait for it in a queue of each
+	// connection, bounded by MaxQueuedObservations and
+	// MaxQueuedObservationBytes; one that does not fit, or whose connection
+	// ended first, is not observed, and is counted (Stats). A panic, or a
+	// runtime.Goexit, is logged and changes nothing else. Unset, the
+	// transport builds no Metadata.
 	OnMessage func(Message)
 	// ResolveIdentity, if set, is the application's resolution of the
 	// publisher of each message, from its Metadata (IdentityResolver). It is
-	// called only when OnMessage is set. A failure, a panic or an
-	// unsupported Trust gives the zero Identity and an IdentityErr.
+	// called at most once per message, when OnMessage is set, on OnMessage's
+	// goroutine, or when a runtime asks for the publisher (mqtt.ResolveFunc),
+	// on the runtime's goroutine; never on the goroutine that delivers the
+	// messages to the handlers. A failure, a panic, a runtime.Goexit
+	// (sparkplugb.ErrCallbackExited) or an unsupported Trust gives the zero
+	// Identity and an IdentityErr.
 	ResolveIdentity IdentityResolver
 	// BrokerContract, if set, names the User Properties the broker attests
 	// (TrustBrokerAttested). Unset, every User Property is an unverified
@@ -229,8 +265,11 @@ type Transport struct {
 	BrokerContract *BrokerContract
 
 	// Logger, if set, receives the panics of OnMessage and ResolveIdentity
-	// and why a connection ended. Nil logs nothing.
+	// and why a connection ended. Nil logs nothing. It is never called on
+	// the goroutine that delivers the messages to the handlers.
 	Logger sparkplugb.Logger
+
+	// Stats.ObservationsDropped
 
 }
 ```
@@ -281,6 +320,14 @@ func (t *Transport) Publish(ctx context.Context, topic string, qos byte, retaine
 
 Publish sends a message, with the transport's UserProperties, and for QoS 1 and 2 waits for its acknowledgement. Paho writes the message to the connection on the calling goroutine, so when Publish returns the message is ahead of every later one or was not sent. A publish whose ctx has ended does not start.
 
+#### func (Transport) Stats
+
+```go
+func (t *Transport) Stats() Stats
+```
+
+Stats returns the counters of t. It is safe to call at any time.
+
 #### func (Transport) Subscribe
 
 ```go
@@ -295,7 +342,7 @@ Subscribe subscribes to the topic filter and waits for the SUBACK. The handler r
 func (t *Transport) SubscribeIdentity(ctx context.Context, topic string, qos byte, handler mqtt.IdentityHandler) error
 ```
 
-SubscribeIdentity is Subscribe for a handler that may ask who published each message (mqtt.IdentitySubscriber): the edge, host and app runtimes subscribe with it. When ResolveIdentity is set, each message comes with an mqtt.ResolveFunc that resolves its publisher once, the first time it or OnMessage asks, and gives the same answer to both: a sparkplugb.PublisherIdentity that is IdentityResolved, with the Identity and the ClaimSource its Trust rests on, or IdentityFailed, with the resolver's error, a panic (ErrResolverPanicked) or ErrUnsupportedTrust. Without ResolveIdentity the ResolveFunc is nil, and the runtimes see the publisher IdentityUnresolved.
+SubscribeIdentity is Subscribe for a handler that may ask who published each message (mqtt.IdentitySubscriber): the edge, host and app runtimes subscribe with it. When ResolveIdentity is set, each message comes with an mqtt.ResolveFunc that resolves its publisher once, the first time it or OnMessage asks, and gives the same answer to both: a sparkplugb.PublisherIdentity that is IdentityResolved, with the Identity and the ClaimSource its Trust rests on, or IdentityFailed, with the resolver's error, a panic (ErrResolverPanicked), a runtime.Goexit (sparkplugb.ErrCallbackExited) or ErrUnsupportedTrust. The ResolveFunc may be called on any goroutine, also once the handler returned; a call while the other one resolves waits for its answer. Without ResolveIdentity the ResolveFunc is nil, and the runtimes see the publisher IdentityUnresolved.
 
 ### type Trust
 

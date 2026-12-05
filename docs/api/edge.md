@@ -97,7 +97,7 @@ type Command struct {
 	Metrics []CommandMetric
 	// Publisher is the resolved identity of the publisher of the command,
 	// next to the claimed DeviceID of its topic: resolved once the payload
-	// decoded, before the decision. It is sparkplugb.IdentityUnresolved
+	// decoded, within the decision. It is sparkplugb.IdentityUnresolved
 	// with a transport that cannot tell (mqtt.IdentitySubscriber), and never
 	// stands for an authenticated publisher then.
 	Publisher sparkplugb.PublisherIdentity
@@ -120,7 +120,7 @@ It is supplemental: it comes after what the node checks itself, and the broker's
 
 It grants one command: what the handler does with it, and the rebirth.
 
-It is called on a goroutine of its own, with none of the node's locks held, and the transport's goroutine, every message of the connection, waits for it up to Config.DecisionTimeout: it should return quickly, and may call the node. ctx ends when Close is called, the connection ends (Disconnect, a lost connection, a walk to another server) or the DecisionTimeout has passed. A decision that has not returned by then has refused (CommandDecisionEnded, sparkplugb.ErrDecisionEnded), and goes on unwaited for; while sparkplugb.MaxAbandonedDecisions of them run, the next is not asked and refuses (CommandDecisionFailed, sparkplugb.ErrDecisionBusy). A decision that panics or calls runtime.Goexit has refused too; since v0.11.0 Goexit no longer ends the connection, and the deadline is new.
+It is called on a goroutine of its own, with none of the node's locks held, after the publisher's resolution (mqtt.ResolveFunc), within one Config.DecisionTimeout for both. The transport's goroutine does not wait for it (since v0.13.0): the command waits in the node's command lane, with the commands that arrive after it, at most sparkplugb.MaxQueuedForDecision of them and sparkplugb.MaxQueuedForDecisionBytes of payload; one that finds no room is refused unasked (CommandDecisionFailed, sparkplugb.ErrDecisionBusy). It should return quickly, and may call the node. ctx ends when Close is called, the connection ends (Disconnect, a lost connection, a walk to another server) or the DecisionTimeout has passed. A decision that has not returned by then has refused (CommandDecisionEnded, sparkplugb.ErrDecisionEnded), and goes on unwaited for; while sparkplugb.MaxAbandonedDecisions of them run, the next is not asked and refuses (CommandDecisionFailed, sparkplugb.ErrDecisionBusy). A decision that panics or calls runtime.Goexit has refused too; since v0.11.0 Goexit no longer ends the connection, and the deadline is new.
 
 ### type CommandHandler
 
@@ -228,10 +228,14 @@ type CommandReport struct {
 	Outcome        CommandOutcome
 	Err            error
 	// Publisher is the identity the node resolved for the publisher of the
-	// command, as Command.Publisher has it, also without a decision; it is
-	// unresolved for a command that did not decode or arrived after its
-	// session ended (CommandMalformed, CommandIgnored), which the node does
-	// not resolve.
+	// command, as Command.Publisher has it. Without a decision it is
+	// resolved for the report, on the delivery worker, within the
+	// DecisionTimeout and the budget of abandoned decisions:
+	// sparkplugb.IdentityFailed when it was not resolved in time. It is
+	// unresolved for a command that did not decode, arrived after its
+	// session ended or was refused before its decision (CommandMalformed,
+	// CommandIgnored, sparkplugb.ErrDecisionBusy), which the node does not
+	// resolve.
 	Publisher sparkplugb.PublisherIdentity
 }
 ```
@@ -279,11 +283,14 @@ type Config struct {
 	// acts on it: a refused command neither rebirths the node nor reaches
 	// OnNodeCmd or OnDeviceCmd. See CommandAuthorizer.
 	AuthorizeCommand CommandAuthorizer
-	// DecisionTimeout bounds the wait of the transport's goroutine for
-	// AuthorizeCommand. Zero is sparkplugb.DefaultDecisionTimeout. A command
-	// whose decision does not return in time is not acted on
-	// (CommandDecisionEnded); see sparkplugb.MaxAbandonedDecisions (since
-	// v0.11.0).
+	// DecisionTimeout bounds a decision: the publisher's resolution and
+	// AuthorizeCommand together, on the command lane, which the transport's
+	// goroutine does not wait for (since v0.13.0). Zero is
+	// sparkplugb.DefaultDecisionTimeout. A command whose decision does not
+	// return in time is not acted on (CommandDecisionEnded); see
+	// sparkplugb.MaxAbandonedDecisions (since v0.11.0). Without
+	// AuthorizeCommand it bounds the resolution of the publisher for the
+	// reports.
 	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
@@ -361,8 +368,9 @@ type HostStateReport struct {
 	Outcome    HostStateOutcome
 	Err        error
 	// Publisher is the resolved identity of the publisher of the STATE,
-	// resolved once its payload decoded, before the node acted on it;
-	// unresolved for a malformed STATE, or with a transport that cannot tell
+	// resolved for the report, on the delivery worker, as
+	// CommandReport.Publisher is without a decision (since v0.13.0 the node
+	// acts on the STATE first); unresolved for a malformed STATE, or with a transport that cannot tell
 	// (mqtt.IdentitySubscriber). The node acts on a STATE whatever its
 	// publisher: Sparkplug gives it no choice.
 	Publisher sparkplugb.PublisherIdentity
@@ -435,7 +443,8 @@ type Node struct {
 	// held from taking a seq until the message is published, and by Rebirth
 	// for its whole birth sequence, so no message of the ending session
 	// follows the NBIRTH and no data goes between it and the DBIRTHs. Taken
-	// before pubMu and mu.
+	// before mu. A waiter gives up with its context or Close (lockSeq): the
+	// holder may be in a transport that does not return.
 
 	// lastTS is the payload timestamp of the last message handed to the
 	// transport, under seqMu: the next NBIRTH is stamped later (birthTime).
@@ -444,7 +453,18 @@ type Node struct {
 	// Metrics.OnPublish once seqMu is released (unlockSeq).
 
 	// the clock of birthTime
-	// held to publish; Disconnect takes it to end the session
+	// inflight counts the publishes handed to the transport, under mu;
+	// ending, the Disconnects that wait for them (no new publish starts
+	// meanwhile), and inflightIdle is closed when the last one returns,
+	// once one waits. transportWaits counts the waits given up
+	// (DeliveryStats.TransportWaitsAbandoned).
+
+	// The command lane (lane.go), with Config.AuthorizeCommand: the
+	// commands that wait for their decision, in order, and the bytes of
+	// their payloads. laneRunning while its goroutine runs. laneMu is taken
+	// after none of the node's locks.
+
+	// laneRunning became false: waitLane
 
 	// storing is the call of the BdSeqStore under way, nil when none: one
 	// at a time per node, also once a Connect abandoned it (bdseq.go).
@@ -453,8 +473,9 @@ type Node struct {
 	// The delivery worker (policy 1.8, internal/deliver): the handlers of
 	// the commands, the reports, the transitions the transport's goroutine
 	// and the node's own goroutines make, Metrics, and the Logger's entries
-	// (logq, nil without a Logger), run on it. AuthorizeCommand runs on
-	// decider, within decisionTimeout.
+	// (logq, nil without a Logger), run on it. AuthorizeCommand and the
+	// publisher's resolution run on decider, within decisionTimeout, asked
+	// by the command lane (lane.go) or the delivery worker.
 
 	// Metrics is NopMetrics: nothing to observe
 
@@ -581,7 +602,7 @@ func (n *Node) Seq() uint64
 func (n *Node) State() State
 ```
 
-State returns the state of the node. Disconnected means that the session has ended, or none was started: no publish is accepted. After Disconnect, Close, a walk to another server or a callback that called runtime.Goexit, the node is Disconnected from the moment the session ends, while it still publishes the NDEATH and disconnects the transport; WaitDisconnected returns once that is done. Connect waits for it on its own.
+State returns the state of the node. Disconnected means that the session has ended, or none was started: no publish is accepted. After Disconnect, Close or a walk to another server, the node is Disconnected from the moment the session ends, while it still publishes the NDEATH and disconnects the transport; WaitDisconnected returns once that is done. Connect waits for it on its own.
 
 #### func (Node) WaitDisconnected
 

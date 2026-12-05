@@ -1,5 +1,51 @@
 # go-sparkplugb Releases
 
+## v0.13.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.12.0
+
+No application code runs on the transport's goroutine any more, and every queue between the transport and the application is bounded by payload bytes as well as by count. The decisions (`AuthorizeCommand`, `AuthorizeNode`, `SessionChecksFor`) and the transport's resolver of the publisher are asked in bounded lanes of the runtime, within the decision's deadline and budget, so a slow decision or resolver holds back only the messages of its own edge node. The runtimes bound their waits for a transport call another goroutine made, and `PahoTransport` waits for its TLS callbacks within `ConnectTimeout`. A minor release: the goroutine of the decisions and of the resolver, the order of messages across edge nodes, and what is dropped change ([docs/upgrading.md](docs/upgrading.md)). Use mqtt5/v0.3.0 or later with it. The policy pin stays at 1.7.
+
+Consumers: sparkplugbctl, sparkplugb-interop and this repository's `mqtt5` and `interop` modules (v0.10.0) do not yet require it; each takes the release in a pull request of its own.
+
+### Breaking
+
+- **`edge`, `host`, `app`: a message that needs a decision is decided off the transport's goroutine, in a lane.** The edge node has one command lane for its commands when `AuthorizeCommand` is set; `host` and `app` have a lane per edge node with a message waiting for `AuthorizeNode` or `SessionChecksFor`, and the later messages of that edge node wait behind it, in order. The messages of other edge nodes, and the edge node's STATE of its primary host, are applied as they arrive: callbacks and facts of different edge nodes can come in another order than their messages arrived in. Before, every message waited for the decision on the transport's goroutine.
+- **`edge`, `host`, `app`: the lanes are bounded** by `sparkplugb.MaxDecisionLanes`, `MaxQueuedForDecision` and `MaxQueuedForDecisionBytes`; a message that finds no room is refused unasked with `ErrDecisionBusy` (an NBIRTH that needs only `SessionChecksFor` gets the default checks).
+- **`edge`, `host`, `app`: the transport's resolver (`mqtt.ResolveFunc`) is called within the decision**, on the decision's goroutine, within `DecisionTimeout` and `MaxAbandonedDecisions`, possibly after the transport's handler returned; one that does not return in time refuses the decision, one that calls `runtime.Goexit` refuses it with `ErrCallbackExited` and the connection goes on. A report without a decision resolves on the delivery worker. Before, the resolver ran on the transport's goroutine and a `Goexit` there ended the connection.
+- **`host`, `app`: `SessionChecksFor` is asked once per NBIRTH**, in the lane, before the NBIRTH is applied.
+- **`edge`, `host`, `app`: the delivery worker's queue is bounded by payload bytes** (`sparkplugb.MaxQueuedNotificationBytes`, 16 MiB) as well as by `MaxQueuedNotifications`; what is beyond is dropped and counted as for the count. A message larger on its own is still delivered when nothing is queued.
+- **`edge`, `host`: a wait for a transport call another goroutine made is bounded.** The edge node's `Disconnect` and `Close` wait for the publishes on their way to the transport within their `ctx` and `sparkplugb.MaxTransportWait`; a publish waits for the one before it within its `ctx`; the host's `Connect` and `Disconnect` wait for its STATE likewise. A wait given up is counted. Before, they waited without bound for a transport that did not return when its context ended.
+- **`mqtt`: `PahoTransport` uses a copy of `TLSConfig`** whose `VerifyPeerCertificate`, `VerifyConnection`, `GetClientCertificate` and `EncryptedClientHelloRejectionVerify` run on a goroutine of their own, on copies of what the handshake gives them, waited for within `ConnectTimeout` and `Connect`'s `ctx`; at most `mqtt.MaxAbandonedTLSCallbacks` run past that, after which the next fails at once.
+
+### Added
+
+- `sparkplugb.MaxDecisionLanes`, `MaxQueuedForDecision`, `MaxQueuedForDecisionBytes`, `MaxQueuedNotificationBytes`, `MaxTransportWait`.
+- `sparkplugb.DeliveryStats.TransportWaitsAbandoned`.
+- `mqtt.MaxAbandonedTLSCallbacks`, `mqtt.PahoStats` and `PahoTransport.Stats`.
+
+### Documentation
+
+- docs/upgrading.md: "To v0.13.0".
+- API.md ("Callbacks", the lanes, the resolver's contract, the transport's context, `PahoTransport`'s TLS), ARCHITECTURE.md ("Goroutines"), OBSERVABILITY.md, LIMITATIONS.md, SECURITY.md (where a decision runs, its time, the resource limits), ERRORS.md, INTEROPERABILITY.md, and the doc comments of `CommandAuthorizer`, `NodeAuthorizer`, `DecisionTimeout` and `mqtt.ResolveFunc`.
+- TESTING.md: the C1, C5, C6 and C11 rows and the decision rows with the new tests.
+
+### Tests
+
+- C1: `TestDecisionHoldsOnlyItsEdgeNode` (host, app), `TestCommandDecisionOffTheTransport`, `TestHostStateOffTheTransport` (edge): a decision that blocks holds no message of another edge node, and not the edge node's STATE. They fail on v0.12.0.
+- C6: `TestResolverWithinTheDecision` (host, app), `TestCommandResolverWithinTheDecision` (edge): a resolver that blocks has its decision refused at `DecisionTimeout`. `TestSessionChecksForOncePerBirth` (host, app).
+- C5: `TestDecisionLanesBound` (host, app), `TestCommandLaneBound`, `TestCommandLaneBytesBound` (edge); `TestDeliveryBytesBound` (host, app), `TestCommandBytesBound` (edge), `TestWorkerByteBound` (`internal/deliver`).
+- C11: `TestDisconnectBoundsItsWaitForAPublish`, `TestPublishWaitsForTheSequenceWithinItsContext`, `TestCloseWithStalledRebirth` (edge), `TestDisconnectBoundsItsWaitForTheStateBirth`, `TestConnectWaitsForTheStateLockWithinItsContext` (host), against a fake transport that ignores its context; `TestLock` (`internal/lock`).
+- `mqtt`: `TestConnectWithHungTLSCallback` against a TLS listener on loopback, `TestTLSConfigCallbacks`, `TestTLSCallbackBudget`.
+- C10: `TestCommandPublisherResolverExits` (edge), `TestNodePublisherResolverFails` (host, app): a resolver's `Goexit` refuses its decision and the connection goes on. `TestDisconnectOfStaleConnection` (edge, host, app) replaces `TestCallbackExitedOnStaleConnection`.
+
+### Security
+
+- Closes GHSA-85qq-4vcw-56qx for this module, with mqtt5/v0.3.0 for the `mqtt5` module, and GHSA-j56h-h672-fjcc.
+
+---
+
 ## v0.12.0
 
 **Date:** 2026-12-04

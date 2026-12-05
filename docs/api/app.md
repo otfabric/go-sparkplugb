@@ -65,6 +65,13 @@ type Application struct {
 	// ended ends once Close has disconnected the transport (end): a command
 	// on its way is sent with a context that ends with it (publishCommand).
 
+	// msgMu is held to apply a message, by the transport's goroutine or a
+	// lane, one at a time; laneMu guards lanes, the messages that wait for a
+	// decision of the application (admission.go), and laneBytes, their
+	// payload bytes. Taken in that order, before mu.
+
+	// on laneMu, once set (waitLanes): broadcast when the last lane ends
+
 	// gen numbers the connections; connCtx ends with the connection of gen
 	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
 	// The goroutines, callbacks and cleanups of a connection act only while
@@ -249,8 +256,10 @@ type Config struct {
 	// handler or requests a rebirth from it. See sparkplugb.NodeAuthorizer
 	// and sparkplugb.NodeRequest.
 	AuthorizeNode sparkplugb.NodeAuthorizer
-	// DecisionTimeout bounds the wait of the transport's goroutine for a
-	// decision of the application: AuthorizeNode and SessionChecksFor.
+	// DecisionTimeout bounds a decision of the application: AuthorizeNode,
+	// with the publisher's resolution, and SessionChecksFor, each on the
+	// lane of its edge node, which the transport's goroutine does not wait
+	// for (since v0.13.0; admission.go).
 	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
 	// return in time has refused, and SessionChecksFor gives SessionChecks;
 	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).

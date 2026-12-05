@@ -18,8 +18,8 @@ A `Logger` is called from many goroutines, with no lock of the runtime held (sin
 
 `Close` logs at warn level how many goroutines of the runtime it left running in application code, `close: N goroutines left running in application code` (since v0.11.0; [API.md](API.md)): each ends when its callback returns. The entry is written by the delivery worker within `Close`'s bound, `sparkplugb.MaxCloseDrain`, like every entry: when the worker is held by a callback, it is dropped and counted in `DeliveryStats().LogEntriesDropped` (since v0.12.0). An edge node's `Connect` that gave up on a call of its `BdSeqStore` returns `edge.ErrBdSeqUncertain` ([ERRORS.md](ERRORS.md)); a `BdSeqStore` that does not return normally is reported as any callback, `callback=BdSeqStore.Load` or `BdSeqStore.Store`.
 
-The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error); not User Properties or credentials.
-`mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, on the transport's goroutine before the runtime's handler: [mqtt5/README.md](mqtt5/README.md).
+The MQTT 5 transport (`mqtt5.Transport.Logger`) logs a lost connection (Info), and a panic or `runtime.Goexit` in `OnMessage` or `ResolveIdentity` (Error), never on the goroutine that delivers the messages (since mqtt5/v0.3.0); not User Properties or credentials.
+`mqtt5.Transport.OnMessage` receives every message with its `Metadata` (properties, User Properties, the identity claims and their `Trust`) and the resolved `Identity`, in order, on a goroutine of the transport, from a queue bounded by count and bytes; a message that does not fit is counted in `Stats().ObservationsDropped` (since mqtt5/v0.3.0; before, on the goroutine that delivers the messages, before the runtime's handler): [mqtt5/README.md](mqtt5/README.md).
 
 ## Metrics
 
@@ -51,7 +51,7 @@ the delivery worker (since v0.11.0).
 
 | Field | Fact | Key | Stage | Called on |
 |---|---|---|---|---|
-| `edge.Config.OnCommand` | `edge.CommandReport`: every NCMD and DCMD received on the connection of the session; `Outcome` (`CommandHandled`, `CommandNoHandler`, `CommandHandlerFailed`, `CommandRefused`, `CommandDecisionFailed`, `CommandDecisionEnded`, `CommandIgnored` after the session ended, `CommandMalformed`, `CommandDropped` when the delivery worker was full, since v0.11.0), `Rebirth`, `RebirthStarted`, `Err`, `Publisher` (the identity resolved for the decision) | `Connection` (the node's connections, from 1) and `ID` (its commands, from 1), as the `edge.Command` of the decision | The node is done with it: the handler returned. Not that a device acted on it; a rebirth started is not an NBIRTH published, which `Metrics.OnPublish` reports | The delivery worker (since v0.11.0) |
+| `edge.Config.OnCommand` | `edge.CommandReport`: every NCMD and DCMD received on the connection of the session; `Outcome` (`CommandHandled`, `CommandNoHandler`, `CommandHandlerFailed`, `CommandRefused`, `CommandDecisionFailed`, `CommandDecisionEnded`, `CommandIgnored` after the session ended, `CommandMalformed`, `CommandDropped` when the delivery worker was full, since v0.11.0), `Rebirth`, `RebirthStarted`, `Err`, `Publisher` (the identity resolved for the decision, or for the report on the delivery worker without one) | `Connection` (the node's connections, from 1) and `ID` (its commands, from 1), as the `edge.Command` of the decision | The node is done with it: the handler returned. Not that a device acted on it; a rebirth started is not an NBIRTH published, which `Metrics.OnPublish` reports | The delivery worker (since v0.11.0) |
 | `edge.Config.OnHostState` | `edge.HostStateReport`: every STATE of the primary host; `HostOnline`, `HostOffline` (the node leaves its server), `HostStateIgnored`, `HostStateMalformed`; `Publisher` | `Connection` | The node acted on it; the transitions it made were delivered to `OnState` first | The delivery worker (since v0.11.0) |
 | `host.Config.OnNodeEvent`, `app.Config.OnNodeEvent` | `sparkplugb.NodeEvent`: the decisions of `AuthorizeNode`; messages whose topic or payload does not decode; templates that break Sparkplug; seq gaps; NDEATHs with another bdSeq; late NBIRTHs; messages dropped as of an ended session or to bound the held messages; rebirth requests made and not made, with their `RebirthReason`; `Publisher` on the events of a decision | The edge node (`GroupID`, `EdgeNodeID`, claimed IDs), the bdSeq of its tracked session (`HasBdSeq`), the message (`Type`, `Seq`) | As the `Kind` says: decided, ignored, dropped; `EventRebirthRequested` is a request handed to the transport, with its `Err`, not one the edge node received | The delivery worker (since v0.11.0; before, the goroutine that found it: the transport's, a timer's, or the runtime's own for a rebirth request); `Close` lets the delivery worker deliver the facts left for up to `sparkplugb.MaxCloseDrain`, and drops the rest, counted by `NodeEventsDropped` (since v0.12.0; before, it delivered them on its caller) |
 
@@ -64,14 +64,24 @@ elsewhere owns its own queue, its bound and what it drops.
 
 `DeliveryStats()` of each runtime (since v0.11.0) counts what the delivery
 did not do: `NotificationsDropped` (callbacks, facts and reports not called:
-the worker held `sparkplugb.MaxQueuedNotifications`, or `Close` dropped them
+the worker held `sparkplugb.MaxQueuedNotifications`, or
+`sparkplugb.MaxQueuedNotificationBytes` of payload with them (since
+v0.13.0), or `Close` dropped them
 once `sparkplugb.MaxCloseDrain` had passed, or they came after `Close`),
 `LogEntriesDropped` (the `Logger`'s queue held
 `sparkplugb.MaxQueuedLogEntries`, or the entries were left at `Close` or made
 after it), `DecisionsAbandoned` and
 `DecisionsRunning` (decisions that did not return within the
-`DecisionTimeout`, and those of them still running) and `DecisionsNotAsked`
-(refused with `sparkplugb.ErrDecisionBusy`). A host or application that drops
+`DecisionTimeout`, and those of them still running), `DecisionsNotAsked`
+(refused with `sparkplugb.ErrDecisionBusy`: the budget of abandoned decisions
+was spent, or, since v0.13.0, a decision lane had no room) and
+`TransportWaitsAbandoned` (since v0.13.0: waits for a transport call of
+another goroutine given up after `sparkplugb.MaxTransportWait` or the end of
+their context, also logged at warn level). `mqtt.PahoTransport.Stats()`
+counts the `TLSConfig` callbacks that did not return within the
+`ConnectTimeout` (`TLSCallbacksAbandoned`, `TLSCallbacksRunning`) and those
+not called while `mqtt.MaxAbandonedTLSCallbacks` ran
+(`TLSCallbacksNotCalled`), since v0.13.0. A host or application that drops
 a callback also requests a rebirth with `sparkplugb.RebirthDeliveryOverflow`,
 reported as a fact. Their IDs have the cardinality of the
 fleet, and of whatever a publisher sends: they are not metric labels.
