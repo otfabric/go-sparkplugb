@@ -86,13 +86,19 @@ type Transport struct {
 	// claim.
 	BrokerContract *BrokerContract
 
-	// Logger, if set, receives the panics of OnMessage and ResolveIdentity
-	// and why a connection ended. Nil logs nothing. It is never called on
-	// the goroutine that delivers the messages to the handlers.
+	// Logger, if set, receives the panics of OnMessage and ResolveIdentity,
+	// on their goroutine, and why a connection ended. Nil logs nothing. It
+	// is never called on the goroutine that delivers the messages to the
+	// handlers, nor on the one that reports the end of a connection: why a
+	// connection ended is written after OnConnectionLost was called, on a
+	// goroutine of the transport, and at most MaxQueuedLogEntries of these
+	// entries wait for it, the rest dropped and counted
+	// (Stats.LogEntriesDropped; since mqtt5/v0.4.0).
 	Logger sparkplugb.Logger
 
 	dropped atomic.Uint64 // Stats.ObservationsDropped
 	tlsb    tlsCallbacks  // Stats.TLSCallbacks*
+	logs    logLane       // the entries for Logger; Stats.LogEntriesDropped
 }
 
 var (
@@ -305,13 +311,15 @@ func (t *Transport) release(c *conn) func(error) {
 	return lost
 }
 
-// watch reports the end of a connection that the transport did not end.
+// watch reports the end of a connection that the transport did not end:
+// OnConnectionLost first, then the entry for the Logger, which it queues
+// and does not wait for (since mqtt5/v0.4.0).
 func (t *Transport) watch(c *conn, client *paho.Client) {
 	t.wait(c, client)
 	if lost := t.release(c); lost != nil {
 		err := lostError(c.cause())
-		t.logger().Infof("mqtt5: connection lost: %v", err)
 		lost(err)
+		t.infof("mqtt5: connection lost: %v", err)
 	}
 	c.end()
 }

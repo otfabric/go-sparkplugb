@@ -130,8 +130,17 @@ type Config struct {
 	Username string
 	Password string
 
-	Logger      sparkplugb.Logger
-	Metrics     Metrics
+	Logger  sparkplugb.Logger
+	Metrics Metrics
+	// RetryPolicy decides whether, and after how long, a walk to another
+	// server connects again after a failed attempt; nil is
+	// sparkplugb.ExponentialBackoff{}. It is a decision: it runs on a
+	// goroutine of its own, waited for within DecisionTimeout (since
+	// v0.14.0). One that has not returned by then goes on unwaited for,
+	// counted (DeliveryStats.RetryDecisionsAbandoned), and
+	// sparkplugb.ExponentialBackoff{} decides for it, as it does without
+	// asking while sparkplugb.MaxAbandonedDecisions of them run. One that
+	// panics or calls runtime.Goexit ends the walk.
 	RetryPolicy sparkplugb.RetryPolicy
 	OnState     StateHandler
 	OnNodeCmd   CommandHandler
@@ -148,7 +157,7 @@ type Config struct {
 	// return in time is not acted on (CommandDecisionEnded); see
 	// sparkplugb.MaxAbandonedDecisions (since v0.11.0). Without
 	// AuthorizeCommand it bounds the resolution of the publisher for the
-	// reports.
+	// reports, and it bounds RetryPolicy (since v0.14.0).
 	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
@@ -318,6 +327,7 @@ type Node struct {
 	stateDrain      *deliver.Drain
 	logq            *deliver.Logger
 	decider         *deliver.Decider
+	retryDecider    *deliver.Decider // RetryPolicy.ShouldRetry (retry.go)
 	decisionTimeout time.Duration
 	nopMetrics      bool // Metrics is NopMetrics: nothing to observe
 }
@@ -1691,12 +1701,10 @@ func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.Can
 		}
 		r.App(func() { n.cfg.Logger.Warnf("walk connect failed: %v", err) })
 
-		// A RetryPolicy that does not return normally ends the walk.
-		var retry bool
-		var wait time.Duration
-		r.App(func() {
-			callback.Run(n.cfg.Logger, "RetryPolicy.ShouldRetry", func() { retry, wait = n.cfg.RetryPolicy.ShouldRetry(attempt, err) })
-		})
+		// A RetryPolicy that does not return normally ends the walk; one
+		// that does not answer within the DecisionTimeout is abandoned, and
+		// the default policy decides (retry.go).
+		retry, wait := n.shouldRetry(ctx, attempt, err)
 		if !retry {
 			r.App(func() { n.cfg.Logger.Errorf("walk giving up after %d attempts", attempt+1) })
 			return

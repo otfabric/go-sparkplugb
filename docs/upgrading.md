@@ -4,6 +4,13 @@ What to check before an upgrade. [RELEASE.md](../RELEASE.md) has every change; t
 
 The module is on v0: a minor release can change behaviour, and says so under "Breaking".
 
+## To v0.14.0
+
+| Change | What to do |
+|---|---|
+| An edge node's `RetryPolicy.ShouldRetry` is waited for within `Config.DecisionTimeout` (2 s by default), on a goroutine of its own. One that has not answered by then is abandoned and counted (`DeliveryStats().RetryDecisionsAbandoned`), and `sparkplugb.ExponentialBackoff{}` decides for that attempt | Return at once, with the wait the walk should make (`return true, 30 * time.Second`), rather than wait inside the policy; or raise `DecisionTimeout`. Watch `RetryDecisionsAbandoned` |
+| mqtt5/v0.4.0: `OnConnectionLost` comes before the `Logger`'s "connection lost" entry, which is written on a goroutine of the transport, from a queue of `mqtt5.MaxQueuedLogEntries` (`Stats().LogEntriesDropped`) | Nothing, unless the program relied on that line coming first |
+
 ## To v0.13.0
 
 | Change | What to do |

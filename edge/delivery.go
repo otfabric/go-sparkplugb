@@ -22,6 +22,7 @@ func (n *Node) initDelivery() {
 		callback.Run(n.cfg.Logger, name, f)
 	})
 	n.decider = deliver.NewDecider(&n.owned, sparkplugb.MaxAbandonedDecisions)
+	n.retryDecider = deliver.NewDecider(&n.owned, sparkplugb.MaxAbandonedDecisions)
 	n.decisionTimeout = n.cfg.DecisionTimeout
 	if n.decisionTimeout <= 0 {
 		n.decisionTimeout = sparkplugb.DefaultDecisionTimeout
@@ -65,6 +66,7 @@ func (n *Node) DeliveryStats() sparkplugb.DeliveryStats {
 		DecisionsNotAsked:    notAsked,
 	}
 	s.TransportWaitsAbandoned = n.transportWaits.Load()
+	s.RetryDecisionsRunning, s.RetryDecisionsAbandoned, s.RetryDecisionsNotAsked = n.retryDecider.Stats()
 	if n.logq != nil {
 		s.LogEntriesDropped = n.logq.Dropped()
 	}

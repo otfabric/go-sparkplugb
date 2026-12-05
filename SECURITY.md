@@ -199,6 +199,8 @@ For both:
 | `TLSConfig` callbacks (`PahoTransport`; since v0.13.0) | `ConnectTimeout`; `mqtt.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
 | `TLSConfig` callbacks (`mqtt5.Transport`; since mqtt5/v0.3.0) | the Connect's `ctx` and `ConnectTimeout`; `mqtt5.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
 | Messages waiting for `OnMessage` (`mqtt5.Transport`; since mqtt5/v0.3.0) | `mqtt5.MaxQueuedObservations` (1024) and `MaxQueuedObservationBytes` (16 MiB) per connection, the next counted (`Stats().ObservationsDropped`) and dropped | none |
+| Log entries waiting for the `Logger` (`mqtt5.Transport`; since mqtt5/v0.4.0) | `mqtt5.MaxQueuedLogEntries` (64), the next counted (`Stats().LogEntriesDropped`) and dropped | none |
+| `RetryPolicy.ShouldRetry` (`edge`; since v0.14.0) | `Config.DecisionTimeout` (2 s); `sparkplugb.MaxAbandonedDecisions` (4) at once; the default policy decides past them | `DecisionTimeout` |
 
 ## Static analysis
 

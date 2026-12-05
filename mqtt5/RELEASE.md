@@ -4,6 +4,36 @@ The releases of the module `github.com/otfabric/go-sparkplugb/mqtt5`, tagged
 `mqtt5/vX.Y.Z` by the Release workflow with `module: mqtt5`. The root module's
 releases are in [../RELEASE.md](../RELEASE.md).
 
+## v0.4.0
+
+**Date:** 2026-12-05
+**Previous release:** mqtt5/v0.3.0
+
+The end of a connection is reported to `ConnectOpts.OnConnectionLost` without waiting for the `Logger`: the entry for it is written afterwards, on a goroutine of the transport, from a bounded queue. An ordering and isolation change: an edge node, a host application or an application over the transport learns that its connection ended while its `Logger` is held.
+
+Consumers: no otfabric repository requires the module outside this repository (an organisation search for `go-sparkplugb/mqtt5`); the root module's `interop` module uses the working tree. The module still requires go-sparkplugb v0.13.0.
+
+### Breaking
+
+- **`OnConnectionLost` is called before the `Logger`'s entry for the end of the connection, which is written on a goroutine of the transport, not on the one that reports the end.** Before, the entry was written first, on that goroutine, and `OnConnectionLost` waited for the `Logger` to return. Who notices: a program that relied on the "connection lost" line coming before its own reaction to `OnConnectionLost`. Migration: none needed; order such lines by their content, not by their arrival. No option brings back the old order: it would make the report of the end wait for the `Logger`.
+- **At most `MaxQueuedLogEntries` (64) of these entries wait for the `Logger`**; the next are not written, and counted (`Stats().LogEntriesDropped`). A `Logger` that panics or calls `runtime.Goexit` loses its entry only.
+
+### Added
+
+- `MaxQueuedLogEntries`; `Stats.LogEntriesDropped`.
+
+### Documentation
+
+- README.md, the doc comment of `Logger`; in the root module: OBSERVABILITY.md, SECURITY.md (resource limits), TESTING.md (C1, C5, C8, C10).
+
+### Tests
+
+- `TestConnectionLostDoesNotWaitForTheLogger`: `OnConnectionLost` is called while the `Logger` blocks; it fails on mqtt5/v0.3.0.
+- `TestRuntimesLearnOfTheEndWhileTheLoggerBlocks`: an edge node, a host application and an application over the transport each go through `Disconnected` while its `Logger` blocks; it fails on mqtt5/v0.3.0.
+- `TestLogEntriesBounded`, `TestLoggerExits`.
+
+---
+
 ## v0.3.0
 
 **Date:** 2026-12-05

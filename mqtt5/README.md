@@ -51,6 +51,13 @@ not fit, or whose connection ended first, is not observed and is counted
 (`Stats().ObservationsDropped`); its handlers receive it either way. A panic
 or a `runtime.Goexit` in either is logged and changes nothing else.
 
+The end of a connection is reported to `ConnectOpts.OnConnectionLost` first;
+the `Logger`'s entry for it is written afterwards, on a goroutine of the
+transport (since mqtt5/v0.4.0), so a `Logger` that blocks does not hold the
+runtime's notice of the end. At most `MaxQueuedLogEntries` (64) of these
+entries wait for the `Logger`; the next are dropped and counted
+(`Stats().LogEntriesDropped`).
+
 An edge node's DISCONNECT carries reason code 0x04, "Disconnect with Will
 Message", as Sparkplug B 3.0.0 requires over MQTT 5.0 (6.4.25): the broker
 publishes the will, the NDEATH, after the one the node published

@@ -1,5 +1,37 @@
 # go-sparkplugb Releases
 
+## v0.14.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.13.0
+
+An edge node's `RetryPolicy.ShouldRetry` is a decision with a bound the library owns: it runs on a goroutine of its own, waited for within `DecisionTimeout`, and one that does not answer in time is abandoned, counted, and the default policy decides for it. A minor release: where the policy runs, and what the walk does when it does not answer, change ([docs/upgrading.md](docs/upgrading.md)). Use mqtt5/v0.4.0 or later with the MQTT 5 transport.
+
+Consumers: sparkplugbctl and sparkplugb-interop (`own/go-sparkplugb`) require v0.13.0 and set no `RetryPolicy` (the default, `ExponentialBackoff{}`, which returns at once): the change makes no difference to them; each takes the release in a pull request of its own. This repository's `interop` module uses the working tree. The `mqtt5` module needs nothing of this release.
+
+### Breaking
+
+- **`edge`: `RetryPolicy.ShouldRetry` runs on a goroutine of its own, waited for within `Config.DecisionTimeout`** (2 s by default). One that has not returned by then goes on unwaited for, counted (`DeliveryStats().RetryDecisionsAbandoned`, `RetryDecisionsRunning`), logged at warn level, and `sparkplugb.ExponentialBackoff{}` decides for that attempt; while `sparkplugb.MaxAbandonedDecisions` of them run, the next is not asked and the default decides (`RetryDecisionsNotAsked`). Before, the walk to another server called it on its own goroutine and waited for it without bound. Who notices: a policy that takes longer than `DecisionTimeout`, for example one that waits for an operator or a remote service before it answers. Migration: return at once with the wait, and let the walk wait (`return true, 30 * time.Second`), or raise `DecisionTimeout`. No option brings back the unbounded wait: it would put a wait without bound on the walk.
+- **`edge`: a `RetryPolicy` that calls `runtime.Goexit` is logged**, as one that panics is, and ends the walk as before.
+
+### Added
+
+- `sparkplugb.DeliveryStats`: `RetryDecisionsAbandoned`, `RetryDecisionsRunning`, `RetryDecisionsNotAsked`.
+
+### Documentation
+
+- docs/upgrading.md: "To v0.14.0".
+- API.md ("Callbacks": `RetryPolicy.ShouldRetry`), OBSERVABILITY.md, SECURITY.md (resource limits), the doc comments of `edge.Config.RetryPolicy` and `DecisionTimeout`.
+- TESTING.md: the C1, C5, C6, C10 and C11 rows.
+
+### Tests
+
+- C1, C5, C6: `TestRetryPolicyBounded` (edge): a policy that does not return is abandoned at `DecisionTimeout` and counted, the default policy decides, and once `MaxAbandonedDecisions` run the next is not asked; it fails on v0.13.0 (the walk waits for the first call).
+- C11: `TestConnectWhileRetryPolicyBlocks` (edge): `Connect` and `Close` do not wait for a policy that blocks.
+- C10: `TestRetryPolicyExits` (edge): a policy that panics or calls `runtime.Goexit` ends the walk, logged.
+
+---
+
 ## v0.13.0
 
 **Date:** 2026-12-05

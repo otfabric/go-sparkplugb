@@ -272,8 +272,17 @@ type Config struct {
 	Username string
 	Password string
 
-	Logger      sparkplugb.Logger
-	Metrics     Metrics
+	Logger  sparkplugb.Logger
+	Metrics Metrics
+	// RetryPolicy decides whether, and after how long, a walk to another
+	// server connects again after a failed attempt; nil is
+	// sparkplugb.ExponentialBackoff{}. It is a decision: it runs on a
+	// goroutine of its own, waited for within DecisionTimeout (since
+	// v0.14.0). One that has not returned by then goes on unwaited for,
+	// counted (DeliveryStats.RetryDecisionsAbandoned), and
+	// sparkplugb.ExponentialBackoff{} decides for it, as it does without
+	// asking while sparkplugb.MaxAbandonedDecisions of them run. One that
+	// panics or calls runtime.Goexit ends the walk.
 	RetryPolicy sparkplugb.RetryPolicy
 	OnState     StateHandler
 	OnNodeCmd   CommandHandler
@@ -290,7 +299,7 @@ type Config struct {
 	// return in time is not acted on (CommandDecisionEnded); see
 	// sparkplugb.MaxAbandonedDecisions (since v0.11.0). Without
 	// AuthorizeCommand it bounds the resolution of the publisher for the
-	// reports.
+	// reports, and it bounds RetryPolicy (since v0.14.0).
 	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
@@ -476,6 +485,8 @@ type Node struct {
 	// (logq, nil without a Logger), run on it. AuthorizeCommand and the
 	// publisher's resolution run on decider, within decisionTimeout, asked
 	// by the command lane (lane.go) or the delivery worker.
+
+	// RetryPolicy.ShouldRetry (retry.go)
 
 	// Metrics is NopMetrics: nothing to observe
 
