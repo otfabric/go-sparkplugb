@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
+	"github.com/otfabric/go-sparkplugb/internal/lock"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
@@ -235,8 +236,11 @@ type App struct {
 	// stateMu keeps the STATE messages of a connection in order: Connect
 	// holds it from its last check for Close to the STATE birth, Disconnect
 	// while it publishes the STATE death, so that no birth follows the death.
-	// Taken before mu.
-	stateMu sync.Mutex
+	// Taken before mu. A waiter gives up with its context, Close or after
+	// MaxTransportWait (transportWaits): the holder may be in a transport
+	// that does not return.
+	stateMu        lock.Mutex
+	transportWaits atomic.Uint64
 
 	// gen numbers the connections; connCtx ends with the connection of gen
 	// (connEnd) and with Close: the context of the decisions of AuthorizeNode.
@@ -305,6 +309,7 @@ func New(transport mqtt.Transport, cfg Config) (*App, error) {
 	life, stop := context.WithCancel(context.Background())
 	ended, end := context.WithCancel(context.Background())
 	a := &App{
+		stateMu:       lock.New(),
 		cfg:           cfg,
 		transport:     transport,
 		nodes:         make(map[string]*EdgeNodeState),
@@ -387,7 +392,11 @@ func (a *App) Connect(ctx context.Context) error {
 		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: subscribe spBv1.0/#: %w", err))
 	}
 
-	a.stateMu.Lock()
+	// Within ctx and until Close (ErrClosed): a Disconnect may hold it in a
+	// transport that does not return.
+	if err := a.stateMu.Lock(ctx, a.life.Done()); err != nil {
+		return a.abortConnect(ctx, gen, false, fmt.Errorf("sparkplugb: host connect: %w", err))
+	}
 	if a.connEnded(gen) {
 		a.stateMu.Unlock()
 		return a.abortConnect(ctx, gen, false, errConnectEnded)
@@ -519,11 +528,17 @@ func (a *App) Disconnect(ctx context.Context) error {
 
 // disconnect is Disconnect, of connection gen only unless gen is 0.
 func (a *App) disconnect(ctx context.Context, gen uint64) error {
-	a.stateMu.Lock()
+	held := a.lockState(ctx)
+	unlockState := func() {
+		if held {
+			held = false
+			a.stateMu.Unlock()
+		}
+	}
 	a.mu.Lock()
 	if a.state == Closed || a.state == Disconnected || gen != 0 && a.gen != gen {
 		a.unlock()
-		a.stateMu.Unlock()
+		unlockState()
 		return nil
 	}
 	a.setState(Disconnected)
@@ -538,11 +553,25 @@ func (a *App) disconnect(ctx context.Context, gen uint64) error {
 		deathPayload, _ := json.Marshal(statePayload{Online: false, Timestamp: ts})
 		stateTopic := topic.ForState(a.cfg.HostID)
 		_ = a.transport.Publish(ctx, stateTopic, 1, true, deathPayload)
-		a.stateMu.Unlock()
+		unlockState()
 		err = a.transport.Disconnect(ctx)
 	}()
 	a.notifyFrom(ctx) // once the connection has ended, as in abortConnect
 	return err
+}
+
+// lockState takes stateMu for disconnect, within ctx and MaxTransportWait,
+// and reports whether it did. Given up, counted, the STATE death goes out
+// without it: a Connect holds it in a STATE birth that the transport does
+// not return from, and a birth that the transport sends late is followed by
+// its Disconnect.
+func (a *App) lockState(ctx context.Context) bool {
+	if a.stateMu.LockWithin(ctx, sparkplugb.MaxTransportWait) {
+		return true
+	}
+	a.transportWaits.Add(1)
+	a.cfg.Logger.Warnf("disconnect: the STATE birth has not returned from the transport: publishing the STATE death without waiting for it")
+	return false
 }
 
 // Close disconnects the host, as Disconnect does, and closes it: Connect

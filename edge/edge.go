@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
@@ -14,6 +15,7 @@ import (
 	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/generation"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
+	"github.com/otfabric/go-sparkplugb/internal/lock"
 	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
@@ -268,16 +270,25 @@ type Node struct {
 	// held from taking a seq until the message is published, and by Rebirth
 	// for its whole birth sequence, so no message of the ending session
 	// follows the NBIRTH and no data goes between it and the DBIRTHs. Taken
-	// before pubMu and mu.
-	seqMu sync.Mutex
+	// before mu. A waiter gives up with its context or Close (lockSeq): the
+	// holder may be in a transport that does not return.
+	seqMu lock.Mutex
 	// lastTS is the payload timestamp of the last message handed to the
 	// transport, under seqMu: the next NBIRTH is stamped later (birthTime).
 	lastTS uint64
 	// published are the messages handed to the transport under seqMu, for
 	// Metrics.OnPublish once seqMu is released (unlockSeq).
-	published      []publication
-	now            func() time.Time // the clock of birthTime
-	pubMu          sync.RWMutex     // held to publish; Disconnect takes it to end the session
+	published []publication
+	now       func() time.Time // the clock of birthTime
+	// inflight counts the publishes handed to the transport, under mu;
+	// ending, the Disconnects that wait for them (no new publish starts
+	// meanwhile), and inflightIdle is closed when the last one returns,
+	// once one waits. transportWaits counts the waits given up
+	// (DeliveryStats.TransportWaitsAbandoned).
+	inflight       int
+	ending         int
+	inflightIdle   chan struct{}
+	transportWaits atomic.Uint64
 	rebirthMu      sync.Mutex
 	rebirthPending bool
 
@@ -364,6 +375,7 @@ func New(transport mqtt.Transport, cfg Config) (*Node, error) {
 
 	life, stop := context.WithCancel(context.Background())
 	n := &Node{
+		seqMu:     lock.New(),
 		cfg:       cfg,
 		transport: transport,
 		devices:   make(map[string]*Device),
@@ -625,7 +637,9 @@ func (n *Node) endConnection(ctx context.Context) error {
 // caller makes to its metrics afterwards is not published by a rebirth
 // until it is sent as data, and the caller may go on using its metrics.
 func (n *Node) PublishBirth(ctx context.Context, nodeMetrics []*pb.Payload_Metric) error {
-	n.seqMu.Lock()
+	if err := n.lockSeq(ctx); err != nil {
+		return err
+	}
 	defer n.unlockSeq(ctx)
 	return n.publishBirth(ctx, nodeMetrics)
 }
@@ -719,7 +733,9 @@ func (n *Node) PublishDeviceBirth(ctx context.Context, deviceID string, metrics 
 	if err := checkDeviceID(deviceID); err != nil {
 		return err
 	}
-	n.seqMu.Lock()
+	if err := n.lockSeq(ctx); err != nil {
+		return err
+	}
 	defer n.unlockSeq(ctx)
 	return n.publishDeviceBirth(ctx, deviceID, metrics)
 }
@@ -797,7 +813,9 @@ func aliasConflict(owners map[uint64]string, owner string, metrics []*pb.Payload
 }
 
 func (n *Node) PublishNodeData(ctx context.Context, metrics []*pb.Payload_Metric) error {
-	n.seqMu.Lock()
+	if err := n.lockSeq(ctx); err != nil {
+		return err
+	}
 	defer n.unlockSeq(ctx)
 	return n.publishNodeData(ctx, metrics)
 }
@@ -830,7 +848,9 @@ func (n *Node) PublishDeviceData(ctx context.Context, deviceID string, metrics [
 	if err := checkDeviceID(deviceID); err != nil {
 		return err
 	}
-	n.seqMu.Lock()
+	if err := n.lockSeq(ctx); err != nil {
+		return err
+	}
 	defer n.unlockSeq(ctx)
 	return n.publishDeviceData(ctx, deviceID, metrics)
 }
@@ -865,7 +885,9 @@ func (n *Node) PublishDeviceDeath(ctx context.Context, deviceID string) error {
 	if err := checkDeviceID(deviceID); err != nil {
 		return err
 	}
-	n.seqMu.Lock()
+	if err := n.lockSeq(ctx); err != nil {
+		return err
+	}
 	defer n.unlockSeq(ctx)
 	return n.publishDeviceDeath(ctx, deviceID)
 }
@@ -906,7 +928,9 @@ func (n *Node) Rebirth(ctx context.Context) error {
 
 // rebirth is Rebirth, on connection gen only unless gen is 0.
 func (n *Node) rebirth(ctx context.Context, gen uint64) error {
-	n.seqMu.Lock()
+	if err := n.lockSeq(ctx); err != nil {
+		return err
+	}
 	defer n.unlockSeq(ctx)
 	n.mu.Lock()
 	if n.closed || n.state != Online {
@@ -980,12 +1004,21 @@ func (n *Node) Disconnect(ctx context.Context) error {
 // NDEATH, OnState), so that a Connect from them starts on a free transport.
 func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 	// The session ends first, and a message on its way goes out before the
-	// NDEATH: a rebirth requested now must not follow it.
-	n.pubMu.Lock()
+	// NDEATH: a rebirth requested now must not follow it. No publish starts
+	// while the ones on their way are waited for (ending), within ctx and
+	// MaxTransportWait.
 	n.mu.Lock()
 	if n.state == Closed || n.state == Disconnected || gen != 0 && n.gen != gen {
 		n.mu.Unlock()
-		n.pubMu.Unlock()
+		return false, nil
+	}
+	n.ending++
+	n.mu.Unlock()
+	n.waitPublishes(ctx)
+	n.mu.Lock()
+	n.ending--
+	if n.state == Closed || n.state == Disconnected || gen != 0 && n.gen != gen {
+		n.mu.Unlock()
 		return false, nil
 	}
 	var ndeath []byte
@@ -998,7 +1031,6 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 	n.setState(Disconnected)
 	w := n.gens.Begin(n.gen)
 	n.mu.Unlock()
-	n.pubMu.Unlock()
 
 	var pub *publication
 	var err error
@@ -1267,14 +1299,14 @@ func (n *Node) publish(ctx context.Context, mt topic.MessageType, deviceID strin
 		return fmt.Errorf("sparkplugb: encode %s: %w", mt, err)
 	}
 
-	n.pubMu.RLock()
-	defer n.pubMu.RUnlock()
 	n.mu.Lock()
-	if n.closed || n.state != Online {
+	if n.closed || n.state != Online || n.ending > 0 {
 		err = n.notConnected()
 	} else {
-		// A publish of this connection: the next one waits for it.
+		// A publish of this connection: the next one, and a Disconnect of
+		// this one, wait for it.
 		n.gens.Add()
+		n.inflight++
 	}
 	n.mu.Unlock()
 	if err != nil {
@@ -1282,14 +1314,15 @@ func (n *Node) publish(ctx context.Context, mt topic.MessageType, deviceID strin
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		n.gens.Done()
+		n.published1()
 		n.unpublished(mt, p)
 		return fmt.Errorf("sparkplugb: publish %s: %w", mt, err)
 	}
 	n.lastTS = p.GetTimestamp() // under seqMu, as every caller holds it
 
 	// The transport's context also ends with Close, which waits for this
-	// publish to return (pubMu) before it disconnects.
+	// publish to return (inflight) before it disconnects, within
+	// MaxTransportWait.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(n.life, cancel)()
@@ -1305,11 +1338,71 @@ func (n *Node) publish(ctx context.Context, mt topic.MessageType, deviceID strin
 }
 
 // handOver hands a message of the session to the transport, and ends the
-// publish that publish recorded (gens.Add) when the transport returns. A
-// function of its own: a defer more in publish would cost it an allocation.
-func (n *Node) handOver(ctx context.Context, t string, b []byte) error {
-	defer n.gens.Done()
+// publish that publish recorded (gens.Add, inflight) when the transport
+// returns. A function of its own: a defer more in publish would cost it an
+// allocation. On a goroutine of the node's own (a rebirth), the transport's
+// call is accounted as the application's code: Close does not wait for a
+// transport that does not return.
+func (n *Node) handOver(ctx context.Context, t string, b []byte) (err error) {
+	defer n.published1()
+	if routine.Owned(ctx) {
+		routine.App(ctx, func() { err = n.transport.Publish(ctx, t, 0, false, b) })
+		return err
+	}
 	return n.transport.Publish(ctx, t, 0, false, b)
+}
+
+// published1 ends a publish that publish recorded.
+func (n *Node) published1() {
+	n.gens.Done()
+	n.mu.Lock()
+	n.inflight--
+	if n.inflight == 0 && n.inflightIdle != nil {
+		close(n.inflightIdle)
+		n.inflightIdle = nil
+	}
+	n.mu.Unlock()
+}
+
+// lockSeq takes seqMu, within ctx and until Close: a publish that holds it
+// may be in a transport that does not return.
+func (n *Node) lockSeq(ctx context.Context) error {
+	switch err := n.seqMu.Lock(ctx, n.life.Done()); {
+	case err == nil:
+		return nil
+	case errors.Is(err, lock.ErrStopped):
+		return errClosedNotConnected
+	default:
+		return fmt.Errorf("sparkplugb: publish: %w", err)
+	}
+}
+
+// waitPublishes waits for the publishes handed to the transport, which
+// ending > 0 keeps from starting anew, within ctx and MaxTransportWait.
+// Given up, the session ends without them, counted: the transport does not
+// return. Called with none of the node's locks held; ending was raised by
+// the caller.
+func (n *Node) waitPublishes(ctx context.Context) {
+	n.mu.Lock()
+	if n.inflight == 0 {
+		n.mu.Unlock()
+		return
+	}
+	if n.inflightIdle == nil {
+		n.inflightIdle = make(chan struct{})
+	}
+	idle := n.inflightIdle
+	n.mu.Unlock()
+	t := time.NewTimer(sparkplugb.MaxTransportWait)
+	defer t.Stop()
+	select {
+	case <-idle:
+		return
+	case <-ctx.Done():
+	case <-t.C:
+	}
+	n.transportWaits.Add(1)
+	n.cfg.Logger.Warnf("disconnect: a publish has not returned from the transport: ending the session without it")
 }
 
 // unlockSeq releases seqMu, then reports the messages handed to the

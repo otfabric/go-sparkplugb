@@ -96,4 +96,19 @@ type DeliveryStats struct {
 	DecisionsRunning   int
 	// DecisionsNotAsked counts the decisions refused with ErrDecisionBusy.
 	DecisionsNotAsked uint64
+	// TransportWaitsAbandoned counts the waits for a call of the transport
+	// on another goroutine that the runtime gave up after
+	// MaxTransportWait or the end of its context, and went on without
+	// (since v0.13.0): a transport that does not return when its context
+	// ends.
+	TransportWaitsAbandoned uint64
 }
+
+// MaxTransportWait bounds how long a runtime waits for a call of its
+// transport that another goroutine made, a publish of the edge node before
+// its Disconnect or a STATE of the host before its next one, when the
+// transport does not return when its context ends (since v0.13.0). The
+// runtime then goes on without it, counted
+// (DeliveryStats.TransportWaitsAbandoned). PahoTransport returns within
+// its PublishTimeout, 5 seconds by default.
+const MaxTransportWait = 10 * time.Second

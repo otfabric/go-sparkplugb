@@ -91,6 +91,7 @@ func (a *App) DeliveryStats() sparkplugb.DeliveryStats {
 		DecisionsRunning:     running,
 		DecisionsNotAsked:    notAsked,
 	}
+	s.TransportWaitsAbandoned = a.transportWaits.Load()
 	if a.logq != nil {
 		s.LogEntriesDropped = a.logq.Dropped()
 	}
