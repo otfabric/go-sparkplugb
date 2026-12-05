@@ -172,6 +172,7 @@ func TestApplicationConnectDisconnect(t *testing.T) {
 func TestApplicationServerURLsFallback(t *testing.T) {
 	mt := newMockTransport()
 	a, _ := New(mt, Config{ServerURLs: []string{"tcp://fallback:1883"}})
+	closeAtEnd(t, a)
 
 	ctx := context.Background()
 	if err := a.Connect(ctx); err != nil {
@@ -1105,6 +1106,7 @@ func TestConnectPassesCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, c)
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}

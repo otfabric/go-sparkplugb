@@ -4,7 +4,11 @@ package edge
 
 import (
 	"context"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
+	"testing"
 )
 
 // The tests deliver a message and look at what its callbacks did: the
@@ -17,30 +21,76 @@ func init() {
 			s.AddSettle(n.settle)
 		}
 		made.Lock()
-		made.runtimes = append(made.runtimes, n)
+		made.runtimes = append(made.runtimes, madeRuntime{n, madeBy()})
 		made.Unlock()
 	}
 }
 
-// made are the runtimes the tests made, for closeConnected.
+// made are the runtimes the tests made, each with the test that made it,
+// for leftConnected.
 var made struct {
 	sync.Mutex
-	runtimes []*Node
+	runtimes []madeRuntime
 }
 
-// closeConnected closes the runtimes the tests left with a connection,
-// which keep their delivery worker as they keep their connection: the leak
-// check after the tests (TestMain) then finds any goroutine a runtime kept
-// once it was disconnected or closed.
-func closeConnected() {
+type madeRuntime struct {
+	n  *Node
+	by string
+}
+
+// madeBy returns the test function that is making a runtime, found among
+// the functions on the stack of the call: test diagnostics only (library
+// code reads no stack but internal/appframe, TestOneStackReader).
+func madeBy() string {
+	pc := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(2, pc)])
+	for {
+		f, more := frames.Next()
+		name := f.Function[strings.LastIndex(f.Function, "/")+1:]
+		if i := strings.Index(name, ".Test"); i >= 0 {
+			return name[i+1:]
+		}
+		if i := strings.Index(name, ".Fuzz"); i >= 0 {
+			return name[i+1:]
+		}
+		if !more {
+			return "(no test function on the stack)"
+		}
+	}
+}
+
+// closeAtEnd closes n when the test ends, after its subtests, so that it
+// keeps no connection and no goroutine into the tests after it
+// (leftConnected). Close is safe to call more than once: a test may close
+// or disconnect n itself before.
+func closeAtEnd(t testing.TB, n *Node) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := n.Close(context.Background()); err != nil {
+			t.Errorf("Close at the end of the test: %v", err)
+		}
+	})
+}
+
+// leftConnected returns the tests that left a runtime they made neither
+// disconnected nor closed once they ended, sorted, and closes those
+// runtimes. A test closes what it makes, in t.Cleanup, so that no runtime
+// keeps its connection and goroutines into the tests after it; TestMain
+// fails when one did not, and the goroutine check that follows then looks
+// only for goroutines a disconnected or closed runtime kept.
+func leftConnected() []string {
 	made.Lock()
 	defer made.Unlock()
-	for _, n := range made.runtimes {
-		if s := n.State(); s != Disconnected && s != Closed {
-			_ = n.Close(context.Background())
+	var left []string
+	for _, r := range made.runtimes {
+		if s := r.n.State(); s != Disconnected && s != Closed {
+			left = append(left, r.by+" ("+s.String()+")")
+			_ = r.n.Close(context.Background())
 		}
 	}
 	made.runtimes = nil
+	slices.Sort(left)
+	return slices.Compact(left)
 }
 
 // settle waits until the command lane and the delivery worker of n have

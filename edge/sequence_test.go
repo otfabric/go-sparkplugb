@@ -28,6 +28,7 @@ func TestRebirthKeepsSessionsInSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, n)
 	if err := n.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -33,6 +33,7 @@ func TestConnectSetupFailureDisconnects(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			closeAtEnd(t, n)
 			if err := n.Connect(context.Background()); err == nil {
 				t.Fatal("Connect succeeded")
 			}

@@ -30,7 +30,7 @@ The interop suite (build tag `interop`) skips without Docker, or fails with `SPA
 
 ## Leaks
 
-`edge`, `host` and `app` start goroutines: their tests end with `goleak.VerifyTestMain` (test-only dependency).
+`edge`, `host` and `app` start goroutines: their tests end with `goleak.VerifyTestMain` (test-only dependency). A test closes each runtime it makes when it ends (`closeAtEnd`, in `t.Cleanup`), so that no runtime keeps its connection and its goroutines into the tests after it; `TestMain` fails, and names the tests, when a runtime was left neither disconnected nor closed (`leftConnected`, `settle_test.go`).
 
 ## Time and events
 
