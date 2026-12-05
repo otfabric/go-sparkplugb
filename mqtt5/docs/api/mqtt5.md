@@ -73,7 +73,7 @@ const (
 	// MaxAbandonedObservations bounds the calls of OnMessage (with
 	// ResolveIdentity) that did not return within ObservationTimeout and
 	// still run, over all the connections of a Transport (since
-	// mqtt5/v0.5.0). While that many run, a message is not observed, and
+	// mqtt5/v0.6.0). While that many run, a message is not observed, and
 	// counted (Stats.ObservationsDropped). A call that does not return holds
 	// a goroutine each, and no more: the messages that waited behind it go
 	// on without it, or are dropped.
@@ -86,6 +86,12 @@ const MaxAbandonedTLSCallbacks = 4
 ```
 
 MaxAbandonedTLSCallbacks bounds the callbacks of a Transport's TLSConfig that did not return within their Connect's ConnectTimeout and still run, over all its connections (since mqtt5/v0.3.0). While that many run, a handshake that would call one fails at once, without calling it. A callback that does not return holds a goroutine each, and no more.
+
+```go
+const MaxObservationTimeout = time.Minute
+```
+
+MaxObservationTimeout is the largest ObservationTimeout a Transport may have: Connect refuses a larger one, and a negative one, with sparkplugb.ErrInvalidConfig (since mqtt5/v0.6.0).
 
 ```go
 const MaxQueuedLogEntries = 64
@@ -230,12 +236,12 @@ type Stats struct {
 	// ObservationsDropped counts the messages that OnMessage did not
 	// receive: MaxQueuedObservations or MaxQueuedObservationBytes were
 	// reached, their connection ended before their turn, or
-	// MaxAbandonedObservations calls ran (since mqtt5/v0.5.0).
+	// MaxAbandonedObservations calls ran (since mqtt5/v0.6.0).
 	ObservationsDropped uint64
 	// ObservationsAbandoned counts the calls of OnMessage, with
 	// ResolveIdentity, that did not return within ObservationTimeout: the
 	// next messages went on without them. ObservationsRunning are those of
-	// them still running (since mqtt5/v0.5.0).
+	// them still running (since mqtt5/v0.6.0).
 	ObservationsAbandoned uint64
 	ObservationsRunning   int
 	// TLSCallbacksAbandoned counts the TLSConfig callbacks that did not
@@ -248,7 +254,8 @@ type Stats struct {
 	TLSCallbacksRunning   int
 	TLSCallbacksNotCalled uint64
 	// LogEntriesDropped counts the entries not written to the Logger:
-	// MaxQueuedLogEntries of them waited (since mqtt5/v0.4.0).
+	// MaxQueuedLogEntries of them waited (since mqtt5/v0.4.0), or the Logger
+	// panicked or called runtime.Goexit on them (since mqtt5/v0.5.0).
 	LogEntriesDropped uint64
 }
 ```
@@ -300,12 +307,13 @@ type Transport struct {
 	// next message is handed to OnMessage on another goroutine, so it may
 	// run beside the call left running; while MaxAbandonedObservations of
 	// them run, the messages are not observed, and counted (since
-	// mqtt5/v0.5.0). A panic, or a runtime.Goexit, is logged and changes
+	// mqtt5/v0.6.0). A panic, or a runtime.Goexit, is logged and changes
 	// nothing else. Unset, the transport builds no Metadata.
 	OnMessage func(Message)
 	// ObservationTimeout bounds each call of OnMessage, with
-	// ResolveIdentity for its message (since mqtt5/v0.5.0). Zero or less
-	// means 5 seconds.
+	// ResolveIdentity for its message (since mqtt5/v0.6.0). Zero means 5
+	// seconds; a negative value, or one above MaxObservationTimeout (1
+	// minute), makes Connect fail with sparkplugb.ErrInvalidConfig.
 	ObservationTimeout time.Duration
 	// ResolveIdentity, if set, is the application's resolution of the
 	// publisher of each message, from its Metadata (IdentityResolver). It is

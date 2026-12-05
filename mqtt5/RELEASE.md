@@ -4,6 +4,44 @@ The releases of the module `github.com/otfabric/go-sparkplugb/mqtt5`, tagged
 `mqtt5/vX.Y.Z` by the Release workflow with `module: mqtt5`. The root module's
 releases are in [../RELEASE.md](../RELEASE.md).
 
+## v0.6.0
+
+**Date:** 2026-12-05
+**Previous release:** mqtt5/v0.5.0
+
+The observation of messages (`OnMessage`, with `ResolveIdentity`) is bounded across the connections of a transport: one queue and one goroutine per transport deliver the messages to `OnMessage`, each call is waited for up to `ObservationTimeout`, a call that does not return in time is left running and counted, at most `MaxAbandonedObservations` of them across connections, and the messages of a connection that ends are dropped, and counted, when it ends. An isolation change: `OnMessage` calls can run beside one another, and messages are dropped while calls that do not return pile up. The module requires go-sparkplugb v0.15.0, whose `ErrInvalidConfig` `Connect` returns for an `ObservationTimeout` out of range.
+
+Consumers: no otfabric repository requires the module outside this repository (an organisation search for `go-sparkplugb/mqtt5`); the root module's `interop` module uses the working tree.
+
+### Breaking
+
+- **Each call of `OnMessage`, with `ResolveIdentity` for its message, is waited for up to `ObservationTimeout` (new; 5 s when zero, at most `MaxObservationTimeout`, 1 minute: `Connect` refuses a negative or larger value with `sparkplugb.ErrInvalidConfig`).** One that has not returned by then is left running, counted (`Stats().ObservationsAbandoned`, in all, and `ObservationsRunning`, still running), and the next message is handed to `OnMessage` on another goroutine, so two calls can run at once. Before, the next message waited for it without bound. Who notices: an `OnMessage` that takes longer than 5 s, or that relied on never running beside itself. Migration: return from `OnMessage` well within `ObservationTimeout` (hand slow work to a goroutine or a queue of the application), or raise `ObservationTimeout`, up to `MaxObservationTimeout`; make it safe for concurrent use. No option brings back the unbounded wait: it would let a call that does not return hold the messages of every later connection.
+- **While `MaxAbandonedObservations` (new; 4) such calls run, over all the connections of the transport, the messages are not observed**, and are counted in `Stats().ObservationsDropped`; so are those that waited when the last one was left. Before, a call that did not return held its connection's queue (up to `MaxQueuedObservations` messages and `MaxQueuedObservationBytes`) and its goroutine for as long as it ran, and each later connection could add one more. Who notices: an `OnMessage` that blocks: it misses messages until one of its calls returns. Migration: as above; watch `ObservationsRunning` and `ObservationsDropped`.
+- **The messages waiting for `OnMessage` are in one queue of the transport, bounded by `MaxQueuedObservations` and `MaxQueuedObservationBytes` across its connections, and those of a connection that ends are dropped, and counted, when it ends.** Before, each connection had a queue of its own, dropped only once the call in progress for it returned. Who notices: nobody who connects once at a time, which the transport does; `ObservationsDropped` counts the dropped messages at the end of the connection instead of later. Migration: none needed.
+
+### Added
+
+- `Transport.ObservationTimeout`, `MaxObservationTimeout`, `MaxAbandonedObservations`; `Stats.ObservationsAbandoned`, `Stats.ObservationsRunning`.
+
+### Changed
+
+- The module requires go-sparkplugb v0.15.0 (was v0.13.0).
+
+### Documentation
+
+- README.md, the doc comments of `OnMessage`, `ObservationTimeout`, `MaxQueuedObservations` and `Stats` (`LogEntriesDropped` also names the entries lost to a `Logger` panic or `runtime.Goexit`, as mqtt5/v0.5.0 counts them); in the root module: SECURITY.md (resource limits), ERRORS.md (`ErrInvalidConfig`), OBSERVABILITY.md, LIMITATIONS.md, TESTING.md (C5, C6).
+
+### Tests
+
+- `TestObservationsBoundedAcrossConnections`: over twelve connections that each end with an `OnMessage` call that does not return, at most `MaxAbandonedObservations` calls run, all counted as running, every other message counted as dropped; once they return the gauge goes back to zero, the total stays, and the next message is observed. It fails on mqtt5/v0.5.0 (12 calls run, none counted).
+- `TestWalksDoNotAccumulateObservations`: an edge node over the transport walks from server to server eight times, made to by its primary host's STATE, while `OnMessage` does not return: at most `MaxAbandonedObservations` calls run, counted. It fails on mqtt5/v0.5.0 (8 calls run, none counted).
+- `TestObservationsDroppedWhenTheConnectionEnds`: the messages waiting behind a call in progress are dropped, and counted, at `Disconnect`, while the call still runs. It fails on mqtt5/v0.5.0 (they are dropped only when the call returns).
+- `TestObservationsWhileTheBudgetIsSpent`: with `MaxAbandonedObservations` calls running, the waiting and the next messages are dropped and counted. It fails on mqtt5/v0.5.0 (the second call never starts).
+- `TestObservationTimeoutBounds`: `Connect` refuses a negative `ObservationTimeout` and one above `MaxObservationTimeout` with `sparkplugb.ErrInvalidConfig`; it fails without the check.
+- `TestObservationTimeout`, `TestAbandonStates`, `TestObservationGoexitAfterTimeout`, `TestDropEndedKeepsTheOthers`, `TestObservationOfAnEndedConnection`.
+
+---
+
 ## v0.5.0
 
 **Date:** 2026-12-05

@@ -58,7 +58,11 @@ For both:
   messages wait behind it, the other edge nodes' messages do not. The lanes
   are bounded (`sparkplugb.MaxDecisionLanes`, `MaxQueuedForDecision`,
   `MaxQueuedForDecisionBytes`); a message that finds no room is refused
-  unasked (`sparkplugb.ErrDecisionBusy`). It holds the payload of the message
+  unasked (`sparkplugb.ErrDecisionBusy`). Such a refusal is the runtime's,
+  not the application's: an NBIRTH of a tracked edge node refused so is
+  discarded, and the edge node kept with its session, and asked for a
+  rebirth once there is room (`sparkplugb.RebirthDecisionBusy`, since
+  v0.16.0). It holds the payload of the message
   it decides, nothing else of the runtime.
 - **Its context and its time.** It ends when `Close` is called, the
   connection the message arrived on ends (`Disconnect`, a lost connection, an
@@ -198,7 +202,8 @@ For both:
 | Wait for a transport call another goroutine made (`edge`, `host`; since v0.13.0) | `sparkplugb.MaxTransportWait` (10 s), within the caller's `ctx` | none |
 | `TLSConfig` callbacks (`PahoTransport`; since v0.13.0) | `ConnectTimeout`; `mqtt.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
 | `TLSConfig` callbacks (`mqtt5.Transport`; since mqtt5/v0.3.0) | the Connect's `ctx` and `ConnectTimeout`; `mqtt5.MaxAbandonedTLSCallbacks` (4) | `ConnectTimeout` |
-| Messages waiting for `OnMessage` (`mqtt5.Transport`; since mqtt5/v0.3.0) | `mqtt5.MaxQueuedObservations` (1024) and `MaxQueuedObservationBytes` (16 MiB) per connection, the next counted (`Stats().ObservationsDropped`) and dropped | none |
+| Messages waiting for `OnMessage` (`mqtt5.Transport`; since mqtt5/v0.3.0) | `mqtt5.MaxQueuedObservations` (1024) and `MaxQueuedObservationBytes` (16 MiB) per transport, across its connections (since mqtt5/v0.6.0; before, per connection), the next counted (`Stats().ObservationsDropped`) and dropped; the messages of a connection dropped when it ends | none |
+| Calls of `OnMessage` and `ResolveIdentity` (`mqtt5.Transport`; since mqtt5/v0.6.0) | `ObservationTimeout` (5 s) each; `mqtt5.MaxAbandonedObservations` (4) past it over all connections, the messages counted and dropped meanwhile | `ObservationTimeout`, at most `mqtt5.MaxObservationTimeout` (1 min) |
 | Log entries waiting for the `Logger` (`mqtt5.Transport`; since mqtt5/v0.4.0) | `mqtt5.MaxQueuedLogEntries` (64), the next counted (`Stats().LogEntriesDropped`) and dropped; an entry the `Logger` panics or exits on is counted there too (since mqtt5/v0.5.0) | none |
 | `RetryPolicy.ShouldRetry` (`edge`; since v0.14.0) | `Config.DecisionTimeout` (2 s); `sparkplugb.MaxAbandonedDecisions` (4) at once, each held until it returns; past them the walk stops (since v0.15.0; before, the default policy decided) | `DecisionTimeout`, at most `sparkplugb.MaxDecisionTimeout` |
 

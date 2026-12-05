@@ -47,12 +47,13 @@ its decision's deadline, or for `OnMessage` when that is set.
 messages to the runtime's handlers (since mqtt5/v0.3.0): the messages wait for
 `OnMessage` in one queue of the transport, in order, bounded by
 `MaxQueuedObservations` and `MaxQueuedObservationBytes` across its connections
-(since mqtt5/v0.5.0; before, a queue of each connection). A message that does
+(since mqtt5/v0.6.0; before, a queue of each connection). A message that does
 not fit, or whose connection ended first, is not observed and is counted
 (`Stats().ObservationsDropped`); its handlers receive it either way. The
 messages of a connection that ends are dropped, and counted, when it ends.
 Each call of `OnMessage`, with `ResolveIdentity` for its message, is waited
-for up to `ObservationTimeout` (5 s by default, since mqtt5/v0.5.0): one that
+for up to `ObservationTimeout` (5 s by default, at most
+`MaxObservationTimeout`, 1 minute, since mqtt5/v0.6.0): one that
 has not returned by then is left running, counted
 (`Stats().ObservationsAbandoned`, `ObservationsRunning`), and the next message
 goes to `OnMessage` on another goroutine, beside it. While
