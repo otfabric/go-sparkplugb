@@ -31,6 +31,7 @@ Consumers: no otfabric repository requires the module outside this repository (a
 - `TestConnectionLostDoesNotWaitForTheLogger`: `OnConnectionLost` is called while the `Logger` blocks; it fails on mqtt5/v0.3.0.
 - `TestRuntimesLearnOfTheEndWhileTheLoggerBlocks`: an edge node, a host application and an application over the transport each go through `Disconnected` while its `Logger` blocks; it fails on mqtt5/v0.3.0.
 - `TestLogEntriesBounded`, `TestLoggerExits`.
+- `TestWalkWithHungTLSCallback` publishes the primary host's STATE once the fake broker holds the node's subscription to it: the node waits for its primary host before it subscribes, and a STATE sent in between was not delivered (CI run 47532520200).
 
 ---
 
