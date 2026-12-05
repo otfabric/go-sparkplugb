@@ -70,7 +70,10 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   message is refused unasked (`sparkplugb.ErrDecisionBusy`): many edge nodes
   that need a decision at once, a node's birth storm, can be refused while
   the decisions are slow, and are asked again with their next NBIRTH (a host
-  requests one).
+  requests one). An NBIRTH of an edge node the runtime tracks that is refused
+  so is discarded, the edge node kept with its session, and a rebirth is
+  requested from it once there is room (since v0.16.0): until its next NBIRTH
+  is admitted, the runtime holds the session it had.
 - A transport that does not return when the context of its call ends cannot
   be stopped: since v0.13.0 the runtimes wait for its calls on other
   goroutines at most `sparkplugb.MaxTransportWait` and go on without them,
@@ -140,7 +143,10 @@ MQTT 5.0. What it does not do:
   `mqtt5.Transport.OnMessage`, which runs on a goroutine of the transport, in
   the order of the messages but not in step with the runtime's handler (since
   mqtt5/v0.3.0); a message that does not fit its queue is not observed
-  (`Stats().ObservationsDropped`). The decision points receive the resolved identity
+  (`Stats().ObservationsDropped`). A call that does not return within
+  `ObservationTimeout` is left running, and the next calls run beside it;
+  while `mqtt5.MaxAbandonedObservations` of them run, no message is observed
+  (since mqtt5/v0.6.0). The decision points receive the resolved identity
   (`sparkplugb.PublisherIdentity`, since mqtt5/v0.2.0) when
   `ResolveIdentity` is set, and not the metadata itself.
 

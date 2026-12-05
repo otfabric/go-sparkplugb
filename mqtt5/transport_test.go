@@ -781,14 +781,9 @@ func TestDisconnectAsConnectEnds(t *testing.T) {
 	}
 }
 
-// observing returns the number of messages of the current connection that
-// wait for OnMessage.
+// observing returns the number of messages that wait for OnMessage.
 func (t *Transport) observing() int {
-	c, _ := t.current()
-	if c == nil {
-		return 0
-	}
-	c.obs.mu.Lock()
-	defer c.obs.mu.Unlock()
-	return len(c.obs.queue)
+	t.obs.mu.Lock()
+	defer t.obs.mu.Unlock()
+	return len(t.obs.queue)
 }

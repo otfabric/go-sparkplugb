@@ -45,11 +45,21 @@ its decision's deadline, or for `OnMessage` when that is set.
 
 `OnMessage` and `ResolveIdentity` never run on the goroutine that delivers the
 messages to the runtime's handlers (since mqtt5/v0.3.0): the messages wait for
-`OnMessage` in a queue of each connection, in order, bounded by
-`MaxQueuedObservations` and `MaxQueuedObservationBytes`. A message that does
+`OnMessage` in one queue of the transport, in order, bounded by
+`MaxQueuedObservations` and `MaxQueuedObservationBytes` across its connections
+(since mqtt5/v0.6.0; before, a queue of each connection). A message that does
 not fit, or whose connection ended first, is not observed and is counted
-(`Stats().ObservationsDropped`); its handlers receive it either way. A panic
-or a `runtime.Goexit` in either is logged and changes nothing else.
+(`Stats().ObservationsDropped`); its handlers receive it either way. The
+messages of a connection that ends are dropped, and counted, when it ends.
+Each call of `OnMessage`, with `ResolveIdentity` for its message, is waited
+for up to `ObservationTimeout` (5 s by default, at most
+`MaxObservationTimeout`, 1 minute, since mqtt5/v0.6.0): one that
+has not returned by then is left running, counted
+(`Stats().ObservationsAbandoned`, `ObservationsRunning`), and the next message
+goes to `OnMessage` on another goroutine, beside it. While
+`MaxAbandonedObservations` (4) such calls run, over all the connections of the
+transport, the messages are not observed, and counted. A panic or a
+`runtime.Goexit` in either is logged and changes nothing else.
 
 The end of a connection is reported to `ConnectOpts.OnConnectionLost` first;
 the `Logger`'s entry for it is written afterwards, on a goroutine of the

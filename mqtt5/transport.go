@@ -65,13 +65,24 @@ type Transport struct {
 	// received, and the Identity ResolveIdentity gave it, in the order the
 	// messages arrived, on a goroutine of the transport: not on the one that
 	// delivers them to the handlers, which neither waits for it nor for
-	// ResolveIdentity. The messages wait for it in a queue of each
-	// connection, bounded by MaxQueuedObservations and
-	// MaxQueuedObservationBytes; one that does not fit, or whose connection
-	// ended first, is not observed, and is counted (Stats). A panic, or a
-	// runtime.Goexit, is logged and changes nothing else. Unset, the
-	// transport builds no Metadata.
+	// ResolveIdentity. The messages wait for it in one queue of the
+	// transport, across its connections, bounded by MaxQueuedObservations
+	// and MaxQueuedObservationBytes; one that does not fit, or whose
+	// connection ended first, is not observed, and is counted (Stats): the
+	// messages of a connection that ends are dropped when it ends. A call
+	// that does not return within ObservationTimeout is left running,
+	// counted (Stats.ObservationsAbandoned, ObservationsRunning), and the
+	// next message is handed to OnMessage on another goroutine, so it may
+	// run beside the call left running; while MaxAbandonedObservations of
+	// them run, the messages are not observed, and counted (since
+	// mqtt5/v0.6.0). A panic, or a runtime.Goexit, is logged and changes
+	// nothing else. Unset, the transport builds no Metadata.
 	OnMessage func(Message)
+	// ObservationTimeout bounds each call of OnMessage, with
+	// ResolveIdentity for its message (since mqtt5/v0.6.0). Zero means 5
+	// seconds; a negative value, or one above MaxObservationTimeout (1
+	// minute), makes Connect fail with sparkplugb.ErrInvalidConfig.
+	ObservationTimeout time.Duration
 	// ResolveIdentity, if set, is the application's resolution of the
 	// publisher of each message, from its Metadata (IdentityResolver). It is
 	// called at most once per message, when OnMessage is set, on OnMessage's
@@ -99,6 +110,7 @@ type Transport struct {
 	Logger sparkplugb.Logger
 
 	dropped atomic.Uint64 // Stats.ObservationsDropped
+	obs     observer      // the messages that wait for OnMessage; Stats.Observations*
 	tlsb    tlsCallbacks  // Stats.TLSCallbacks*
 	logs    logLane       // the entries for Logger; Stats.LogEntriesDropped
 }
@@ -181,6 +193,9 @@ func (t *Transport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
 	if !opts.CleanSession {
 		return fmt.Errorf("sparkplugb: connect: %w", ErrCleanSessionRequired)
 	}
+	if err := t.checkConfig(); err != nil {
+		return fmt.Errorf("sparkplugb: connect: %w", err)
+	}
 	b, err := parseBroker(opts.BrokerURL)
 	if err != nil {
 		return fmt.Errorf("sparkplugb: connect: %w", err)
@@ -207,6 +222,8 @@ func (t *Transport) Connect(ctx context.Context, opts mqtt.ConnectOpts) error {
 	c := newConn()
 	t.cur, t.onLost = c, nil
 	t.mu.Unlock()
+	// The messages of c that wait for OnMessage are dropped when c ends.
+	context.AfterFunc(c.ctx, func() { t.dropEnded(c) })
 	if prev != nil {
 		prev.end()
 	}

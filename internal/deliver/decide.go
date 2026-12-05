@@ -35,6 +35,7 @@ type Decider struct {
 	timedOut  uint64 // decisions that did not return in time
 	late      uint64 // of those, the ones that returned since (Late)
 	busy      uint64 // decisions not asked (ErrBusy)
+	onRoom    func() // called when an abandoned decision returns (OnRoom)
 }
 
 // NewDecider returns a Decider on g that lets budget decisions run
@@ -72,14 +73,19 @@ func (d *Decider) Decide(ctx context.Context, timeout time.Duration, f func(ctx 
 		defer func() {
 			d.mu.Lock()
 			exited = !returned
+			freed := gaveUp
 			if gaveUp {
 				d.abandoned--
 				if returned {
 					d.late++
 				}
 			}
+			onRoom := d.onRoom
 			close(done)
 			d.mu.Unlock()
+			if freed && onRoom != nil {
+				onRoom()
+			}
 		}()
 		r.App(func() { f(dctx) })
 		returned = true
@@ -127,5 +133,22 @@ func (d *Decider) Late() uint64 {
 func (d *Decider) Refuse() {
 	d.mu.Lock()
 	d.busy++
+	d.mu.Unlock()
+}
+
+// HasRoom reports whether the next decision is asked: fewer than budget
+// abandoned decisions run.
+func (d *Decider) HasRoom() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.abandoned < d.budget
+}
+
+// OnRoom sets f to be called each time an abandoned decision returns, on
+// its goroutine, with none of the Decider's locks held: the budget has
+// room for one more. f is library code, and must not block.
+func (d *Decider) OnRoom(f func()) {
+	d.mu.Lock()
+	d.onRoom = f
 	d.mu.Unlock()
 }

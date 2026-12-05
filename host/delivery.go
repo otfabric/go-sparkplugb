@@ -23,6 +23,7 @@ func (a *App) initDelivery() {
 		callback.Run(a.cfg.Logger, name, f)
 	})
 	a.decider = deliver.NewDecider(&a.owned, sparkplugb.MaxAbandonedDecisions)
+	a.decider.OnRoom(a.askRebirthsWithRoom)
 	a.decisionTimeout = a.cfg.DecisionTimeout
 	if a.decisionTimeout <= 0 {
 		a.decisionTimeout = sparkplugb.DefaultDecisionTimeout

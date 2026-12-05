@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/eclipse/paho.golang v0.24.0
-	github.com/otfabric/go-sparkplugb v0.13.0
+	github.com/otfabric/go-sparkplugb v0.15.0
 	go.uber.org/goleak v1.3.0
 )
 

@@ -4,6 +4,13 @@ What to check before an upgrade. [RELEASE.md](../RELEASE.md) has every change; t
 
 The module is on v0: a minor release can change behaviour, and says so under "Breaking".
 
+## To v0.16.0
+
+| Change | What to do |
+|---|---|
+| `host`, `app`: an NBIRTH of a tracked edge node refused unasked (`EventNodeDecisionFailed` with `sparkplugb.ErrDecisionBusy`: no room for its decision) is discarded, and the edge node kept with its session; a rebirth is requested from it once there is room (`EventRebirthRequested`, `sparkplugb.RebirthDecisionBusy`). Before, the runtime forgot the edge node | Do not expect `GetNode` to return nil after such an event. A refusal of `AuthorizeNode` still forgets the edge node |
+| mqtt5/v0.6.0: each `OnMessage` call (with `ResolveIdentity`) is waited for up to `ObservationTimeout` (5 s; at most `mqtt5.MaxObservationTimeout`, 1 minute, which `Connect` enforces with `sparkplugb.ErrInvalidConfig`); one that has not returned is left running and counted (`Stats().ObservationsAbandoned`, `ObservationsRunning`), and the next call runs beside it. While `mqtt5.MaxAbandonedObservations` (4) of them run, messages are not observed (`ObservationsDropped`). The messages waiting for `OnMessage` are in one queue of the transport, and those of a connection that ends are dropped when it ends | Return from `OnMessage` within `ObservationTimeout`, or raise it up to `MaxObservationTimeout`; make `OnMessage` safe for concurrent use |
+
 ## To v0.15.0
 
 | Change | What to do |

@@ -106,7 +106,7 @@ func (a *Application) queue(gen uint64, t topic.Topic, data []byte, resolve mqtt
 	a.laneMu.Lock()
 	l := a.lanes[key]
 	if l == nil {
-		needs, tracked := a.needsDecision(t)
+		needs, _ := a.needsDecision(t)
 		if !needs {
 			a.laneMu.Unlock()
 			return false
@@ -121,7 +121,7 @@ func (a *Application) queue(gen uint64, t topic.Topic, data []byte, resolve mqtt
 				a.decider.Refuse()
 				return false
 			}
-			a.busy(t, tracked)
+			a.busy(t)
 			return true
 		}
 		if a.lanes == nil {
@@ -132,7 +132,7 @@ func (a *Application) queue(gen uint64, t topic.Topic, data []byte, resolve mqtt
 		a.owned.Go(func(*routine.Run) { a.runLane(key, l) })
 	} else if len(l.msgs) >= sparkplugb.MaxQueuedForDecision || a.laneBytes+len(data) > sparkplugb.MaxQueuedForDecisionBytes {
 		a.laneMu.Unlock()
-		a.busy(t, false)
+		a.busy(t)
 		return true
 	}
 	l.msgs = append(l.msgs, laneMsg{gen: gen, t: t, data: data, resolve: resolve})
@@ -142,9 +142,12 @@ func (a *Application) queue(gen uint64, t topic.Topic, data []byte, resolve mqtt
 }
 
 // busy refuses the message t unasked: there is no room for it to wait for
-// a decision. A refused NBIRTH of a tracked edge node makes the application
-// forget it, as any refused NBIRTH does.
-func (a *Application) busy(t topic.Topic, tracked bool) {
+// a decision. The NBIRTH of a tracked edge node is discarded, and the edge
+// node kept, and asked for a rebirth once there is room (refused).
+func (a *Application) busy(t topic.Topic) {
+	a.mu.RLock()
+	tracked := a.nodes[nodeKey(t.GroupID, t.EdgeNodeID)] != nil
+	a.mu.RUnlock()
 	a.decider.Refuse()
 	e := sparkplugb.NodeEvent{
 		Kind: sparkplugb.EventNodeDecisionFailed, GroupID: t.GroupID, EdgeNodeID: t.EdgeNodeID,
@@ -174,7 +177,43 @@ func (a *Application) runLane(key string, l *lane) {
 		a.laneBytes -= len(m.data)
 		a.laneMu.Unlock()
 		a.decideAndApply(m)
+		a.askRebirthsWithRoom()
 		a.kickEvents()
+	}
+}
+
+// askRebirthsWithRoom requests a rebirth from each tracked edge node whose
+// NBIRTH found no room for its decision (refused), once there is room for
+// the next one: the decisions' budget is not spent, and its lane has room,
+// or a lane is free. It is called when a decision abandoned returns, when a
+// lane has taken a message off, and when a rebirth request is on its way no
+// longer (since v0.16.0).
+func (a *Application) askRebirthsWithRoom() {
+	a.mu.RLock()
+	n := len(a.rebirthOnRoom)
+	a.mu.RUnlock()
+	if n == 0 || !a.decider.HasRoom() {
+		return
+	}
+	a.laneMu.Lock()
+	defer a.laneMu.Unlock()
+	a.mu.Lock()
+	defer a.unlock()
+	bytesFree := a.laneBytes < sparkplugb.MaxQueuedForDecisionBytes
+	for key, t := range a.rebirthOnRoom {
+		if a.nodes[key] == nil {
+			delete(a.rebirthOnRoom, key)
+			continue
+		}
+		if l := a.lanes[key]; !bytesFree || l == nil && len(a.lanes) >= sparkplugb.MaxDecisionLanes ||
+			l != nil && len(l.msgs) >= sparkplugb.MaxQueuedForDecision {
+			continue
+		}
+		if a.closed || a.rebirthsInFlight >= maxRebirthRequests {
+			return // the next request on its way no longer asks again
+		}
+		delete(a.rebirthOnRoom, key)
+		a.askRebirth(t, sparkplugb.RebirthDecisionBusy, "its NBIRTH found no room for a decision")
 	}
 }
 

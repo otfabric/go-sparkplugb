@@ -43,6 +43,7 @@ type Application struct {
 
 	// nodeKey -> last rebirth request the application made itself
 	// nodeKey -> a request was throttled while one was pending
+	// nodeKey -> its NBIRTH found no room for a decision (askRebirthsWithRoom)
 	// nodeKey -> last NDEATH
 	// nodeKey -> messages ahead of their sequence
 	// nodeKey -> current session

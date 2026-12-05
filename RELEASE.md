@@ -1,5 +1,37 @@
 # go-sparkplugb Releases
 
+## v0.16.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.15.0
+
+A host application or an application keeps an edge node it tracks when that node's NBIRTH finds no room for its decision: the NBIRTH is discarded, the edge node and its session are kept, and a rebirth is requested from it once there is room. Before, such an NBIRTH, refused by the runtime's capacity rather than by the application, made the runtime forget the edge node. An NBIRTH that `AuthorizeNode` refuses still makes it forget the edge node, as documented ([SECURITY.md](SECURITY.md)). A minor release: what `host` and `app` keep after an `ErrDecisionBusy` refusal changes ([docs/upgrading.md](docs/upgrading.md)). Use mqtt5/v0.6.0 or later with the MQTT 5 transport: its observation of messages (`OnMessage`) is bounded across connections.
+
+Consumers: sparkplugbctl and sparkplugb-interop (`own/go-sparkplugb`) set neither `AuthorizeNode` nor `SessionChecksFor`, so their messages need no decision and the change makes no difference to them; each takes the release in a pull request of its own. This repository's `interop` module uses the working tree.
+
+### Breaking
+
+- **`host`, `app`: an NBIRTH of a tracked edge node refused unasked (`sparkplugb.ErrDecisionBusy`) keeps the edge node.** The refusal comes from the runtime's capacity: `sparkplugb.MaxAbandonedDecisions` decisions running past their deadline, `MaxDecisionLanes` lanes busy, or the edge node's own lane full. The NBIRTH is discarded, as any message not admitted; the edge node, its session, held messages and timers stay; `OnNodeEvent` reports `EventNodeDecisionFailed` with `ErrDecisionBusy` as before; and once there is room for the next decision (an abandoned decision returns, a lane takes a message off, or a rebirth request on its way ends) the runtime requests a rebirth from the edge node, reported as `EventRebirthRequested` with `RebirthDecisionBusy`, at most one per edge node per rebirth interval as for any request. Before, the runtime forgot the edge node, without `OnNodeDeath`, and requested no rebirth. Who notices: an application with `AuthorizeNode` or `SessionChecksFor` that expected `GetNode` to return nil after such an event, or that requested the rebirth itself. Migration: treat `EventNodeDecisionFailed` with `ErrDecisionBusy` for a tracked edge node's NBIRTH as a discarded message; `GetNode` returns the session the runtime holds until the next NBIRTH is admitted; drop an own rebirth request for it, or keep it (requests are throttled per edge node). An NBIRTH that `AuthorizeNode` refuses, or that fails or ends past its deadline, still makes the runtime forget the edge node.
+
+### Added
+
+- `sparkplugb.RebirthDecisionBusy` (`"decision_busy"`).
+
+### Documentation
+
+- docs/upgrading.md: "To v0.16.0".
+- API.md ("Callbacks": the lanes and the budget), SECURITY.md (decision points), LIMITATIONS.md, ERRORS.md (`ErrDecisionBusy`), OBSERVABILITY.md; for mqtt5/v0.6.0: SECURITY.md (resource limits), ERRORS.md (`ErrInvalidConfig`), OBSERVABILITY.md, LIMITATIONS.md.
+- TESTING.md: the C5 and C6 rows, and `internal/deliver`'s `TestDecideRoom`.
+
+### Tests
+
+- C5: `TestTrackedNodeKeptWhileDecisionsAreBusy` (host, app): with the budget of abandoned decisions spent, a tracked edge node's NBIRTH is discarded, the node and its session kept, its NDATA applied, and one rebirth requested once the decisions return; it fails on v0.15.0 (the node is forgotten).
+- C5: `TestTrackedNodeKeptWhileTheLanesAreFull` (host, app): the same with `MaxDecisionLanes` lanes busy; it fails on v0.15.0 (the node is forgotten).
+- C5: `TestTrackedNodeKeptWhileItsLaneIsFull` (host, app): the same with the edge node's own lane full; it fails on v0.15.0 (no rebirth is requested).
+- `TestRebirthsWithRoom` (host, app): a request waits while there is no room or `maxRebirthRequests` are on their way, and is forgotten with its edge node; `TestRefusedBirthStillForgets` (host, app): a refusal of `AuthorizeNode` still forgets the edge node, with no rebirth request; `TestDecideRoom` (`internal/deliver`).
+
+---
+
 ## v0.15.0
 
 **Date:** 2026-12-05
