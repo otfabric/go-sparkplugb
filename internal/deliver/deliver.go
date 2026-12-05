@@ -323,6 +323,20 @@ func (w *Worker) Running() bool {
 	return w.started
 }
 
+// Besides returns n(), a number of goroutines of the worker's group, less
+// the worker's own when it runs, read together: n is called with the
+// worker's lock held, which its goroutine's start and end take. For the
+// tests of a runtime, which count the goroutines at work besides the worker.
+func (w *Worker) Besides(n func() int) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	l := n()
+	if w.started {
+		l--
+	}
+	return l
+}
+
 // WaitIdle returns once nothing is queued or being delivered: at once when
 // that is so now. For the tests of a runtime, which look at what its
 // callbacks did once they were called.

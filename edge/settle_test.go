@@ -55,11 +55,9 @@ func (n *Node) settle() {
 // worker's, which a connected node keeps waiting.
 func (n *Node) ownWork() int {
 	n.settle()
-	l := n.owned.Len()
-	if n.worker.Running() {
-		l--
-	}
-	return l
+	// Read together: the worker can start between a count of the group and
+	// a look at the worker, which would leave a goroutine uncounted.
+	return n.worker.Besides(n.owned.Len)
 }
 
 func (m *mockTransport) AddSettle(f func()) {
