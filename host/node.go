@@ -6,29 +6,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
 	"github.com/otfabric/go-sparkplugb/internal/deliver"
 	"github.com/otfabric/go-sparkplugb/internal/ident"
-	"github.com/otfabric/go-sparkplugb/internal/routine"
 	"github.com/otfabric/go-sparkplugb/mqtt"
 	"github.com/otfabric/go-sparkplugb/payload"
 	"github.com/otfabric/go-sparkplugb/topic"
 )
 
 // makeHandler returns the handler of the subscriptions of connection gen.
-// When the transport's resolver (mqtt.ResolveFunc), the one code not the
-// runtime's that the handler calls (the callbacks are the delivery
-// worker's), ends the transport's goroutine with runtime.Goexit, the
-// transport's delivery ends with it, as far as the runtime can tell (Paho
-// delivers the messages of a connection on one goroutine), and the runtime
-// would stay connected without receiving: it ends that connection instead,
-// and the application sees it Disconnected. A message that arrives once its
-// connection has ended, by Disconnect, Close or its loss, or once a later
-// connection replaced it, is dropped and counted (lateDropped): the
-// transport may still deliver a few that it queued behind a slow callback.
+// It runs none of the application's code: the decisions, with the
+// resolution of the publisher, are the lanes' (admission.go), the callbacks
+// the delivery worker's. A message that arrives once its connection has
+// ended, by Disconnect, Close or its loss, or once a later connection
+// replaced it, is dropped and counted (lateDropped): the transport may
+// still deliver a few that it queued.
 func (a *App) makeHandler(gen uint64) mqtt.IdentityHandler {
 	return func(topicStr string, data []byte, resolve mqtt.ResolveFunc) {
 		a.mu.RLock()
@@ -42,28 +36,9 @@ func (a *App) makeHandler(gen uint64) mqtt.IdentityHandler {
 			a.lateDropped.Add(1)
 			return
 		}
-		callback.Exits(func() {
-			a.receive(gen, topicStr, data, resolve)
-			a.kickEvents()
-		}, func() { a.callbackExited(gen) })
+		a.receive(gen, topicStr, data, resolve)
+		a.kickEvents()
 	}
-}
-
-// callbackExited ends connection gen, once a callback called runtime.Goexit
-// on the transport's goroutine.
-func (a *App) callbackExited(gen uint64) {
-	a.cfg.Logger.Errorf("callback did not return normally: it called runtime.Goexit on the transport's goroutine: ending connection %d", gen)
-	a.mu.Lock()
-	defer a.unlock()
-	if a.closed || a.gen != gen || a.state == Disconnected || a.state == Closed {
-		return
-	}
-	a.owned.Go(func(r *routine.Run) {
-		ctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
-		defer cancel()
-		_ = a.disconnect(ctx, gen)
-		a.eventsDrain.Kick()
-	})
 }
 
 // MaxQueuedNodeEvents is the most facts that wait for Config.OnNodeEvent:

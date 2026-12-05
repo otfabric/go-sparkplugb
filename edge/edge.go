@@ -139,11 +139,14 @@ type Config struct {
 	// acts on it: a refused command neither rebirths the node nor reaches
 	// OnNodeCmd or OnDeviceCmd. See CommandAuthorizer.
 	AuthorizeCommand CommandAuthorizer
-	// DecisionTimeout bounds the wait of the transport's goroutine for
-	// AuthorizeCommand. Zero is sparkplugb.DefaultDecisionTimeout. A command
-	// whose decision does not return in time is not acted on
-	// (CommandDecisionEnded); see sparkplugb.MaxAbandonedDecisions (since
-	// v0.11.0).
+	// DecisionTimeout bounds a decision: the publisher's resolution and
+	// AuthorizeCommand together, on the command lane, which the transport's
+	// goroutine does not wait for (since v0.13.0). Zero is
+	// sparkplugb.DefaultDecisionTimeout. A command whose decision does not
+	// return in time is not acted on (CommandDecisionEnded); see
+	// sparkplugb.MaxAbandonedDecisions (since v0.11.0). Without
+	// AuthorizeCommand it bounds the resolution of the publisher for the
+	// reports.
 	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
@@ -278,6 +281,16 @@ type Node struct {
 	rebirthMu      sync.Mutex
 	rebirthPending bool
 
+	// The command lane (lane.go), with Config.AuthorizeCommand: the
+	// commands that wait for their decision, in order, and the bytes of
+	// their payloads. laneRunning while its goroutine runs. laneMu is taken
+	// after none of the node's locks.
+	laneMu      sync.Mutex
+	lane        []laneCmd
+	laneBytes   int
+	laneRunning bool
+	laneIdle    sync.Cond // laneRunning became false: waitLane
+
 	// storing is the call of the BdSeqStore under way, nil when none: one
 	// at a time per node, also once a Connect abandoned it (bdseq.go).
 	// storeAbandoned counts the calls a Connect stopped waiting for.
@@ -287,8 +300,9 @@ type Node struct {
 	// The delivery worker (policy 1.8, internal/deliver): the handlers of
 	// the commands, the reports, the transitions the transport's goroutine
 	// and the node's own goroutines make, Metrics, and the Logger's entries
-	// (logq, nil without a Logger), run on it. AuthorizeCommand runs on
-	// decider, within decisionTimeout.
+	// (logq, nil without a Logger), run on it. AuthorizeCommand and the
+	// publisher's resolution run on decider, within decisionTimeout, asked
+	// by the command lane (lane.go) or the delivery worker.
 	worker          *deliver.Worker
 	stateDrain      *deliver.Drain
 	logq            *deliver.Logger
@@ -588,8 +602,8 @@ func (n *Node) abortConnect(ctx context.Context, gen uint64, err error) error {
 // published: endConnection asks for it when the transport can
 // (mqtt.WillDisconnecter), and disconnects as before when it cannot, which
 // over MQTT 3.1.1 discards the will. Every DISCONNECT of the node goes
-// through it: Disconnect, Close, a walk, the end of a connection after a
-// runtime.Goexit, and a Connect that fails after the transport connected.
+// through it: Disconnect, Close, a walk, and a Connect that fails after the
+// transport connected.
 // The requirement has no exception for a connection without an NBIRTH, so
 // the DISCONNECT carries 0x04 before the birth too, with no NDEATH of the
 // node before it: the broker publishes the will, whose bdSeq no NBIRTH used
@@ -1108,8 +1122,7 @@ func (n *Node) noBirth() error {
 
 // State returns the state of the node. Disconnected means that the session
 // has ended, or none was started: no publish is accepted. After Disconnect,
-// Close, a walk to another server or a callback that called runtime.Goexit,
-// the node is Disconnected from the moment the session ends, while it still
+// Close or a walk to another server, the node is Disconnected from the moment the session ends, while it still
 // publishes the NDEATH and disconnects the transport; WaitDisconnected
 // returns once that is done. Connect waits for it on its own.
 func (n *Node) State() State {
@@ -1348,7 +1361,7 @@ func (n *Node) makeHandler(connGen uint64) mqtt.IdentityHandler {
 			return
 		}
 		n.mu.Unlock()
-		n.guard(connGen, func() { n.handleMessage(connGen, topicStr, data, resolve) })
+		n.handleMessage(connGen, topicStr, data, resolve)
 	}
 }
 
@@ -1360,7 +1373,7 @@ func (n *Node) makeStateHandler(connGen uint64) mqtt.IdentityHandler {
 			return
 		}
 		n.mu.Unlock()
-		n.guard(connGen, func() { n.handleState(connGen, data, resolve) })
+		n.handleState(connGen, data, resolve)
 	}
 }
 

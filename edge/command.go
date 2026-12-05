@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/callback"
@@ -44,11 +43,16 @@ import (
 // It grants one command: what the handler does with it, and the rebirth.
 //
 // It is called on a goroutine of its own, with none of the node's locks
-// held, and the transport's goroutine, every message of the connection,
-// waits for it up to Config.DecisionTimeout: it should return quickly, and
-// may call the node. ctx ends when Close is called, the connection ends
-// (Disconnect, a lost connection, a walk to another server) or the
-// DecisionTimeout has passed. A decision that has not returned by then has
+// held, after the publisher's resolution (mqtt.ResolveFunc), within one
+// Config.DecisionTimeout for both. The transport's goroutine does not wait
+// for it (since v0.13.0): the command waits in the node's command lane,
+// with the commands that arrive after it, at most
+// sparkplugb.MaxQueuedForDecision of them and
+// sparkplugb.MaxQueuedForDecisionBytes of payload; one that finds no room
+// is refused unasked (CommandDecisionFailed, sparkplugb.ErrDecisionBusy).
+// It should return quickly, and may call the node. ctx ends when Close is
+// called, the connection ends (Disconnect, a lost connection, a walk to
+// another server) or the DecisionTimeout has passed. A decision that has not returned by then has
 // refused (CommandDecisionEnded, sparkplugb.ErrDecisionEnded), and goes on
 // unwaited for; while sparkplugb.MaxAbandonedDecisions of them run, the next
 // is not asked and refuses (CommandDecisionFailed,
@@ -84,7 +88,7 @@ type Command struct {
 	Metrics []CommandMetric
 	// Publisher is the resolved identity of the publisher of the command,
 	// next to the claimed DeviceID of its topic: resolved once the payload
-	// decoded, before the decision. It is sparkplugb.IdentityUnresolved
+	// decoded, within the decision. It is sparkplugb.IdentityUnresolved
 	// with a transport that cannot tell (mqtt.IdentitySubscriber), and never
 	// stands for an authenticated publisher then.
 	Publisher sparkplugb.PublisherIdentity
@@ -180,10 +184,14 @@ type CommandReport struct {
 	Outcome        CommandOutcome
 	Err            error
 	// Publisher is the identity the node resolved for the publisher of the
-	// command, as Command.Publisher has it, also without a decision; it is
-	// unresolved for a command that did not decode or arrived after its
-	// session ended (CommandMalformed, CommandIgnored), which the node does
-	// not resolve.
+	// command, as Command.Publisher has it. Without a decision it is
+	// resolved for the report, on the delivery worker, within the
+	// DecisionTimeout and the budget of abandoned decisions:
+	// sparkplugb.IdentityFailed when it was not resolved in time. It is
+	// unresolved for a command that did not decode, arrived after its
+	// session ended or was refused before its decision (CommandMalformed,
+	// CommandIgnored, sparkplugb.ErrDecisionBusy), which the node does not
+	// resolve.
 	Publisher sparkplugb.PublisherIdentity
 }
 
@@ -226,19 +234,39 @@ type HostStateReport struct {
 	Outcome    HostStateOutcome
 	Err        error
 	// Publisher is the resolved identity of the publisher of the STATE,
-	// resolved once its payload decoded, before the node acted on it;
-	// unresolved for a malformed STATE, or with a transport that cannot tell
+	// resolved for the report, on the delivery worker, as
+	// CommandReport.Publisher is without a decision (since v0.13.0 the node
+	// acts on the STATE first); unresolved for a malformed STATE, or with a transport that cannot tell
 	// (mqtt.IdentitySubscriber). The node acts on a STATE whatever its
 	// publisher: Sparkplug gives it no choice.
 	Publisher sparkplugb.PublisherIdentity
 }
 
 // handleCommand handles an NCMD or DCMD that arrived on connection connGen,
-// and reports it to Config.OnCommand.
+// and reports it to Config.OnCommand. On the transport's goroutine, which
+// calls none of the application's code for it: with Config.AuthorizeCommand
+// the command goes to the command lane (lane.go), where it is decided;
+// without, the handler resolves the publisher for the report first, on the
+// delivery worker.
 func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve mqtt.ResolveFunc) {
 	n.mu.Lock()
 	n.commands++
 	rep := CommandReport{ID: n.commands, Connection: connGen, Type: t.Type, DeviceID: t.DeviceID}
+	n.mu.Unlock()
+	if n.cfg.AuthorizeCommand != nil {
+		n.queueCommand(laneCmd{t: t, data: data, resolve: resolve, rep: rep})
+		return
+	}
+	n.processCommand(t, data, resolve, rep)
+}
+
+// processCommand receives, validates (the payload decoded), decides, with
+// the resolution of its publisher, and dispatches the command rep of
+// connection rep.Connection. On the transport's goroutine without a
+// decision, on the command lane with one.
+func (n *Node) processCommand(t topic.Topic, data []byte, resolve mqtt.ResolveFunc, rep CommandReport) {
+	connGen := rep.Connection
+	n.mu.Lock()
 	// The session of this connection ended, or a later connection has the
 	// node: a command delivered late on an earlier one is not its.
 	ended := n.state == Disconnected || n.state == Closed || n.gen != connGen
@@ -263,15 +291,6 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 		return
 	}
 
-	returned := false
-	defer func() {
-		if !returned { // the resolver ended this goroutine (runtime.Goexit)
-			rep.Outcome = CommandDecisionFailed
-			rep.Err = fmt.Errorf("sparkplugb: mqtt.ResolveFunc: %w", sparkplugb.ErrCallbackExited)
-			n.reportCommand(rep)
-		}
-	}()
-
 	metrics := p.Metrics
 	if t.Type == topic.NCMD {
 		metrics = make([]*pb.Payload_Metric, 0, len(p.Metrics))
@@ -286,40 +305,90 @@ func (n *Node) handleCommand(connGen uint64, t topic.Topic, data []byte, resolve
 		n.mu.Unlock()
 	}
 
-	// Receive, validate (the payload decoded), resolve, authorize, dispatch.
-	rep.Publisher = ident.Resolve(n.cfg.Logger, resolve)
-	returned = true
-	if n.cfg.AuthorizeCommand != nil && !n.authorize(connGen, t, p, &rep) {
+	decided := n.cfg.AuthorizeCommand != nil
+	if decided && !n.authorize(connGen, t, p, resolve, &rep) {
 		n.reportCommand(rep)
 		return
 	}
-
 	if rep.Rebirth {
 		n.cfg.Logger.Infof("rebirth requested")
 		rep.RebirthStarted = n.startRebirth(connGen)
 	}
-	handler := n.cfg.OnNodeCmd
-	if t.Type == topic.DCMD {
-		handler = n.cfg.OnDeviceCmd
-	}
+	name, handler := n.handlerOf(t)
 	if handler == nil || rep.Rebirth && len(metrics) == 0 {
 		rep.Outcome = CommandNoHandler
-		n.reportCommand(rep)
+		if decided || resolve == nil {
+			n.reportCommand(rep)
+		} else if n.cfg.OnCommand != nil {
+			queued := rep // a copy the closure holds: rep itself stays on the stack
+			n.report("Config.OnCommand", func() {
+				queued.Publisher = n.resolvePublisher(resolve)
+				n.callReport(queued)
+			}, false)
+		}
 		return
 	}
 	// The handler and the report run on the delivery worker, in the order
-	// the commands arrived; the transport's goroutine goes on.
-	name := "Config.OnNodeCmd"
-	if t.Type == topic.DCMD {
-		name = "Config.OnDeviceCmd"
-	}
-	queued := rep // a copy the closure holds: rep itself stays on the stack
-	if n.worker.PushSized(name, len(data), func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
-		return
+	// the commands arrived; the transport's goroutine goes on. Without a
+	// decision, the publisher is resolved there, for the report.
+	if !decided && n.cfg.OnCommand != nil && resolve != nil {
+		queued := rep
+		if n.worker.PushSized(name, len(data), func() {
+			queued.Publisher = n.resolvePublisher(resolve)
+			n.runHandler(name, handler, t.DeviceID, metrics, queued)
+		}) {
+			return
+		}
+	} else {
+		queued := rep
+		if n.worker.PushSized(name, len(data), func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
+			return
+		}
 	}
 	rep.Outcome = CommandDropped
 	n.cfg.Logger.Warnf("%s %d dropped: the delivery worker is full", t.Type, rep.ID)
 	n.reportDropped(rep)
+}
+
+// handlerOf returns the handler of commands of t's type and its name.
+func (n *Node) handlerOf(t topic.Topic) (string, CommandHandler) {
+	if t.Type == topic.DCMD {
+		return "Config.OnDeviceCmd", n.cfg.OnDeviceCmd
+	}
+	return "Config.OnNodeCmd", n.cfg.OnNodeCmd
+}
+
+// resolvePublisher returns the identity that resolve gives, asked as a
+// decision is, within Config.DecisionTimeout and the budget of abandoned
+// decisions, with the context of the current connection: one that did not
+// return in time, or was not asked, gives sparkplugb.IdentityFailed. On the
+// delivery worker, never on the transport's goroutine.
+func (n *Node) resolvePublisher(resolve mqtt.ResolveFunc) sparkplugb.PublisherIdentity {
+	if resolve == nil {
+		return sparkplugb.PublisherIdentity{}
+	}
+	n.mu.Lock()
+	ctx := n.connCtx
+	n.mu.Unlock()
+	var id sparkplugb.PublisherIdentity
+	derr := n.decider.Decide(ctx, n.decisionTimeout, func(context.Context) { id = ident.Resolve(n.cfg.Logger, resolve) })
+	if derr != nil { // id is not read: an abandoned resolver may still set it
+		return sparkplugb.PublisherIdentity{Result: sparkplugb.IdentityFailed, Err: decisionErr("mqtt.ResolveFunc", derr)}
+	}
+	return id
+}
+
+// decisionErr returns the error of a decision of the callback name that
+// Decide ended with derr.
+func decisionErr(name string, derr error) error {
+	switch {
+	case errors.Is(derr, deliver.ErrBusy):
+		return sparkplugb.ErrDecisionBusy
+	case errors.Is(derr, deliver.ErrExited):
+		return fmt.Errorf("sparkplugb: %s: %w", name, sparkplugb.ErrCallbackExited)
+	default:
+		return fmt.Errorf("%w: %w", sparkplugb.ErrDecisionEnded, derr)
+	}
 }
 
 // runHandler calls handler, the command handler name, with deviceID and
@@ -343,27 +412,39 @@ func (n *Node) runHandler(name string, handler CommandHandler, deviceID string, 
 	n.callReport(rep)
 }
 
-// authorize asks Config.AuthorizeCommand about the command p, and reports
-// whether it was allowed in time; when not, it sets the outcome in rep.
-func (n *Node) authorize(connGen uint64, t topic.Topic, p *pb.Payload, rep *CommandReport) bool {
-	cmd := n.describe(connGen, t, p, rep)
+// authorize resolves the publisher of cmd and asks Config.AuthorizeCommand
+// about it, both within one decision (DecisionTimeout, and the budget of
+// abandoned decisions), and reports whether it was allowed in time; when
+// not, it sets the outcome in rep. On the command lane.
+func (n *Node) authorize(connGen uint64, t topic.Topic, p *pb.Payload, resolve mqtt.ResolveFunc, rep *CommandReport) bool {
 	n.mu.Lock()
 	ctx := n.connCtx // set by Connect before it subscribes
 	n.mu.Unlock()
 	var err error
 	var fail *callback.Failure
-	// On a goroutine of its own, within the DecisionTimeout: the transport's
-	// goroutine waits for it that long at most (policy 1.8).
+	var publisher sparkplugb.PublisherIdentity
+	asked := *rep      // what the decision reads: rep is the caller's again once it was abandoned
+	resolving := false // under the decision's goroutine; read only after it returned
 	derr := n.decider.Decide(ctx, n.decisionTimeout, func(dctx context.Context) {
-		fail = callback.Try("Config.AuthorizeCommand", func() { err = n.cfg.AuthorizeCommand(dctx, cmd) })
+		resolving = true
+		publisher = ident.Resolve(n.cfg.Logger, resolve)
+		resolving = false
+		if dctx.Err() != nil { // the resolver took the decision's time
+			return
+		}
+		c := n.describe(connGen, t, p, &asked, publisher)
+		fail = callback.Try("Config.AuthorizeCommand", func() { err = n.cfg.AuthorizeCommand(dctx, c) })
 	})
+	if derr == nil {
+		rep.Publisher = publisher
+	}
 	switch {
-	case errors.Is(derr, deliver.ErrBusy):
-		rep.Outcome, rep.Err = CommandDecisionFailed, sparkplugb.ErrDecisionBusy
-	case errors.Is(derr, deliver.ErrExited):
-		rep.Outcome, rep.Err = CommandDecisionFailed, fmt.Errorf("sparkplugb: Config.AuthorizeCommand: %w", sparkplugb.ErrCallbackExited)
+	case errors.Is(derr, deliver.ErrExited) && resolving:
+		rep.Outcome, rep.Err = CommandDecisionFailed, decisionErr("mqtt.ResolveFunc", derr)
+	case errors.Is(derr, deliver.ErrBusy), errors.Is(derr, deliver.ErrExited):
+		rep.Outcome, rep.Err = CommandDecisionFailed, decisionErr("Config.AuthorizeCommand", derr)
 	case derr != nil:
-		rep.Outcome, rep.Err = CommandDecisionEnded, fmt.Errorf("%w: %w", sparkplugb.ErrDecisionEnded, derr)
+		rep.Outcome, rep.Err = CommandDecisionEnded, decisionErr("", derr)
 	case fail != nil:
 		callback.Report(n.cfg.Logger, fail)
 		rep.Outcome, rep.Err = CommandDecisionFailed, fail
@@ -385,7 +466,7 @@ func (n *Node) authorize(connGen uint64, t topic.Topic, p *pb.Payload, rep *Comm
 // describe returns the Command of p for Config.AuthorizeCommand: copies of
 // its metrics, with the names their aliases have in the births of this
 // connection.
-func (n *Node) describe(connGen uint64, t topic.Topic, p *pb.Payload, rep *CommandReport) Command {
+func (n *Node) describe(connGen uint64, t topic.Topic, p *pb.Payload, rep *CommandReport, publisher sparkplugb.PublisherIdentity) Command {
 	cmd := Command{
 		ID:         rep.ID,
 		Connection: connGen,
@@ -393,7 +474,7 @@ func (n *Node) describe(connGen uint64, t topic.Topic, p *pb.Payload, rep *Comma
 		DeviceID:   t.DeviceID,
 		Rebirth:    rep.Rebirth,
 		Metrics:    make([]CommandMetric, 0, len(p.Metrics)),
-		Publisher:  rep.Publisher,
+		Publisher:  publisher,
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -481,7 +562,6 @@ func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc
 		return
 	}
 	rep.Online, rep.Timestamp = sp.Online, sp.Timestamp
-	rep.Publisher = ident.Resolve(n.cfg.Logger, resolve)
 
 	n.mu.Lock()
 	switch {
@@ -516,7 +596,13 @@ func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc
 	n.mu.Unlock()
 	// The transport's goroutine: OnState is the delivery worker's.
 	n.stateDrain.Kick()
-	n.reportHostState(rep)
+	if n.cfg.OnHostState != nil {
+		// The publisher is resolved for the report, on the delivery worker.
+		n.report("Config.OnHostState", func() {
+			rep.Publisher = n.resolvePublisher(resolve)
+			n.cfg.OnHostState(rep)
+		}, false)
+	}
 }
 
 // reportHostState has the delivery worker call Config.OnHostState with rep,
@@ -525,33 +611,4 @@ func (n *Node) reportHostState(rep HostStateReport) {
 	if n.cfg.OnHostState != nil {
 		n.report("Config.OnHostState", func() { n.cfg.OnHostState(rep) }, false)
 	}
-}
-
-// guard runs f, the handling of a message of connection connGen on the
-// transport's goroutine. When the transport's resolver (mqtt.ResolveFunc),
-// the one code not the node's that f calls, ends that goroutine with
-// runtime.Goexit, the transport's delivery ends with it, as far as the
-// node can tell (Paho delivers the messages of a connection on one
-// goroutine), and the node would stay online without receiving its
-// commands: it ends that connection instead, with its NDEATH, and the
-// application sees the node Disconnected.
-func (n *Node) guard(connGen uint64, f func()) {
-	callback.Exits(f, func() { n.callbackExited(connGen) })
-}
-
-// callbackExited ends connection connGen, once a callback called
-// runtime.Goexit on the transport's goroutine.
-func (n *Node) callbackExited(connGen uint64) {
-	n.cfg.Logger.Errorf("callback did not return normally: it called runtime.Goexit on the transport's goroutine: ending connection %d", connGen)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.closed || n.gen != connGen || n.state == Disconnected || n.state == Closed {
-		return
-	}
-	n.owned.Go(func(r *routine.Run) {
-		// Not ended by Close, which waits for it, as the walk's NDEATH.
-		ctx, cancel := context.WithTimeout(r.Context(context.Background()), 10*time.Second)
-		defer cancel()
-		_, _ = n.disconnect(ctx, connGen)
-	})
 }

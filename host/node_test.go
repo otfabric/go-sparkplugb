@@ -491,15 +491,14 @@ func stateDeaths(tr *mockTransport) int {
 	return n
 }
 
-// TestCallbackExitedOnStaleConnection: the end of a connection after a
-// Goexit is not the end of a later one.
-func TestCallbackExitedOnStaleConnection(t *testing.T) {
+// TestDisconnectOfStaleConnection: the end of an earlier connection is not
+// the end of a later one.
+func TestDisconnectOfStaleConnection(t *testing.T) {
 	r := newNodeRig(t, nil, nil)
 	_ = r.a.Disconnect(context.Background())
 	if err := r.a.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	r.a.callbackExited(1)
 	_ = r.a.disconnect(context.Background(), 1)
 	if r.a.State() != Connected {
 		t.Errorf("state %s, want the second connection up", r.a.State())

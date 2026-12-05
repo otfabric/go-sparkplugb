@@ -22,7 +22,7 @@ const DefaultDecisionTimeout = 2 * time.Second
 // MaxAbandonedDecisions is how many decisions that did not return within
 // the DecisionTimeout a runtime lets run at once, over all its connections.
 // While that many run, the next decision is not asked: it refuses at once
-// with ErrDecisionBusy, so the transport's goroutine is never held by them.
+// with ErrDecisionBusy, so the lanes that ask them are never held by them.
 const MaxAbandonedDecisions = 4
 
 // MaxDecisionLanes is how many edge nodes may have messages waiting for a

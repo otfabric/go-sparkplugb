@@ -173,8 +173,7 @@ func TestGenerationReconnectFromOnState(t *testing.T) {
 }
 
 // The callbacks of connection 1 that run after connection 2 started change
-// nothing of it: a late OnConnectionLost, a late message, the cleanup after
-// a Goexit.
+// nothing of it: a late OnConnectionLost, a late message.
 func TestGenerationStaleCallbacks(t *testing.T) {
 	birth, err := payload.Encode(payload.NewPayload(0, payload.BdSeqMetric(1)))
 	if err != nil {
@@ -194,7 +193,6 @@ func TestGenerationStaleCallbacks(t *testing.T) {
 				t.Error("an NBIRTH delivered on connection 1 was applied")
 			}
 		}},
-		{"Goexit cleanup", func(_ *testing.T, _ *fake.Transport, a *Application) { a.callbackExited(1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -210,6 +210,7 @@ func TestLogEntriesDropped(t *testing.T) {
 		for range sparkplugb.MaxQueuedLogEntries + 1 {
 			r.send("", command(t, boolMetric("x", true)))
 		}
+		synctest.Wait() // the command lane refused them
 		if got := r.n.DeliveryStats().LogEntriesDropped; got == 0 {
 			t.Error("LogEntriesDropped 0 once more entries were made than the queue holds")
 		}

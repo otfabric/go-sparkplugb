@@ -134,8 +134,10 @@ type Config struct {
 	// handler or requests a rebirth from it. See sparkplugb.NodeAuthorizer
 	// and sparkplugb.NodeRequest.
 	AuthorizeNode sparkplugb.NodeAuthorizer
-	// DecisionTimeout bounds the wait of the transport's goroutine for a
-	// decision of the application: AuthorizeNode and SessionChecksFor.
+	// DecisionTimeout bounds a decision of the application: AuthorizeNode,
+	// with the publisher's resolution, and SessionChecksFor, each on the
+	// lane of its edge node, which the transport's goroutine does not wait
+	// for (since v0.13.0; admission.go).
 	// Zero is sparkplugb.DefaultDecisionTimeout. A decision that does not
 	// return in time has refused, and SessionChecksFor gives SessionChecks;
 	// see sparkplugb.MaxAbandonedDecisions (since v0.11.0).
