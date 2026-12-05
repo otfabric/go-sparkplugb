@@ -73,6 +73,12 @@ const (
 )
 ```
 
+```go
+const MaxAbandonedTLSCallbacks = 4
+```
+
+MaxAbandonedTLSCallbacks bounds the callbacks of a Transport's TLSConfig that did not return within their Connect's ConnectTimeout and still run, over all its connections (since mqtt5/v0.3.0). While that many run, a handshake that would call one fails at once, without calling it. A callback that does not return holds a goroutine each, and no more.
+
 ## Variables
 
 ```go
@@ -211,6 +217,15 @@ type Stats struct {
 	// receive: MaxQueuedObservations or MaxQueuedObservationBytes were
 	// reached, or their connection ended before their turn.
 	ObservationsDropped uint64
+	// TLSCallbacksAbandoned counts the TLSConfig callbacks that did not
+	// return within their Connect: their handshake failed, and they went on
+	// unwaited for. TLSCallbacksRunning are those of them still running.
+	// TLSCallbacksNotCalled counts the callbacks not called, their
+	// handshake failed, while MaxAbandonedTLSCallbacks ran (since
+	// mqtt5/v0.3.0).
+	TLSCallbacksAbandoned uint64
+	TLSCallbacksRunning   int
+	TLSCallbacksNotCalled uint64
 }
 ```
 
@@ -225,7 +240,15 @@ type Transport struct {
 
 	// TLSConfig, if set, is the TLS configuration of a connection to an
 	// ssl://, tls:// or mqtts:// broker. A copy is used; one without a
-	// ServerName gets the broker's host name.
+	// ServerName gets the broker's host name. Its VerifyPeerCertificate,
+	// VerifyConnection, GetClientCertificate and
+	// EncryptedClientHelloRejectionVerify run on a goroutine of their own,
+	// on copies of what the handshake gives them, and are waited for within
+	// the Connect, its ctx and ConnectTimeout (since mqtt5/v0.3.0): one that
+	// has not returned by then fails the handshake and goes on unwaited for,
+	// counted (Stats); while MaxAbandonedTLSCallbacks of them run, the next
+	// fails at once, not called. Before, they ran on the goroutine that
+	// called Connect, which waited for them without bound.
 	TLSConfig *tls.Config
 	// ConnectTimeout bounds a Connect: the dial, the TLS handshake and the
 	// CONNECT/CONNACK exchange. Zero or less means 10 seconds.
@@ -270,6 +293,7 @@ type Transport struct {
 	Logger sparkplugb.Logger
 
 	// Stats.ObservationsDropped
+	// Stats.TLSCallbacks*
 
 }
 ```

@@ -75,6 +75,10 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   `ConnectTimeout` (since v0.13.0); one that does not return runs on, and while
   `mqtt.MaxAbandonedTLSCallbacks` run, the handshakes fail. `Time` and
   `ClientSessionCache` are called as they are, on Paho's goroutine.
+  `mqtt5.Transport` does the same within its Connect (since mqtt5/v0.3.0,
+  `mqtt5.MaxAbandonedTLSCallbacks`); `Time` and `ClientSessionCache` are
+  called on the goroutine that called `Connect`, an edge node's walk
+  included.
 - `Close` does not wait for application code (since v0.11.0): a callback
   running on a goroutine of the runtime when `Close` returns, and a `BdSeqStore`
   call that ignores its context, go on until they return; Go cannot stop them.
