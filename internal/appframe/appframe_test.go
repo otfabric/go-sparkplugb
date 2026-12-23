@@ -42,6 +42,15 @@ func TestOn(t *testing.T) {
 	if On() {
 		t.Error("On after Call returned")
 	}
+	var fact, call bool
+	CallFact(func() { fact, call = OnFact(), On() })
+	if !fact || call {
+		t.Errorf("within CallFact: OnFact %v, On %v; want true, false", fact, call)
+	}
+	Call(func() { fact = OnFact() })
+	if fact || OnFact() {
+		t.Error("OnFact outside CallFact")
+	}
 	other := make(chan bool)
 	Call(func() { go func() { other <- On() }() })
 	if <-other {
@@ -59,19 +68,19 @@ func TestCallNotInlined(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
+	found := 0
 	for _, d := range f.Decls {
 		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != "Call" || fd.Recv != nil {
+		if !ok || fd.Name.Name != "Call" && fd.Name.Name != "CallFact" || fd.Recv != nil {
 			continue
 		}
-		found = true
+		found++
 		if fd.Doc == nil || !hasDirective(fd.Doc, "//go:noinline") {
-			t.Error("Call has no //go:noinline directive")
+			t.Errorf("%s has no //go:noinline directive", fd.Name.Name)
 		}
 	}
-	if !found {
-		t.Fatal("no func Call in appframe.go")
+	if found != 2 {
+		t.Fatal("no func Call or CallFact in appframe.go")
 	}
 	if os.Getenv("APPFRAME_CHILD") != "" || testing.Short() {
 		return

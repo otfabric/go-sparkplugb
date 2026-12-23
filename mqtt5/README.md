@@ -61,6 +61,12 @@ goes to `OnMessage` on another goroutine, beside it. While
 transport, the messages are not observed, and counted. A panic or a
 `runtime.Goexit` in either is logged and changes nothing else.
 
+`OnMessage` is an ordinary observation, lossy as a whole: an `IdentityErr` seen
+only there can be lost with its message. Decide on a publisher's identity in the
+runtimes' `AuthorizeCommand` or `AuthorizeNode`, whose outcome is reported as a
+security-relevant fact, with a queue and a count of losses of its own
+([OBSERVABILITY.md](../OBSERVABILITY.md#security-event-capacity)).
+
 The end of a connection is reported to `ConnectOpts.OnConnectionLost` first;
 the `Logger`'s entry for it is written afterwards, on a goroutine of the
 transport (since mqtt5/v0.4.0), so a `Logger` that blocks does not hold the

@@ -197,6 +197,8 @@ For both:
 | Publish and subscribe timeout (`PahoTransport`) | 5 s | `PublishTimeout` |
 | Connect timeout, publish and subscribe timeout (`mqtt5.Transport`) | 10 s, 5 s | `ConnectTimeout`, `PublishTimeout` |
 | Callbacks waiting for the delivery worker (`edge`, `host`, `app`) | `sparkplugb.MaxQueuedNotifications` (1024) and `MaxQueuedNotificationBytes` (16 MiB, since v0.13.0) of payload, the next counted and dropped | none |
+| Security-relevant facts waiting for their consumer (`edge`, `host`, `app`; a queue of their own since v0.17.0) | `sparkplugb.MaxQueuedNotifications` (1024); for `OnNodeEvent`, `MaxQueuedNodeEvents` (1024); each `sparkplugb.MaxQueuedFactBytes` (4 MiB) of IDs and error texts; the next counted (`DeliveryStats().SecurityEventsDropped`) and dropped | none |
+| State transitions waiting for `OnState` (`edge`, `host`, `app`; since v0.17.0) | `sparkplugb.MaxQueuedTransitions` (1024), the oldest counted and dropped, the newest always kept | none |
 | Messages waiting for a decision (`edge`, `host`, `app`; since v0.13.0) | `sparkplugb.MaxDecisionLanes` (16) edge nodes, `MaxQueuedForDecision` (64) per lane, `MaxQueuedForDecisionBytes` (4 MiB) of payload; the next refused unasked | none |
 | Decisions and resolvers past their deadline | `Config.DecisionTimeout` (2 s); `sparkplugb.MaxAbandonedDecisions` (4) over all connections | `DecisionTimeout`, at most `sparkplugb.MaxDecisionTimeout` (1 min; since v0.15.0) |
 | Wait for a transport call another goroutine made (`edge`, `host`; since v0.13.0) | `sparkplugb.MaxTransportWait` (10 s), within the caller's `ctx` | none |

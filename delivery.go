@@ -75,8 +75,25 @@ const MaxQueuedNotifications = 1024
 // still delivered (since v0.13.0; before, only the number was bounded).
 const MaxQueuedNotificationBytes = 16 << 20
 
-// MaxCloseDrain bounds how long the Close of a runtime waits for its
-// delivery worker to call what is queued for it: the callbacks of the
+// MaxQueuedFactBytes is about how many bytes the security-relevant facts
+// that wait for one consumer may hold, their IDs and the errors the library
+// made for them: the facts for OnNodeEvent (host, app; besides their
+// MaxQueuedNodeEvents), those for the Metrics (OnSessionDrop, OnHeldDrop) and
+// the reports of an edge node (OnCommand, OnHostState, the Metrics.OnConnect
+// of a walk), these two at most MaxQueuedNotifications in number too. One
+// beyond it is not delivered, and counted in
+// DeliveryStats.SecurityEventsDropped, unless none waits (since v0.17.0).
+const MaxQueuedFactBytes = 4 << 20
+
+// MaxQueuedTransitions is how many state transitions of a runtime wait for
+// Metrics.OnStateChange and OnState. Beyond it the oldest is dropped, and
+// counted in DeliveryStats.StateTransitionsDropped: the newest, the state the
+// runtime is in, is always delivered (since v0.17.0; before, they had no
+// bound).
+const MaxQueuedTransitions = 1024
+
+// MaxCloseDrain bounds how long the Close of a runtime waits for its two
+// delivery workers, together, to call what is queued for them: the callbacks of the
 // messages received before Close, the transitions Close makes (OnState,
 // Metrics.OnStateChange with Disconnected and Closed), the facts for
 // OnNodeEvent and the Logger's entries. What is still queued then is
@@ -92,11 +109,27 @@ const MaxQueuedLogEntries = 1024
 // DeliveryStats are the counters of a runtime's delivery of the
 // application's code (since v0.11.0).
 type DeliveryStats struct {
-	// NotificationsDropped counts the callbacks not called: the delivery
-	// worker held MaxQueuedNotifications, or MaxQueuedNotificationBytes
+	// NotificationsDropped counts the callbacks not called, those of
+	// security-relevant facts apart (SecurityEventsDropped; since v0.17.0,
+	// before, they were counted here): the delivery worker held MaxQueuedNotifications, or MaxQueuedNotificationBytes
 	// with it, or Close dropped them once
 	// MaxCloseDrain had passed, or they came after Close.
 	NotificationsDropped uint64
+	// SecurityEventsDropped counts the security-relevant facts not
+	// delivered (since v0.17.0): of an edge node, the reports for OnCommand
+	// and OnHostState and the Metrics.OnConnect of a walk; of a host or
+	// application, the facts for OnNodeEvent (NodeEventsDropped, which this
+	// includes) and the calls of OnSessionDrop and OnHeldDrop. The worker of
+	// the facts held its bound (MaxQueuedNotifications, MaxQueuedNodeEvents,
+	// MaxQueuedFactBytes), or Close dropped them once MaxCloseDrain had
+	// passed, or they came after Close. The report of a command whose
+	// handler Close dropped is counted here, its handler in
+	// NotificationsDropped.
+	SecurityEventsDropped uint64
+	// StateTransitionsDropped counts the state transitions not delivered to
+	// Metrics.OnStateChange and OnState (since v0.17.0): MaxQueuedTransitions
+	// waited, or Close dropped them once MaxCloseDrain had passed.
+	StateTransitionsDropped uint64
 	// LogEntriesDropped counts the log entries not written: the Logger's
 	// queue held MaxQueuedLogEntries, or Close dropped them once
 	// MaxCloseDrain had passed, or they were made after Close.

@@ -63,7 +63,6 @@ func TestWorkerOrder(t *testing.T) {
 
 // While a notification blocks the worker, the next are queued up to the
 // bound and the rest dropped and counted; the caller never waits (C1, C5).
-// PushReport has a bound of its own.
 func TestWorkerBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
@@ -78,17 +77,12 @@ func TestWorkerBound(t *testing.T) {
 				t.Errorf("Push %d: %v", i, ok)
 			}
 		}
-		for i := range 3 {
-			if ok := w.PushReport("r", func() { r.add(fmt.Sprint("r", i)) }); ok != (i < 2) {
-				t.Errorf("PushReport %d: %v", i, ok)
-			}
-		}
-		if got := w.Dropped(); got != 3 {
-			t.Errorf("Dropped %d, want 3", got)
+		if got := w.Dropped(); got != 2 {
+			t.Errorf("Dropped %d, want 2", got)
 		}
 		close(release)
 		w.WaitIdle()
-		if got, want := r.get(), []string{"n0", "n1", "r0", "r1"}; !slices.Equal(got, want) {
+		if got, want := r.get(), []string{"n0", "n1"}; !slices.Equal(got, want) {
 			t.Errorf("delivered %v, want %v", got, want)
 		}
 		w.Stop()
@@ -501,4 +495,90 @@ func TestWorkerByteBound(t *testing.T) {
 		w.Stop()
 		synctest.Wait()
 	})
+}
+
+// The report of a notification that Stop drops is lost with it, and counted
+// apart; one whose call has run is not.
+func TestReportsLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, 0, guard)
+		entered, release := make(chan struct{}), make(chan struct{})
+		w.PushReporting("runs", 0, func() { close(entered); <-release })
+		<-entered
+		w.PushReporting("dropped", 0, func() {})
+		w.Push("plain", func() {})
+		w.Stop()
+		if w.ReportsLost() != 1 || w.Dropped() != 2 {
+			t.Errorf("ReportsLost %d, Dropped %d, want 1, 2", w.ReportsLost(), w.Dropped())
+		}
+		close(release)
+	})
+}
+
+// A Logger slower than its entries come does not keep the worker from the
+// rest of its queue: it goes on after maxLogBatch entries.
+func TestLoggerBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, 0, guard)
+		l := &logRecorder{block: make(chan struct{})}
+		q := NewLogger(w, l, 100)
+		q.Infof("first") // the worker blocks in it
+		synctest.Wait()
+		for i := range 40 {
+			q.Debugf("%d", i)
+		}
+		var before int
+		w.Push("callback", func() { before = len(l.get()) })
+		close(l.block)
+		w.WaitIdle()
+		// The drain queued by the entries added while the first was written
+		// is ahead of the callback: two batches at most.
+		if before == 0 || before > 2*maxLogBatch {
+			t.Errorf("%d entries written before the callback, want at most %d", before, 2*maxLogBatch)
+		}
+		if got := l.get(); len(got) != 41 || got[0] != "I first" || got[40] != "D 39" {
+			t.Errorf("%d entries written, want 41 in order", len(got))
+		}
+	})
+}
+
+// Settle of the worker of the facts, called by a callback of the other
+// worker, waits for the facts; called by a fact's, it does not, and the
+// other way round.
+func TestSettleTellsTheWorkersApart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w, facts := New(&g, 4, 0, guard), NewFacts(&g, 4, 0, guard)
+		for _, c := range []struct{ from, other *Worker }{{w, facts}, {facts, w}} {
+			var self, other bool
+			var waited time.Duration
+			c.from.Push("caller", func() {
+				c.other.Push("slow", func() { time.Sleep(time.Second) })
+				start := time.Now()
+				self = c.from.Settle(context.Background())
+				other = c.other.Settle(context.Background())
+				waited = time.Since(start)
+			})
+			WaitAllIdle(w, facts)
+			if self || !other || waited != time.Second {
+				t.Errorf("Settle of its own worker %v, of the other %v after %v; want false, true, 1s", self, other, waited)
+			}
+		}
+	})
+}
+
+// EventSize counts the strings of a fact, and the text of an error only
+// when the library made it.
+func TestEventSize(t *testing.T) {
+	err := errors.New("0123456789")
+	e := sparkplugb.NodeEvent{Kind: sparkplugb.EventMalformed, GroupID: "g", EdgeNodeID: "nn", DeviceID: "ddd", Err: err}
+	if got := EventSize(e); got != factBase+6+10 {
+		t.Errorf("malformed: %d", got)
+	}
+	e.Kind = sparkplugb.EventNodeRefused
+	if got := EventSize(e); got != factBase+6 {
+		t.Errorf("refused: %d", got)
+	}
 }

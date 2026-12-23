@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
 )
 
 // The tests deliver a message and look at what its callbacks did: the
@@ -93,11 +95,11 @@ func leftConnected() []string {
 	return slices.Compact(left)
 }
 
-// settle waits until the command lane and the delivery worker of n have
+// settle waits until the command lane and the delivery workers of n have
 // delivered what is queued.
 func (n *Node) settle() {
 	n.waitLane()
-	n.worker.WaitIdle()
+	deliver.WaitAllIdle(n.worker, n.facts)
 }
 
 // ownWork returns the number of goroutines of n's own at work, once the
@@ -107,7 +109,7 @@ func (n *Node) ownWork() int {
 	n.settle()
 	// Read together: the worker can start between a count of the group and
 	// a look at the worker, which would leave a goroutine uncounted.
-	return n.worker.Besides(n.owned.Len)
+	return n.worker.Besides(func() int { return n.facts.Besides(n.owned.Len) })
 }
 
 func (m *mockTransport) AddSettle(f func()) {

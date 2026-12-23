@@ -48,27 +48,42 @@ func (a *App) makeHandler(gen uint64) mqtt.IdentityHandler {
 const MaxQueuedNodeEvents = 1024
 
 // NodeEventsDropped returns the number of facts not delivered to
-// Config.OnNodeEvent because MaxQueuedNodeEvents facts were waiting for it.
+// Config.OnNodeEvent: MaxQueuedNodeEvents facts, or
+// sparkplugb.MaxQueuedFactBytes with it, were waiting for it, or Close
+// dropped it, or it came after Close. DeliveryStats.SecurityEventsDropped
+// includes them.
 func (a *App) NodeEventsDropped() uint64 { return a.eventsDropped.Load() }
 
 // event queues e for Config.OnNodeEvent, delivered by deliverEvents once the
 // caller holds none of the runtime's locks. It costs nothing without
 // OnNodeEvent.
 func (a *App) event(e sparkplugb.NodeEvent) {
-	if a.cfg.OnNodeEvent != nil && (a.eventsOff.Load() || !a.events.PushMax(e, MaxQueuedNodeEvents)) {
+	if a.cfg.OnNodeEvent != nil && (a.eventsOff.Load() || !a.events.PushSized(e, deliver.EventSize(e), MaxQueuedNodeEvents, sparkplugb.MaxQueuedFactBytes)) {
 		a.eventsDropped.Add(1)
 	}
 }
 
-// deliverEvents delivers the queued events to Config.OnNodeEvent, in order.
-// Called with none of the runtime's locks held.
+// maxEventBatch is how many facts are delivered to Config.OnNodeEvent before
+// the worker of the facts goes on with the others (OnSessionDrop,
+// OnHeldDrop).
+const maxEventBatch = 64
+
+// deliverEvents delivers the queued events to Config.OnNodeEvent, in order,
+// maxEventBatch at a time. On the worker of the facts, with none of the
+// runtime's locks held.
 func (a *App) deliverEvents() {
 	if a.cfg.OnNodeEvent == nil {
 		return
 	}
-	a.events.Deliver(func(e sparkplugb.NodeEvent) {
+	more := true // also when OnNodeEvent ends this goroutine (runtime.Goexit)
+	defer func() {
+		if more {
+			a.eventsDrain.Kick()
+		}
+	}()
+	more = a.events.DeliverSome(func(e sparkplugb.NodeEvent) {
 		callback.Run(a.cfg.Logger, "Config.OnNodeEvent", func() { a.cfg.OnNodeEvent(e) })
-	})
+	}, maxEventBatch)
 }
 
 // nodeEvent returns an event of kind k about the message t, with the bdSeq

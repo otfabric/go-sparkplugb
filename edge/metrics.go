@@ -6,10 +6,13 @@ import "time"
 
 // Metrics receives the events of an edge node, to count and time them:
 // set it as Config.Metrics. Each method is called on the node's
-// delivery worker, in order, or on the goroutine of a call of the node
+// delivery worker, in order (OnConnect on the worker of the facts, beside it:
+// since v0.17.0), or on the goroutine of a call of the node
 // (Connect, Disconnect, Close, a publish) for what that call does (since v0.11.0):
 // they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 type Metrics interface {
+	// OnConnect is called for each connect of a walk to another server, not
+	// for a Connect of the program, which has its error.
 	OnConnect(brokerURL string, d time.Duration, err error)
 	// OnPublish is called for each message the node hands to the transport,
 	// the NDEATH of Disconnect and Close included, once the transport's

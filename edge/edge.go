@@ -175,14 +175,19 @@ type Config struct {
 	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
-	// with it: on the node's delivery worker, with none of the node's locks
-	// held, after the handler returned. It may call the node. What it does
-	// changes nothing the node does.
+	// with it: after the handler returned, on the node's worker of the facts,
+	// with none of the node's locks held. It may run at the same time as the
+	// handlers, OnState, the Metrics and the Logger, and the report of a
+	// command that has no handler to wait for may come before the report of
+	// an earlier one (since v0.17.0; before, on the delivery worker, in the
+	// order of the commands). It may call the node. What it does changes
+	// nothing the node does.
 	OnCommand func(CommandReport)
 	// OnHostState, if set, is called with the report of every STATE of the
 	// primary host the node received, after the node acted on it: on the
-	// node's delivery worker, with none of the node's locks held, after the
-	// transitions it made were delivered to OnState. It may call the node.
+	// node's worker of the facts, as OnCommand is. The transitions the STATE
+	// made may be delivered to OnState after it (since v0.17.0; before, they
+	// were delivered first). It may call the node.
 	OnHostState func(HostStateReport)
 
 	BdSeqStore BdSeqStore
@@ -273,6 +278,9 @@ type Node struct {
 	owned routine.Group
 
 	transitions callback.Queue[transition] // state transitions not yet delivered (notify)
+	// transitionsDropped counts the transitions not delivered: the queue
+	// held sparkplugb.MaxQueuedTransitions (setState), or Close dropped them.
+	transitionsDropped atomic.Uint64
 
 	// Birth state for auto-rebirth
 	birthMetrics []*pb.Payload_Metric
@@ -332,13 +340,16 @@ type Node struct {
 	storing        *storeCall
 	storeAbandoned uint64
 
-	// The delivery worker (policy 1.8, internal/deliver): the handlers of
-	// the commands, the reports, the transitions the transport's goroutine
-	// and the node's own goroutines make, Metrics, and the Logger's entries
-	// (logq, nil without a Logger), run on it. AuthorizeCommand and the
+	// The delivery workers (internal/deliver). worker (policy 1.8): the
+	// handlers of the commands, the transitions the transport's goroutine
+	// and the node's own goroutines make, the ordinary Metrics, and the
+	// Logger's entries (logq, nil without a Logger), run on it. facts
+	// (policy 1.11): the security-relevant facts, for OnCommand, OnHostState
+	// and the Metrics.OnConnect of a walk, run on it. AuthorizeCommand and the
 	// publisher's resolution run on decider, within decisionTimeout, asked
-	// by the command lane (lane.go) or the delivery worker.
+	// by the command lane (lane.go) or a delivery worker.
 	worker          *deliver.Worker
+	facts           *deliver.Worker
 	stateDrain      *deliver.Drain
 	logq            *deliver.Logger
 	decider         *deliver.Decider
@@ -1108,18 +1119,23 @@ func (n *Node) disconnect(ctx context.Context, gen uint64) (bool, error) {
 // not wait for itself. When ctx ends before the node's own work, Close
 // stops waiting and returns an error that matches ctx's.
 //
-// Close calls no callback on its caller's goroutine. The delivery worker
-// calls what was queued before Close (the command handlers, OnCommand,
-// OnHostState) and what Close makes (OnState and Metrics.OnStateChange with
-// Disconnected and Closed, Metrics.OnPublish of the NDEATH, the Logger's
-// entries), in order, and Close waits for it for up to
-// sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery
-// worker that calls Close is not waited for. What is still queued then is
+// Close calls no callback on its caller's goroutine. The delivery workers
+// call what was queued before Close and what Close makes, each in order: one
+// the command handlers, the transitions (OnState and
+// Metrics.OnStateChange with Disconnected and Closed), the ordinary Metrics,
+// Metrics.OnPublish of the NDEATH among them, and the Logger's entries, the
+// other the security-relevant facts (OnCommand, OnHostState, the Metrics.OnConnect of a
+// walk).
+// Close waits for both, together for up to sparkplugb.MaxCloseDrain, within
+// ctx; a callback called from one of them that calls Close is not waited
+// for, and what the other one has queued is delivered (since v0.17.0;
+// before, there was one worker for both). What is still queued then is
 // dropped and counted (DeliveryStats), and a callback still running is left
-// running and counted (DeliveryStats.CallbacksAbandoned). A callback
-// called from the delivery worker of another runtime that calls Close is
-// not told apart from this runtime's: while this one's worker delivers,
-// Close does not wait for it either, and counts what that leaves. Once
+// running and counted (DeliveryStats.CallbacksAbandoned), one of each worker
+// at most. A callback called from a delivery worker of another runtime that
+// calls Close is not told apart from one of this runtime's worker of the
+// same kind: while that one delivers, Close does not wait for it either, and
+// counts what that leaves. Once
 // Close has returned, neither the node's goroutines nor the transport's
 // call a callback, but one left running: a
 // command the transport delivers after that is reported to no one, and
@@ -1152,12 +1168,16 @@ func (n *Node) Close(ctx context.Context) error {
 	defer cancel()
 	n.stateDrain.Kick()
 	n.worker.Settle(drain)
+	n.facts.Settle(drain)
 	abandoned, werr := n.owned.Wait(ctx)
 	if abandoned > 0 {
 		n.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
 	}
 	n.worker.Settle(drain)
+	n.facts.Settle(drain)
 	n.worker.Stop() // what it has not delivered is dropped, counted
+	n.facts.Stop()
+	n.transitionsDropped.Add(uint64(n.transitions.DiscardIdle()))
 	if n.logq != nil {
 		n.logq.Discard()
 	}
@@ -1287,7 +1307,10 @@ func (n *Node) setState(s State) {
 	}
 	if old != s {
 		n.worker.Keep(s != Disconnected && s != Closed)
-		n.transitions.Push(transition{old, s})
+		n.facts.Keep(s != Disconnected && s != Closed)
+		if n.transitions.PushNewest(transition{old, s}, sparkplugb.MaxQueuedTransitions) {
+			n.transitionsDropped.Add(1)
+		}
 		n.gens.Kick() // WaitDisconnected
 	}
 }
@@ -1720,7 +1743,7 @@ func (n *Node) walkServers(ctx context.Context, r *routine.Run, stop context.Can
 		}
 		d := time.Since(start)
 		if !n.nopMetrics {
-			n.observe("Metrics.OnConnect", func() { n.cfg.Metrics.OnConnect(url, d, err) })
+			n.facts.PushSized("Metrics.OnConnect", deliver.FactSize(url), func() { n.cfg.Metrics.OnConnect(url, d, err) })
 		}
 		if err == nil || errors.Is(err, ErrClosed) || ctx.Err() != nil {
 			return

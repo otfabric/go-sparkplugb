@@ -234,3 +234,42 @@ func TestExits(t *testing.T) {
 		t.Error("onExit not called after Goexit")
 	}
 }
+
+// The bounds of a queue: PushSized refuses what does not fit in number or in
+// bytes, one larger than the bound being kept when none waits; PushNewest
+// drops the oldest; DeliverSome leaves the rest; DiscardIdle leaves the
+// values to a Deliver at work.
+func TestQueueBounds(t *testing.T) {
+	var q Queue[int]
+	if !q.PushSized(1, 100, 2, 10) || q.PushSized(2, 1, 2, 10) {
+		t.Error("PushSized: want the first kept, the second refused for its bytes")
+	}
+	q.Deliver(func(int) {})
+	if !q.PushSized(1, 1, 2, 10) || !q.PushSized(2, 9, 2, 10) || q.PushSized(3, 0, 2, 10) {
+		t.Error("PushSized: want two kept, the third refused for its number")
+	}
+	if n := q.Discard(); n != 2 {
+		t.Errorf("Discard %d, want 2", n)
+	}
+	for i := range 4 {
+		if dropped := q.PushNewest(i, 3); dropped != (i == 3) {
+			t.Errorf("PushNewest %d: dropped %v", i, dropped)
+		}
+	}
+	var got []int
+	add := func(v int) { got = append(got, v) }
+	if !q.DeliverSome(add, 2) || q.DeliverSome(add, 2) {
+		t.Error("DeliverSome: want a value left, then none")
+	}
+	if !slices.Equal(got, []int{1, 2, 3}) {
+		t.Errorf("delivered %v, want 1 2 3", got)
+	}
+	q.Push(1)
+	q.Push(2)
+	var busy int
+	q.Deliver(func(int) { busy += q.DiscardIdle() })
+	q.Push(3)
+	if n := q.DiscardIdle(); busy != 0 || n != 1 {
+		t.Errorf("DiscardIdle %d while delivering, %d idle; want 0, 1", busy, n)
+	}
+}

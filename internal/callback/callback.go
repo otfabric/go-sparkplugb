@@ -122,28 +122,60 @@ func (g logger) failed(r any) {
 // delivers again, without waiting for itself; what that call pushes is
 // delivered after the function returns.
 type Queue[T any] struct {
-	mu   sync.Mutex
-	vals []T
-	busy bool
+	mu    sync.Mutex
+	vals  []sized[T]
+	bytes int // the sizes of vals
+	busy  bool
+}
+
+// sized is a value of a Queue with the bytes it holds (PushSized).
+type sized[T any] struct {
+	v    T
+	size int
 }
 
 // Push appends v.
 func (q *Queue[T]) Push(v T) {
 	q.mu.Lock()
-	q.vals = append(q.vals, v)
+	q.vals = append(q.vals, sized[T]{v: v})
 	q.mu.Unlock()
 }
 
-// PushMax appends v unless max values wait for delivery already, and
-// reports whether it did: a value that does not fit is not kept.
-func (q *Queue[T]) PushMax(v T, max int) bool {
+// PushSized appends v, which holds size bytes, unless max values wait for
+// delivery already, or those that wait would hold more than maxBytes with
+// it, and reports whether it did: a value that does not fit is not kept.
+// One larger than maxBytes on its own is kept when none waits.
+func (q *Queue[T]) PushSized(v T, size, max, maxBytes int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.vals) >= max || len(q.vals) > 0 && q.bytes+size > maxBytes {
+		return false
+	}
+	q.vals = append(q.vals, sized[T]{v, size})
+	q.bytes += size
+	return true
+}
+
+// PushNewest appends v, and drops the oldest value that waits when max do
+// already: the newest is always kept. It reports whether it dropped one.
+func (q *Queue[T]) PushNewest(v T, max int) (dropped bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.vals) >= max {
-		return false
+		q.popLocked()
+		dropped = true
 	}
-	q.vals = append(q.vals, v)
-	return true
+	q.vals = append(q.vals, sized[T]{v: v})
+	return dropped
+}
+
+// popLocked takes the oldest value. Called with q.mu held.
+func (q *Queue[T]) popLocked() T {
+	v := q.vals[0]
+	q.vals[0] = sized[T]{}
+	q.vals = q.vals[1:]
+	q.bytes -= v.size
+	return v.v
 }
 
 // Discard drops the values that wait for delivery, and returns how many
@@ -151,8 +183,22 @@ func (q *Queue[T]) PushMax(v T, max int) bool {
 func (q *Queue[T]) Discard() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.discardLocked()
+}
+
+// DiscardIdle is Discard unless a Deliver is at work, which delivers them.
+func (q *Queue[T]) DiscardIdle() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.busy {
+		return 0
+	}
+	return q.discardLocked()
+}
+
+func (q *Queue[T]) discardLocked() int {
 	n := len(q.vals)
-	q.vals = nil
+	q.vals, q.bytes = nil, 0
 	return n
 }
 
@@ -162,39 +208,46 @@ func (q *Queue[T]) Discard() int {
 // runtime.Goexit, which Run cannot stop, does not stop the queue: the values
 // after the one it was called with are delivered in a deferred call, on the
 // way out of that goroutine, and the next Deliver finds the queue free.
-func (q *Queue[T]) Deliver(f func(T)) {
+func (q *Queue[T]) Deliver(f func(T)) { q.DeliverSome(f, -1) }
+
+// DeliverSome is Deliver of at most max values (all of them when max is
+// negative), and reports whether values are left for the next Deliver: code
+// that others share the goroutine with delivers a part at a time.
+func (q *Queue[T]) DeliverSome(f func(T), max int) (more bool) {
 	q.mu.Lock()
 	if q.busy {
 		q.mu.Unlock()
-		return
+		return false
 	}
 	q.busy = true
-	q.deliver(f)
+	return q.deliver(f, max)
 }
 
-// deliver is Deliver once it has the queue, with q.mu held; it returns with
-// q.mu released and the queue free.
-func (q *Queue[T]) deliver(f func(T)) {
+// deliver is DeliverSome once it has the queue, with q.mu held; it returns
+// with q.mu released and the queue free.
+func (q *Queue[T]) deliver(f func(T), max int) (more bool) {
 	returned := false
 	defer func() {
 		if !returned {
 			q.mu.Lock()
-			q.deliver(f)
+			q.deliver(f, max)
 		}
 	}()
-	for len(q.vals) > 0 {
-		v := q.vals[0]
-		var zero T
-		q.vals[0] = zero
-		q.vals = q.vals[1:]
+	for len(q.vals) > 0 && max != 0 {
+		max--
+		v := q.popLocked()
 		q.mu.Unlock()
 		f(v)
 		q.mu.Lock()
 	}
-	q.vals = nil
+	more = len(q.vals) > 0
+	if !more {
+		q.vals = nil
+	}
 	q.busy = false
 	q.mu.Unlock()
 	returned = true
+	return more
 }
 
 // Exits calls f, and onExit when f ends its goroutine with runtime.Goexit,

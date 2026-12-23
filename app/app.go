@@ -147,11 +147,14 @@ type Config struct {
 	// OnNodeEvent, if set, is called with each sparkplugb.NodeEvent: the
 	// decisions of AuthorizeNode, messages that do not decode, breaks of
 	// sequence, bdSeq and templates, dropped messages and the rebirth requests
-	// the application makes. It is called on the application's delivery
-	// worker, in order, with none of the application's locks held (since
-	// v0.11.0; before, on the goroutine that found the fact); Close delivers
-	// the facts left on its caller. It may call the application; what it does
-	// changes nothing the application does.
+	// the application makes. It is called on the application's worker of the
+	// facts, in the order they were found, with none of the application's
+	// locks held. It may run at the same time as the callbacks of the
+	// messages, OnState, the Metrics and the Logger, which do not hold it
+	// however long they block (since v0.17.0; before, on the delivery worker,
+	// one at a time with them). Close lets the facts left be delivered for up
+	// to sparkplugb.MaxCloseDrain. It may call the application;
+	// what it does changes nothing the application does.
 	OnNodeEvent func(sparkplugb.NodeEvent)
 }
 
@@ -257,16 +260,22 @@ type Application struct {
 	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
 	// held MaxQueuedNodeEvents (event).
 	eventsDropped atomic.Uint64
-	// eventsOff is set once Close has stopped the delivery worker: a fact
+	// transitionsDropped counts the transitions not delivered: the queue
+	// held sparkplugb.MaxQueuedTransitions (setState), or Close dropped them.
+	transitionsDropped atomic.Uint64
+	// eventsOff is set once Close has stopped the workers: a fact
 	// found after that is not queued, and counted in eventsDropped.
 	eventsOff atomic.Bool
 
-	// The delivery worker (policy 1.8, internal/deliver): the callbacks of
-	// the messages, the facts, the transitions the transport's goroutine and
-	// the runtime's own goroutines make, and the Logger's entries (logq, nil
-	// without a Logger), run on it. The decisions run on decider, within
+	// The delivery workers (internal/deliver). worker (policy 1.8): the
+	// callbacks of the messages, the transitions the transport's goroutine and
+	// the runtime's own goroutines make, the ordinary Metrics, and the
+	// Logger's entries (logq, nil without a Logger), run on it. facts
+	// (policy 1.11): the security-relevant facts, for OnNodeEvent (events)
+	// and Metrics.OnSessionDrop and OnHeldDrop, run on it. The decisions run on decider, within
 	// decisionTimeout.
 	worker          *deliver.Worker
+	facts           *deliver.Worker
 	eventsDrain     *deliver.Drain
 	stateDrain      *deliver.Drain
 	logq            *deliver.Logger
@@ -332,11 +341,28 @@ func randomClientID() string {
 }
 
 func (a *Application) Connect(ctx context.Context) error {
+	url, start := "", time.Now()
+	err := a.connect(ctx, &url)
+	if url != "" && !a.nopMetrics {
+		d := time.Since(start)
+		callback.Run(a.cfg.Logger, "Metrics.OnConnect", func() { a.cfg.Metrics.OnConnect(url, d, err) })
+	}
+	return err
+}
+
+// connect is Connect; it sets url to the broker's once it has started to
+// connect.
+func (a *Application) connect(ctx context.Context, url *string) error {
 	a.mu.Lock()
 	if a.closed {
 		a.unlock()
 		return ErrClosed
 	}
+	brokerURL := a.cfg.BrokerURL
+	if brokerURL == "" && len(a.cfg.ServerURLs) > 0 {
+		brokerURL = a.cfg.ServerURLs[0]
+	}
+	*url = brokerURL
 	a.setState(Connecting)
 	a.gen++
 	gen := a.gen
@@ -352,11 +378,6 @@ func (a *Application) Connect(ctx context.Context) error {
 	// connection.
 	if err := a.gens.WaitBefore(ctx, gen); err != nil {
 		return a.connectFailed(gen, fmt.Errorf("sparkplugb: application connect: %w", err))
-	}
-
-	brokerURL := a.cfg.BrokerURL
-	if brokerURL == "" && len(a.cfg.ServerURLs) > 0 {
-		brokerURL = a.cfg.ServerURLs[0]
 	}
 
 	opts := mqtt.ConnectOpts{
@@ -527,18 +548,22 @@ func (a *Application) disconnect(ctx context.Context, gen uint64) error {
 // message the transport delivers after Close, or after Disconnect, is
 // dropped: it changes nothing and reaches no callback.
 //
-// Close calls no callback on its caller's goroutine. The delivery worker
-// calls what was queued before Close and what Close makes (OnState and
-// Metrics.OnStateChange with Disconnected and Closed, the facts for
-// OnNodeEvent, the Logger's entries), in order, and Close waits for it for
-// up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the
-// delivery worker that calls Close is not waited for. What is still queued
-// then is dropped and counted (DeliveryStats, NodeEventsDropped), and a
-// callback still running is left running and counted
-// (DeliveryStats.CallbacksAbandoned). A callback called from the delivery
-// worker of another runtime that calls Close is not told apart from this
-// runtime's: while this one's worker delivers, Close does not wait for it
-// either, and counts what that leaves. Once Close has
+// Close calls no callback on its caller's goroutine. The delivery workers
+// call what was queued before Close and what Close makes, each in order: one
+// the callbacks of the messages, the transitions (OnState and
+// Metrics.OnStateChange with Disconnected and Closed), the ordinary Metrics
+// and the Logger's entries, the
+// other the security-relevant facts (OnNodeEvent, Metrics.OnSessionDrop, OnHeldDrop).
+// Close waits for both, together for up to sparkplugb.MaxCloseDrain, within
+// ctx; a callback called from one of them that calls Close is not waited
+// for, and what the other one has queued is delivered (since v0.17.0;
+// before, there was one worker for both). What is still queued then is
+// dropped and counted (DeliveryStats, NodeEventsDropped), and a callback still running is left
+// running and counted (DeliveryStats.CallbacksAbandoned), one of each worker
+// at most. A callback called from a delivery worker of another runtime that
+// calls Close is not told apart from one of this runtime's worker of the
+// same kind: while that one delivers, Close does not wait for it either, and
+// counts what that leaves. Once Close has
 // returned, neither the application's goroutines nor the transport's call a
 // callback, but one left running: what they find is dropped and counted
 // (since v0.12.0; before, Close called the transitions, the facts and the
@@ -563,8 +588,9 @@ func (a *Application) Close(ctx context.Context) error {
 	a.stop()
 
 	// The application's code that closing makes (OnState with Disconnected
-	// and Closed, OnNodeEvent, the Logger) goes to the delivery worker, not
-	// to the caller of Close: Close waits for it within MaxCloseDrain.
+	// and Closed, OnNodeEvent, the Logger) goes to the delivery workers, not
+	// to the caller of Close: Close waits for both within one
+	// MaxCloseDrain.
 	err := a.Disconnect(routine.Queued(ctx))
 	// After the transport was disconnected: a transport that ends a publish
 	// with the connection returns that error for a command on its way.
@@ -577,13 +603,17 @@ func (a *Application) Close(ctx context.Context) error {
 	defer cancel()
 	a.stateDrain.Kick()
 	a.worker.Settle(drain)
+	a.facts.Settle(drain)
 	abandoned, werr := a.owned.Wait(ctx)
 	if abandoned > 0 {
 		a.cfg.Logger.Warnf("close: %d goroutines left running in application code", abandoned)
 	}
 	a.eventsDrain.Kick() // the facts found meanwhile
 	a.worker.Settle(drain)
+	a.facts.Settle(drain)
 	a.worker.Stop() // what it has not delivered is dropped, counted
+	a.facts.Stop()
+	a.transitionsDropped.Add(uint64(a.transitions.DiscardIdle()))
 	a.eventsOff.Store(true)
 	a.eventsDropped.Add(uint64(a.events.Discard()))
 	if a.logq != nil {
@@ -782,7 +812,10 @@ func (a *Application) setState(s State) {
 	}
 	if old != s {
 		a.worker.Keep(s != Disconnected && s != Closed)
-		a.transitions.Push(transition{old, s})
+		a.facts.Keep(s != Disconnected && s != Closed)
+		if a.transitions.PushNewest(transition{old, s}, sparkplugb.MaxQueuedTransitions) {
+			a.transitionsDropped.Add(1)
+		}
 		a.gens.Kick() // WaitDisconnected
 	}
 }
@@ -1009,7 +1042,7 @@ func (a *Application) sessionDropped(ts []topic.Topic) {
 	}
 	for _, t := range ts {
 		if !a.nopMetrics {
-			a.observe("Metrics.OnSessionDrop", func() { m.OnSessionDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
+			a.observeDrop("Metrics.OnSessionDrop", t, func() { m.OnSessionDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
 		}
 	}
 }
@@ -1032,7 +1065,7 @@ func (a *Application) heldDrops(ts []topic.Topic) {
 	}
 	for _, t := range ts {
 		if !a.nopMetrics {
-			a.observe("Metrics.OnHeldDrop", func() { m.OnHeldDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
+			a.observeDrop("Metrics.OnHeldDrop", t, func() { m.OnHeldDrop(t.GroupID, t.EdgeNodeID, t.Type.String()) })
 		}
 	}
 }
