@@ -51,6 +51,7 @@ Consumers: sparkplugbctl and sparkplugb-interop (`own/go-sparkplugb`), both on v
 
 - OBS-R03: the `TestOBSR03_*` tests of `edge`, `host` and `app` (admission, saturation, delivery, shutdown, `Close` from a callback of either worker), `TestTransitionsBounded` (edge, host, app) and `TestMetricsOnConnect` (host, app); each fails on v0.16.0.
 - `internal/deliver`: `TestReportsLost`, `TestLoggerBatch`, `TestSettleTellsTheWorkersApart`, `TestEventSize`, `TestQueueRoomIsBounded` (fails on v0.16.0), `TestLoggerRoomIsBounded`; `internal/callback`: `TestQueueBounds`, `TestQueueRoomIsBounded`; `internal/appframe`: `TestOn` and `TestCallNotInlined` cover the second frame.
+- New: `TestCommandReportBurst` (edge): handlers that return faster than their reports are delivered; every command is reported or counted in `SecurityEventsDropped`. `TestCommandDropped` lets each report be delivered before the next handler returns.
 - Changed: `TestCommandAfterSessionEnd` (edge) reads the report lost after `Close` from `SecurityEventsDropped`; `TestWorkerBound` (`internal/deliver`) no longer covers the reserve for reports, which the second worker replaces.
 
 ---
