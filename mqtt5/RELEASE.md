@@ -4,6 +4,38 @@ The releases of the module `github.com/otfabric/go-sparkplugb/mqtt5`, tagged
 `mqtt5/vX.Y.Z` by the Release workflow with `module: mqtt5`. The root module's
 releases are in [../RELEASE.md](../RELEASE.md).
 
+## v0.7.0
+
+**Date:** 2026-12-23
+**Previous release:** mqtt5/v0.6.0
+
+What a runtime keeps to resolve a publisher no longer holds the message's payload, and is bounded. Before, the `mqtt.ResolveFunc` of a message kept the whole PUBLISH until the runtime dropped it, so while an edge node's `OnCommand` or `OnHostState` blocked, up to 1024 whole messages stayed in memory, uncounted. A minor release: a message with very large metadata has a failed publisher.
+
+Consumers: no otfabric repository requires the module outside this repository; the root module's `interop` module uses the working tree. The module still requires go-sparkplugb v0.15.0 and works with v0.17.0, which counts the waiting messages in its bounds.
+
+### Breaking
+
+- **A runtime gets no identity for a message with more than `MaxPublisherMetadataBytes` (16 KiB) of metadata.** The topic, the properties and the User Properties count, with about 128 bytes for each User Property besides its strings. The publisher is `sparkplugb.IdentityFailed` with `ErrMetadataTooLarge`, and `ResolveIdentity` is not called for the runtime; before, it was called whatever the size. `OnMessage` gets the message and its `Identity` as before. Who notices: an application whose publishers put a large value, a certificate chain say, in a User Property and whose `AuthorizeCommand` or `AuthorizeNode` requires an identity, which then refuses. Migration: identify the publisher with a small value, a key ID say.
+- **Each User Property counts 128 bytes more in `MaxQueuedObservationBytes`,** what it holds besides its strings; before, a message of many empty User Properties counted as nothing. Who notices: an application whose `OnMessage` blocks while messages with many User Properties arrive, which sees `Stats().ObservationsDropped` earlier. Migration: return quickly from `OnMessage`.
+
+### Added
+
+- `MaxPublisherMetadataBytes`, `ErrMetadataTooLarge`.
+
+### Fixed
+
+- The `mqtt.ResolveFunc` of a message keeps its `Metadata`, not its payload.
+
+### Documentation
+
+- README.md: what a runtime keeps of a message, and `OnMessage` as an ordinary observation, lossy as a whole; ERRORS.md: `ErrMetadataTooLarge`; in the root module: SECURITY.md (resource limits), OBSERVABILITY.md, docs/upgrading.md.
+
+### Tests
+
+- `TestResolveFuncDoesNotHoldThePayload`, `TestBlockedReportsDoNotHoldThePayloads` (an edge node over the transport, its `OnCommand` blocked) and `TestPublisherMetadataBound`. Each fails on mqtt5/v0.6.0.
+
+---
+
 ## v0.6.0
 
 **Date:** 2026-12-05

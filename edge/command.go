@@ -321,7 +321,7 @@ func (n *Node) processCommand(t topic.Topic, data []byte, resolve mqtt.ResolveFu
 			n.reportCommand(rep)
 		} else if n.cfg.OnCommand != nil {
 			queued := rep // a copy the closure holds: rep itself stays on the stack
-			n.report("Config.OnCommand", reportSize(rep), func() {
+			n.report("Config.OnCommand", reportSize(rep)+resolverSize(t, data), func() {
 				queued.Publisher = n.resolvePublisher(resolve)
 				n.callReport(queued)
 			})
@@ -338,7 +338,7 @@ func (n *Node) processCommand(t topic.Topic, data []byte, resolve mqtt.ResolveFu
 	}
 	if !decided && n.cfg.OnCommand != nil && resolve != nil {
 		queued := rep
-		if push(name, len(data), func() {
+		if push(name, len(data)+resolverSize(t, data), func() {
 			queued.Publisher = n.resolvePublisher(resolve)
 			n.runHandler(name, handler, t.DeviceID, metrics, queued)
 		}) {
@@ -542,6 +542,15 @@ func reportSize(rep CommandReport) int {
 	return size
 }
 
+// resolverSize is what a notification holds more that keeps the
+// mqtt.ResolveFunc of the message of topic t with payload data until it is
+// called. The runtime cannot see what that keeps, and takes it to be the
+// message, as it is for a transport whose resolver reads the message it
+// received.
+func resolverSize(t topic.Topic, data []byte) int {
+	return len(t.GroupID) + len(t.EdgeNodeID) + len(t.DeviceID) + len(data)
+}
+
 // report queues f, which calls the report name and holds about size bytes,
 // for the worker of the facts. One that does not fit, or comes once Close
 // has stopped the worker, is dropped and counted (SecurityEventsDropped): it
@@ -605,8 +614,12 @@ func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc
 	n.stateDrain.Kick()
 	if n.cfg.OnHostState != nil {
 		// The publisher is resolved for the report, on the worker of the
-		// facts.
-		n.report("Config.OnHostState", deliver.FactSize(), func() {
+		// facts, and keeps the message until then (resolverSize).
+		size := deliver.FactSize()
+		if resolve != nil {
+			size += len(n.cfg.PrimaryHostID) + len(data)
+		}
+		n.report("Config.OnHostState", size, func() {
 			rep.Publisher = n.resolvePublisher(resolve)
 			n.cfg.OnHostState(rep)
 		})

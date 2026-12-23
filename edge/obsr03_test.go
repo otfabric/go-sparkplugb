@@ -3,6 +3,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	sparkplugb "github.com/otfabric/go-sparkplugb"
 	"github.com/otfabric/go-sparkplugb/internal/fake"
@@ -332,3 +335,85 @@ type connectCounter struct {
 }
 
 func (c connectCounter) OnConnect(string, time.Duration, error) { c.n.Add(1) }
+
+// A report whose publisher is resolved when it is delivered keeps the
+// message until then, with a transport whose resolver reads it: the payload
+// counts in the bounds, and what does not fit is counted.
+func TestOBSR03_ResolverBytes(t *testing.T) {
+	const size = 100 << 10
+	resolved := func() sparkplugb.PublisherIdentity {
+		return sparkplugb.PublisherIdentity{Result: sparkplugb.IdentityResolved}
+	}
+	nodeCommand := topic.Topic{GroupID: "testGroup", Type: topic.NCMD, EdgeNodeID: "testNode"}
+	pad := func(b []byte) []byte { return append(b, bytes.Repeat([]byte(" "), size)...) }
+	t.Run("OnHostState", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := newValve()
+			defer g.release()
+			r := newCmdRig(t, nil, func(c *Config) {
+				c.OnHostState = func(HostStateReport) { g.wait() }
+			})
+			r.tr.unsettle()
+			g.shut.Store(true)
+			before := r.n.DeliveryStats().SecurityEventsDropped
+			for range 200 {
+				r.n.handleState(1, pad([]byte(`{"online":true,"timestamp":1}`)), resolved)
+			}
+			synctest.Wait()
+			checkHeld(t, 199-(r.n.DeliveryStats().SecurityEventsDropped-before), size, sparkplugb.MaxQueuedFactBytes)
+		})
+	})
+	t.Run("OnCommand", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := newValve()
+			defer g.release()
+			r := newCmdRig(t, nil, func(c *Config) {
+				c.OnNodeCmd = nil
+				c.OnCommand = func(CommandReport) { g.wait() }
+			})
+			r.tr.unsettle()
+			g.shut.Store(true)
+			cmd := command(t, stringMetric("x", strings.Repeat("v", size)))
+			for range 200 {
+				r.n.handleCommand(1, nodeCommand, cmd, resolved)
+			}
+			synctest.Wait()
+			checkHeld(t, 199-r.n.DeliveryStats().SecurityEventsDropped, size, sparkplugb.MaxQueuedFactBytes)
+		})
+	})
+	t.Run("handler", func(t *testing.T) { // the decoded metrics and the message
+		synctest.Test(t, func(t *testing.T) {
+			g := newValve()
+			defer g.release()
+			r := newCmdRig(t, nil, func(c *Config) {
+				c.OnNodeCmd = func(string, []*pb.Payload_Metric) { g.wait() }
+				c.OnCommand = func(CommandReport) {}
+			})
+			r.tr.unsettle()
+			g.shut.Store(true)
+			cmd := command(t, stringMetric("x", strings.Repeat("v", size)))
+			for range 200 {
+				r.n.handleCommand(1, nodeCommand, cmd, resolved)
+			}
+			synctest.Wait()
+			checkHeld(t, 199-r.n.DeliveryStats().NotificationsDropped, 2*size, sparkplugb.MaxQueuedNotificationBytes)
+		})
+	})
+}
+
+// stringMetric returns a String metric.
+func stringMetric(name, v string) *pb.Payload_Metric {
+	return &pb.Payload_Metric{
+		Name: proto.String(name), Datatype: proto.Uint32(uint32(pb.DataType_String)),
+		Value: &pb.Payload_Metric_StringValue{StringValue: v},
+	}
+}
+
+// checkHeld checks that the waiting notifications, of size bytes each, fill
+// the bound and do not pass it.
+func checkHeld(t *testing.T, waiting uint64, size, bound int) {
+	t.Helper()
+	if n := int(waiting); n*size > bound || n < bound/size-2 {
+		t.Errorf("%d wait that hold %d bytes each, bound %d", n, size, bound)
+	}
+}

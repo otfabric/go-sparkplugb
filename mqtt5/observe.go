@@ -17,7 +17,8 @@ const (
 	MaxQueuedObservations = 1024
 	// MaxQueuedObservationBytes bounds the size of the messages of a
 	// Transport that wait for OnMessage, their topics, payloads and
-	// properties: beyond it, a message is not observed, and counted. A
+	// properties, with about 128 bytes for each User Property besides its
+	// strings (since mqtt5/v0.7.0): beyond it, a message is not observed, and counted. A
 	// message is queued when none waits, whatever its size.
 	MaxQueuedObservationBytes = 16 << 20
 	// MaxAbandonedObservations bounds the calls of OnMessage (with

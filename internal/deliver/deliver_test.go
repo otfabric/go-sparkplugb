@@ -582,3 +582,57 @@ func TestEventSize(t *testing.T) {
 		t.Errorf("refused: %d", got)
 	}
 }
+
+// A queue that never empties takes room for what waits, not for what was
+// ever delivered, and gives the room of a burst back once it is empty.
+func TestQueueRoomIsBounded(t *testing.T) {
+	const bound = 256
+	for name, newWorker := range map[string]func(*routine.Group, int, int, func(string, func())) *Worker{"New": New, "NewFacts": NewFacts} {
+		t.Run(name, func(t *testing.T) {
+			var g routine.Group
+			w := newWorker(&g, bound, 0, func(_ string, f func()) { f() })
+			w.Keep(true)
+			step := make(chan struct{})
+			f := func() { <-step }
+			w.Push("x", f)
+			w.Drain(func() {}).Kick()
+			room, waited := 0, bound
+			for range 100 * bound {
+				for w.Push("x", f) {
+				}
+				w.mu.Lock()
+				room, waited = max(room, cap(w.queue)), min(waited, len(w.queue)-w.head)
+				w.mu.Unlock()
+				step <- struct{}{}
+			}
+			if room > 4*bound || waited == 0 {
+				t.Errorf("room for %d entries, of at most %d that wait (at least %d waited)", room, bound, waited)
+			}
+			close(step)
+			w.WaitIdle()
+			w.mu.Lock()
+			if c := cap(w.queue); c > maxIdleQueue {
+				t.Errorf("the empty queue keeps room for %d entries", c)
+			}
+			w.mu.Unlock()
+			w.Stop()
+		})
+	}
+}
+
+// The entries of a Logger that never catches up take room for what waits.
+func TestLoggerRoomIsBounded(t *testing.T) {
+	const bound = 64
+	q := &Logger{max: bound}
+	var g routine.Group
+	q.drain = New(&g, 1, 0, func(_ string, f func()) { f() }).Drain(func() {}) // writes nothing
+	for range 100 * bound {
+		q.add(levelInfo, "x", nil)
+		if len(q.entries) == bound {
+			q.entries = q.entries[1:] // as write does
+		}
+		if c := cap(q.entries); c > 4*bound {
+			t.Fatalf("room for %d entries, of at most %d", c, bound)
+		}
+	}
+}

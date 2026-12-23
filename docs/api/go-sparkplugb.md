@@ -55,6 +55,8 @@ const MaxQueuedFactBytes = 4 << 20
 
 MaxQueuedFactBytes is about how many bytes the security-relevant facts that wait for one consumer may hold, their IDs and the errors the library made for them: the facts for OnNodeEvent (host, app; besides their MaxQueuedNodeEvents), those for the Metrics (OnSessionDrop, OnHeldDrop) and the reports of an edge node (OnCommand, OnHostState, the Metrics.OnConnect of a walk), these two at most MaxQueuedNotifications in number too. One beyond it is not delivered, and counted in DeliveryStats.SecurityEventsDropped, unless none waits (since v0.17.0).
 
+A report of an edge node whose publisher is resolved when it is delivered (OnHostState, and OnCommand for a command with no AuthorizeCommand and no handler) keeps the transport's mqtt.ResolveFunc until then, and counts as holding the message, payload included. What a transport's ResolveFunc keeps beyond that is not seen here: package mqtt5 bounds it (MaxPublisherMetadataBytes).
+
 ```go
 const MaxQueuedLogEntries = 1024
 ```
@@ -65,7 +67,7 @@ MaxQueuedLogEntries is how many entries a runtime holds for its Logger, written 
 const MaxQueuedNotificationBytes = 16 << 20
 ```
 
-MaxQueuedNotificationBytes is how many bytes of message payloads the notifications a runtime's delivery worker holds may keep: a callback of a message (OnNodeData, OnNodeCmd, say) keeps what was decoded from its payload until it is called. A notification that would take the queue beyond it is not delivered, and counted in DeliveryStats.NotificationsDropped, as one beyond MaxQueuedNotifications is, unless nothing is queued: a message larger than this on its own is still delivered (since v0.13.0; before, only the number was bounded).
+MaxQueuedNotificationBytes is how many bytes of message payloads the notifications a runtime's delivery worker holds may keep: a callback of a message (OnNodeData, OnNodeCmd, say) keeps what was decoded from its payload until it is called. A notification that would take the queue beyond it is not delivered, and counted in DeliveryStats.NotificationsDropped, as one beyond MaxQueuedNotifications is, unless nothing is queued: a message larger than this on its own is still delivered (since v0.13.0; before, only the number was bounded). A command that keeps the transport's mqtt.ResolveFunc too, for its report, counts twice: what was decoded, and the message (since v0.17.0).
 
 ```go
 const MaxQueuedNotifications = 1024

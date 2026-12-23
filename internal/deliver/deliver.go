@@ -126,9 +126,25 @@ func (w *Worker) push(e entry) bool {
 	w.items++
 	w.bytes += e.size
 	w.pushes++
-	w.queue = append(w.queue, e)
+	w.appendLocked(e)
 	w.wakeLocked()
 	return true
+}
+
+// maxIdleQueue is how many entries an empty queue keeps room for, so that
+// one delivery at a time allocates none.
+const maxIdleQueue = 64
+
+// appendLocked appends e. A full slice whose delivered half is at least as
+// long as what waits is compacted instead of grown: the room of a queue that
+// never empties follows what waits, not what was ever delivered.
+func (w *Worker) appendLocked(e entry) {
+	if len(w.queue) == cap(w.queue) && w.head > 0 && w.head >= len(w.queue)/2 {
+		n := copy(w.queue, w.queue[w.head:])
+		clear(w.queue[n:])
+		w.queue, w.head = w.queue[:n], 0
+	}
+	w.queue = append(w.queue, e)
 }
 
 // Drain is a delivery that is queued at most once at a time: a runtime's
@@ -154,7 +170,7 @@ func (d *Drain) Kick() bool {
 	if !d.queued {
 		d.queued = true
 		w.pushes++
-		w.queue = append(w.queue, entry{d: d})
+		w.appendLocked(entry{d: d})
 		w.wakeLocked()
 	}
 	return true
@@ -218,6 +234,9 @@ func (w *Worker) deliver(r *routine.Run) {
 		w.head++
 		if w.head == len(w.queue) {
 			w.queue, w.head = w.queue[:0], 0
+			if cap(w.queue) > maxIdleQueue {
+				w.queue = nil // the room a burst took is given back
+			}
 		}
 		switch {
 		case e.d != nil:

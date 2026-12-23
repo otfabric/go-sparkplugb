@@ -43,6 +43,14 @@ the transport and the runtimes. The resolver runs once per message, when the
 runtime asks after validating the message, on the runtime's goroutine within
 its decision's deadline, or for `OnMessage` when that is set.
 
+A runtime may keep the resolution of a message until its consumer returns: it
+then holds the message's `Metadata`, never its payload (since mqtt5/v0.7.0). A
+message with more than `MaxPublisherMetadataBytes` (16 KiB) of topic,
+properties and User Properties, about 128 bytes counted for each User Property
+besides its strings, has the publisher `IdentityFailed` there, with
+`ErrMetadataTooLarge`, and `ResolveIdentity` is not asked: keep what identifies
+a publisher small.
+
 `OnMessage` and `ResolveIdentity` never run on the goroutine that delivers the
 messages to the runtime's handlers (since mqtt5/v0.3.0): the messages wait for
 `OnMessage` in one queue of the transport, in order, bounded by

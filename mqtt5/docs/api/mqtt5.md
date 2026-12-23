@@ -67,7 +67,8 @@ const (
 	MaxQueuedObservations = 1024
 	// MaxQueuedObservationBytes bounds the size of the messages of a
 	// Transport that wait for OnMessage, their topics, payloads and
-	// properties: beyond it, a message is not observed, and counted. A
+	// properties, with about 128 bytes for each User Property besides its
+	// strings (since mqtt5/v0.7.0): beyond it, a message is not observed, and counted. A
 	// message is queued when none waits, whatever its size.
 	MaxQueuedObservationBytes = 16 << 20
 	// MaxAbandonedObservations bounds the calls of OnMessage (with
@@ -92,6 +93,12 @@ const MaxObservationTimeout = time.Minute
 ```
 
 MaxObservationTimeout is the largest ObservationTimeout a Transport may have: Connect refuses a larger one, and a negative one, with sparkplugb.ErrInvalidConfig (since mqtt5/v0.6.0).
+
+```go
+const MaxPublisherMetadataBytes = 16 << 10
+```
+
+MaxPublisherMetadataBytes is about how many bytes of Metadata (the topic, the properties and User Properties) a message may have for a runtime to ask ResolveIdentity for its publisher. The runtime may keep the Metadata of many messages until it asks, and does not see how large it is. The publisher of a message with more is sparkplugb.IdentityFailed, with ErrMetadataTooLarge, without asking; OnMessage gets such a message, and its Identity, all the same (since mqtt5/v0.7.0).
 
 ```go
 const MaxQueuedLogEntries = 64
@@ -123,6 +130,12 @@ var (
 	ErrCleanSessionRequired = errors.New("sparkplugb: mqtt5: CleanSession must be true")
 )
 ```
+
+```go
+var ErrMetadataTooLarge = errors.New("sparkplugb: mqtt5: the message has too much metadata to resolve its publisher")
+```
+
+ErrMetadataTooLarge is the error of the publisher of a message with more Metadata than MaxPublisherMetadataBytes (since mqtt5/v0.7.0).
 
 ## Types
 
@@ -322,7 +335,9 @@ type Transport struct {
 	// on the runtime's goroutine; never on the goroutine that delivers the
 	// messages to the handlers. A failure, a panic, a runtime.Goexit
 	// (sparkplugb.ErrCallbackExited) or an unsupported Trust gives the zero
-	// Identity and an IdentityErr.
+	// Identity and an IdentityErr. For a runtime it is not called for a
+	// message with more than MaxPublisherMetadataBytes of Metadata, whose
+	// publisher has failed (since mqtt5/v0.7.0).
 	ResolveIdentity IdentityResolver
 	// BrokerContract, if set, names the User Properties the broker attests
 	// (TrustBrokerAttested). Unset, every User Property is an unverified

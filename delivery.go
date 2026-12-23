@@ -72,7 +72,9 @@ const MaxQueuedNotifications = 1024
 // beyond it is not delivered, and counted in
 // DeliveryStats.NotificationsDropped, as one beyond MaxQueuedNotifications
 // is, unless nothing is queued: a message larger than this on its own is
-// still delivered (since v0.13.0; before, only the number was bounded).
+// still delivered (since v0.13.0; before, only the number was bounded). A
+// command that keeps the transport's mqtt.ResolveFunc too, for its report,
+// counts twice: what was decoded, and the message (since v0.17.0).
 const MaxQueuedNotificationBytes = 16 << 20
 
 // MaxQueuedFactBytes is about how many bytes the security-relevant facts
@@ -83,6 +85,13 @@ const MaxQueuedNotificationBytes = 16 << 20
 // of a walk), these two at most MaxQueuedNotifications in number too. One
 // beyond it is not delivered, and counted in
 // DeliveryStats.SecurityEventsDropped, unless none waits (since v0.17.0).
+//
+// A report of an edge node whose publisher is resolved when it is delivered
+// (OnHostState, and OnCommand for a command with no AuthorizeCommand and no
+// handler) keeps the transport's mqtt.ResolveFunc until then, and counts as
+// holding the message, payload included. What a transport's ResolveFunc
+// keeps beyond that is not seen here: package mqtt5 bounds it
+// (MaxPublisherMetadataBytes).
 const MaxQueuedFactBytes = 4 << 20
 
 // MaxQueuedTransitions is how many state transitions of a runtime wait for

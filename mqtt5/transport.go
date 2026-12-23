@@ -90,7 +90,9 @@ type Transport struct {
 	// on the runtime's goroutine; never on the goroutine that delivers the
 	// messages to the handlers. A failure, a panic, a runtime.Goexit
 	// (sparkplugb.ErrCallbackExited) or an unsupported Trust gives the zero
-	// Identity and an IdentityErr.
+	// Identity and an IdentityErr. For a runtime it is not called for a
+	// message with more than MaxPublisherMetadataBytes of Metadata, whose
+	// publisher has failed (since mqtt5/v0.7.0).
 	ResolveIdentity IdentityResolver
 	// BrokerContract, if set, names the User Properties the broker attests
 	// (TrustBrokerAttested). Unset, every User Property is an unverified
@@ -521,7 +523,11 @@ func (t *Transport) receiver(c *conn) func(paho.PublishReceived) (bool, error) {
 			t.enqueue(c, in)
 		}
 		var resolve mqtt.ResolveFunc
-		if t.ResolveIdentity != nil {
+		switch {
+		case t.ResolveIdentity == nil:
+		case in.metaSize > MaxPublisherMetadataBytes:
+			resolve = publisherTooLarge // keeps nothing of the message
+		default:
 			resolve = in.publisher
 		}
 		for i, h := range hs {
@@ -562,10 +568,14 @@ func (t *Transport) metadata(p *paho.Publish) Metadata {
 // inbound is a received message whose Metadata and Identity are made once,
 // when first asked for, by OnMessage or by a runtime (ResolveFunc), on
 // whichever goroutine asks first; a second one waits for the first answer.
+//
+// It keeps the message without its payload: a runtime may hold its
+// ResolveFunc for as long as the consumer of its reports blocks.
 type inbound struct {
-	t    *Transport
-	p    *paho.Publish
-	size int // what it holds of the connection's queue for OnMessage
+	t        *Transport
+	p        *paho.Publish // without the payload; nil once meta is made
+	size     int           // what it holds of the queue for OnMessage
+	metaSize int           // about what its Metadata holds
 
 	mu       sync.Mutex
 	meta     *Metadata
@@ -575,14 +585,39 @@ type inbound struct {
 }
 
 func newInbound(t *Transport, p *paho.Publish) *inbound {
-	in := &inbound{t: t, p: p, size: len(p.Topic) + len(p.Payload)}
+	head := *p
+	head.Payload = nil
+	in := &inbound{t: t, p: &head, metaSize: len(p.Topic)}
 	if pp := p.Properties; pp != nil {
-		in.size += len(pp.ContentType) + len(pp.ResponseTopic) + len(pp.CorrelationData)
+		in.metaSize += len(pp.ContentType) + len(pp.ResponseTopic) + len(pp.CorrelationData)
 		for _, u := range pp.User {
-			in.size += len(u.Key) + len(u.Value)
+			in.metaSize += userPropertySize + len(u.Key) + len(u.Value)
 		}
 	}
+	in.size = in.metaSize + len(p.Payload)
 	return in
+}
+
+// MaxPublisherMetadataBytes is about how many bytes of Metadata (the topic,
+// the properties and User Properties) a message may have for a runtime to
+// ask ResolveIdentity for its publisher. The runtime may keep the Metadata
+// of many messages until it asks, and does not see how large it is. The
+// publisher of a message with more is sparkplugb.IdentityFailed, with
+// ErrMetadataTooLarge, without asking; OnMessage gets such a message, and
+// its Identity, all the same (since mqtt5/v0.7.0).
+const MaxPublisherMetadataBytes = 16 << 10
+
+// userPropertySize is about what a User Property holds besides its strings:
+// its entries in the packet, in Metadata.UserProperties and in Claims.
+const userPropertySize = 128
+
+// ErrMetadataTooLarge is the error of the publisher of a message with more
+// Metadata than MaxPublisherMetadataBytes (since mqtt5/v0.7.0).
+var ErrMetadataTooLarge = errors.New("sparkplugb: mqtt5: the message has too much metadata to resolve its publisher")
+
+// publisherTooLarge is the mqtt.ResolveFunc of such a message.
+func publisherTooLarge() sparkplugb.PublisherIdentity {
+	return sparkplugb.PublisherIdentity{Result: sparkplugb.IdentityFailed, Err: ErrMetadataTooLarge}
 }
 
 func (in *inbound) metadata() Metadata {
@@ -594,7 +629,7 @@ func (in *inbound) metadata() Metadata {
 func (in *inbound) metadataLocked() Metadata {
 	if in.meta == nil {
 		m := in.t.metadata(in.p)
-		in.meta = &m
+		in.meta, in.p = &m, nil
 	}
 	return *in.meta
 }

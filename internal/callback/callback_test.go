@@ -273,3 +273,20 @@ func TestQueueBounds(t *testing.T) {
 		t.Errorf("DiscardIdle %d while delivering, %d idle; want 0, 1", busy, n)
 	}
 }
+
+// A queue that never empties takes room for what waits, not for what was
+// ever pushed.
+func TestQueueRoomIsBounded(t *testing.T) {
+	const bound = 256
+	var newest, sizes Queue[int]
+	for i := range 100 * bound {
+		newest.PushNewest(i, bound)
+		if !sizes.PushSized(i, 1, bound, 2*bound) {
+			sizes.popLocked()
+			sizes.PushSized(i, 1, bound, 2*bound)
+		}
+		if a, b := cap(newest.vals), cap(sizes.vals); a > 4*bound || b > 4*bound {
+			t.Fatalf("room for %d and %d values, of at most %d", a, b, bound)
+		}
+	}
+}
