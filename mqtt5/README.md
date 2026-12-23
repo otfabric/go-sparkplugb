@@ -49,7 +49,9 @@ message with more than `MaxPublisherMetadataBytes` (16 KiB) of topic,
 properties and User Properties, about 128 bytes counted for each User Property
 besides its strings, has the publisher `IdentityFailed` there, with
 `ErrMetadataTooLarge`, and `ResolveIdentity` is not asked: keep what identifies
-a publisher small.
+a publisher small, and refuse every publisher whose `Result` is not
+`IdentityResolved`; an authorizer that refuses only known names lets such a
+message pass, as its publisher has no name.
 
 `OnMessage` and `ResolveIdentity` never run on the goroutine that delivers the
 messages to the runtime's handlers (since mqtt5/v0.3.0): the messages wait for
