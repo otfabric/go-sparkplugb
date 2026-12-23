@@ -3,13 +3,14 @@
 // Package appframe recognises the application's code that a delivery
 // worker of this module calls, by the frame it is called through, not by
 // an identifier of the goroutine: the worker calls each callback through
-// Call, and On reports whether Call's frame is on the calling goroutine's
-// stack. It is the only place of the module that reads a stack.
+// Call, or CallFact for the worker of the facts, and On and OnFact report
+// whether that frame is on the calling goroutine's stack. It is the only
+// place of the module that reads a stack.
 //
 // On may say false for a goroutine Call did call (a false negative): the
 // code that asks then waits for that goroutine as for any other, within
 // its bound, and counts what it leaves. It never says true for a goroutine
-// that is not in a callback some delivery worker called; which worker,
+// that is not in a callback some delivery worker called; of which runtime,
 // it cannot say: the code that asks counts what it does not wait for.
 package appframe
 
@@ -26,12 +27,28 @@ func Call(f func()) {
 	f()
 }
 
-// callEntry is the entry address of Call.
-var callEntry = reflect.ValueOf(Call).Pointer()
+// CallFact is Call for the worker of a runtime's security-relevant facts:
+// its frame is what OnFact looks for.
+//
+//go:noinline
+func CallFact(f func()) {
+	f()
+}
+
+// callEntry and factEntry are the entry addresses of Call and CallFact.
+var (
+	callEntry = reflect.ValueOf(Call).Pointer()
+	factEntry = reflect.ValueOf(CallFact).Pointer()
+)
 
 // On reports whether the calling goroutine runs, at any depth, a function
 // that Call called. It walks the whole stack, however deep.
-func On() bool {
+func On() bool { return on(callEntry) }
+
+// OnFact is On for CallFact.
+func OnFact() bool { return on(factEntry) }
+
+func on(entry uintptr) bool {
 	pcs := make([]uintptr, 64)
 	for {
 		n := runtime.Callers(1, pcs)
@@ -44,7 +61,7 @@ func On() bool {
 	frames := runtime.CallersFrames(pcs)
 	for {
 		f, more := frames.Next()
-		if f.Entry == callEntry {
+		if f.Entry == entry {
 			return true
 		}
 		if !more {

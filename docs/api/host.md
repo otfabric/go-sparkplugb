@@ -95,13 +95,18 @@ type App struct {
 	// eventsDropped counts the facts not queued for OnNodeEvent: the queue
 	// held MaxQueuedNodeEvents (event).
 
-	// eventsOff is set once Close has stopped the delivery worker: a fact
+	// transitionsDropped counts the transitions not delivered: the queue
+	// held sparkplugb.MaxQueuedTransitions (setState), or Close dropped them.
+
+	// eventsOff is set once Close has stopped the workers: a fact
 	// found after that is not queued, and counted in eventsDropped.
 
-	// The delivery worker (policy 1.8, internal/deliver): the callbacks of
-	// the messages, the facts, the transitions the transport's goroutine and
-	// the runtime's own goroutines make, and the Logger's entries (logq, nil
-	// without a Logger), run on it. The decisions run on decider, within
+	// The delivery workers (internal/deliver). worker (policy 1.8): the
+	// callbacks of the messages, the transitions the transport's goroutine and
+	// the runtime's own goroutines make, the ordinary Metrics, and the
+	// Logger's entries (logq, nil without a Logger), run on it. facts
+	// (policy 1.11): the security-relevant facts, for OnNodeEvent (events)
+	// and Metrics.OnSessionDrop and OnHeldDrop, run on it. The decisions run on decider, within
 	// decisionTimeout.
 
 	// Metrics is NopMetrics: nothing to observe
@@ -127,7 +132,7 @@ A command on its way to the transport when Close is called ends with it: once Cl
 
 Close returns once the work of the host on the goroutines it started has ended: the rebirth requests on their way, which end with Close, and the timers of the host, which it stops. It does not wait for the application's code those goroutines run (OnNodeEvent, the Logger): a goroutine in such a call when Close is ready to return is left running and counted (DeliveryStats.CallbacksAbandoned, CallbacksLeftRunning; since v0.15.0), and once the call returns it sends nothing and ends (since v0.11.0; before, Close waited for it). When ctx ends before the host's own work, Close stops waiting and returns an error that matches ctx's. A message the transport delivers after Close, or after Disconnect, is dropped: it changes nothing and reaches no callback.
 
-Close calls no callback on its caller's goroutine. The delivery worker calls what was queued before Close and what Close makes (OnState and Metrics.OnStateChange with Disconnected and Closed, the facts for OnNodeEvent, the Logger's entries), in order, and Close waits for it for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery worker that calls Close is not waited for. What is still queued then is dropped and counted (DeliveryStats, NodeEventsDropped), and a callback still running is left running and counted (DeliveryStats.CallbacksAbandoned). A callback called from the delivery worker of another runtime that calls Close is not told apart from this runtime's: while this one's worker delivers, Close does not wait for it either, and counts what that leaves. Once Close has returned, neither the host's goroutines nor the transport's call a callback, but one left running: what they find is dropped and counted (since v0.12.0; before, Close called the transitions, the facts and the Logger on its caller's goroutine and waited for them without bound, and dropped what was queued, and the facts and log entries found after Close were delivered on the goroutine that found them).
+Close calls no callback on its caller's goroutine. The delivery workers call what was queued before Close and what Close makes, each in order: one the callbacks of the messages, the transitions (OnState and Metrics.OnStateChange with Disconnected and Closed), the ordinary Metrics and the Logger's entries, the other the security-relevant facts (OnNodeEvent, Metrics.OnSessionDrop, OnHeldDrop). Close waits for both, together for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from one of them that calls Close is not waited for, and what the other one has queued is delivered (since v0.17.0; before, there was one worker for both). What is still queued then is dropped and counted (DeliveryStats, NodeEventsDropped), and a callback still running is left running and counted (DeliveryStats.CallbacksAbandoned), one of each worker at most. A callback called from a delivery worker of another runtime that calls Close is not told apart from one of this runtime's worker of the same kind: while that one delivers, Close does not wait for it either, and counts what that leaves. Once Close has returned, neither the host's goroutines nor the transport's call a callback, but one left running: what they find is dropped and counted (since v0.12.0; before, Close called the transitions, the facts and the Logger on its caller's goroutine and waited for them without bound, and dropped what was queued, and the facts and log entries found after Close were delivered on the goroutine that found them).
 
 Close is safe to call more than once and from several goroutines: the first call closes the host, the others return nil at once.
 
@@ -167,7 +172,7 @@ GetNode returns a snapshot of what is known about an edge node, or nil. The snap
 func (a *App) NodeEventsDropped() uint64
 ```
 
-NodeEventsDropped returns the number of facts not delivered to Config.OnNodeEvent because MaxQueuedNodeEvents facts were waiting for it.
+NodeEventsDropped returns the number of facts not delivered to Config.OnNodeEvent: MaxQueuedNodeEvents facts, or sparkplugb.MaxQueuedFactBytes with it, were waiting for it, or Close dropped it, or it came after Close. DeliveryStats.SecurityEventsDropped includes them.
 
 #### func (App) Nodes
 
@@ -281,11 +286,14 @@ type Config struct {
 	// OnNodeEvent, if set, is called with each sparkplugb.NodeEvent: the
 	// decisions of AuthorizeNode, messages that do not decode, breaks of
 	// sequence, bdSeq and templates, dropped messages and the rebirth requests
-	// the host makes. It is called on the host's delivery worker, in order,
-	// with none of the host's locks held (since v0.11.0; before, on the
-	// goroutine that found the fact); Close delivers the facts left on its
-	// caller. It may call the host; what it does changes nothing the host
-	// does.
+	// the host makes. It is called on the host's worker of the
+	// facts, in the order they were found, with none of the host's
+	// locks held. It may run at the same time as the callbacks of the
+	// messages, OnState, the Metrics and the Logger, which do not hold it
+	// however long they block (since v0.17.0; before, on the delivery worker,
+	// one at a time with them). Close lets the facts left be delivered for up
+	// to sparkplugb.MaxCloseDrain. It may call the host;
+	// what it does changes nothing the host does.
 	OnNodeEvent func(sparkplugb.NodeEvent)
 }
 ```
@@ -342,6 +350,10 @@ type EdgeNodeState struct {
 
 ```go
 type Metrics interface {
+	// OnConnect is called once for each Connect that a closed host does not
+	// refuse at once, as it returns, on its caller's goroutine, after the
+	// OnState calls it made: with the broker's URL, how long Connect took and
+	// the error it returns (since v0.17.0; before, it was never called).
 	OnConnect(brokerURL string, d time.Duration, err error)
 	OnMessage(messageType string)
 	OnStateChange(old, new State)
@@ -350,7 +362,7 @@ type Metrics interface {
 }
 ```
 
-Metrics receives the events of a host application, to count and time them: set it as Config.Metrics. Each method is called on the host's delivery worker, in order, or on the goroutine of a call of the host (Connect, Disconnect, Close) for what that call does (since v0.11.0): they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
+Metrics receives the events of a host application, to count and time them: set it as Config.Metrics. Each method is called on the host's delivery worker, in order (OnSessionDrop and OnHeldDrop, when it implements them, on the worker of the facts, beside it: since v0.17.0), or on the goroutine of a call of the host (Connect, Disconnect, Close) for what that call does (since v0.11.0): they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 
 ### type NodeEventHandler
 

@@ -15,10 +15,13 @@ import (
 // node.
 var testNew func(*Node)
 
-// initDelivery sets up the delivery worker and the decisions of a new node
-// (policy 1.8).
+// initDelivery sets up the delivery workers and the decisions of a new node
+// (policy 1.8; the worker of the facts, policy 1.11).
 func (n *Node) initDelivery() {
 	n.worker = deliver.New(&n.owned, sparkplugb.MaxQueuedNotifications, sparkplugb.MaxQueuedNotificationBytes, func(name string, f func()) {
+		callback.Run(n.cfg.Logger, name, f)
+	})
+	n.facts = deliver.NewFacts(&n.owned, sparkplugb.MaxQueuedNotifications, sparkplugb.MaxQueuedFactBytes, func(name string, f func()) {
 		callback.Run(n.cfg.Logger, name, f)
 	})
 	n.decider = deliver.NewDecider(&n.owned, sparkplugb.MaxAbandonedDecisions)
@@ -60,10 +63,12 @@ func (n *Node) notify(ctx context.Context) {
 func (n *Node) DeliveryStats() sparkplugb.DeliveryStats {
 	running, abandoned, notAsked := n.decider.Stats()
 	s := sparkplugb.DeliveryStats{
-		NotificationsDropped: n.worker.Dropped(),
-		DecisionsAbandoned:   abandoned,
-		DecisionsRunning:     running,
-		DecisionsNotAsked:    notAsked,
+		NotificationsDropped:    n.worker.Dropped(),
+		SecurityEventsDropped:   n.facts.Dropped() + n.worker.ReportsLost(),
+		StateTransitionsDropped: n.transitionsDropped.Load(),
+		DecisionsAbandoned:      abandoned,
+		DecisionsRunning:        running,
+		DecisionsNotAsked:       notAsked,
 	}
 	s.TransportWaitsAbandoned = n.transportWaits.Load()
 	s.RetryDecisionsRunning, s.RetryDecisionsAbandoned, s.RetryDecisionsNotAsked = n.retryDecider.Stats()

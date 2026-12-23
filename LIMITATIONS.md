@@ -95,8 +95,13 @@ and [OBSERVABILITY.md](OBSERVABILITY.md#facts). What they do not cover:
   (`ErrBdSeqUncertain`): restart the process, whose next `Connect` loads what
   the store holds.
 - The callbacks run on one delivery worker per runtime, in order (since
-  v0.11.0; policy 1.8 finding SPB-2): one that blocks holds the callbacks
-  after it, not the connection. Once `sparkplugb.MaxQueuedNotifications` wait,
+  v0.11.0; policy 1.8 finding SPB-2), the security-relevant facts on another
+  (since v0.17.0): one that blocks holds the callbacks of its worker after it,
+  not the other worker nor the connection. The report of a command comes once
+  its handler has returned, so a handler that blocks holds its own report and
+  those of the commands queued behind it. The facts are not lossless:
+  `DeliveryStats().SecurityEventsDropped` counts those that did not fit, or
+  that `Close` dropped. Once `sparkplugb.MaxQueuedNotifications` wait,
   the next are not called: `host` and `app` request a rebirth of the edge node
   concerned, and an edge node drops the command (`CommandDropped`); a burst
   that a slow callback lets pile up costs rebirths, not the connection. A

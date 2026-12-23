@@ -63,7 +63,16 @@ func TestCommandDropped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entered, release := make(chan struct{}), make(chan struct{})
 		var calls atomic.Int32
-		r := newCmdRig(t, nil, func(c *Config) { c.OnNodeCmd = blockFirst(entered, release, &calls) })
+		first := blockFirst(entered, release, &calls)
+		r := newCmdRig(t, nil, func(c *Config) {
+			c.OnNodeCmd = func(device string, ms []*pb.Payload_Metric) {
+				first(device, ms)
+				// The fake clock moves once every goroutine waits: each report is
+				// delivered before the next handler returns. The burst is
+				// TestCommandReportBurst.
+				time.Sleep(time.Nanosecond)
+			}
+		})
 		r.tr.unsettle()
 		r.send("", command(t, boolMetric("x", true)))
 		<-entered
@@ -75,6 +84,7 @@ func TestCommandDropped(t *testing.T) {
 			t.Errorf("NotificationsDropped %d, want %d", got, extra)
 		}
 		close(release)
+		time.Sleep(time.Second) // the handlers' sleeps, on the fake clock
 		synctest.Wait()
 		_, reports, _ := r.snapshot()
 		var handled, dropped int
@@ -91,6 +101,38 @@ func TestCommandDropped(t *testing.T) {
 		}
 		if handled != 1+sparkplugb.MaxQueuedNotifications || dropped != extra || int(calls.Load()) != handled {
 			t.Errorf("%d handled, %d dropped, %d calls", handled, dropped, calls.Load())
+		}
+		if got := r.n.DeliveryStats().SecurityEventsDropped; got != 0 {
+			t.Errorf("SecurityEventsDropped %d, want 0", got)
+		}
+	})
+}
+
+// TestCommandReportBurst: handlers that return faster than their reports are
+// delivered can fill the queue of the facts. Every command is then either
+// reported or counted in SecurityEventsDropped, and none is handled twice.
+func TestCommandReportBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		r := newCmdRig(t, nil, func(c *Config) { c.OnNodeCmd = blockFirst(entered, release, &calls) })
+		r.tr.unsettle()
+		r.send("", command(t, boolMetric("x", true)))
+		<-entered
+		const extra = 3
+		for range sparkplugb.MaxQueuedNotifications + extra {
+			r.send("", command(t, boolMetric("x", true)))
+		}
+		close(release)
+		synctest.Wait()
+		_, reports, _ := r.snapshot()
+		st := r.n.DeliveryStats()
+		const sent = 1 + sparkplugb.MaxQueuedNotifications + extra
+		if got := uint64(len(reports)) + st.SecurityEventsDropped; got != sent {
+			t.Errorf("%d reports, %d counted, want %d together", len(reports), st.SecurityEventsDropped, sent)
+		}
+		if calls.Load() != 1+sparkplugb.MaxQueuedNotifications || st.NotificationsDropped != extra {
+			t.Errorf("%d calls, NotificationsDropped %d", calls.Load(), st.NotificationsDropped)
 		}
 	})
 }

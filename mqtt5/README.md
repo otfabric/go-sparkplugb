@@ -43,6 +43,16 @@ the transport and the runtimes. The resolver runs once per message, when the
 runtime asks after validating the message, on the runtime's goroutine within
 its decision's deadline, or for `OnMessage` when that is set.
 
+A runtime may keep the resolution of a message until its consumer returns: it
+then holds the message's `Metadata`, never its payload (since mqtt5/v0.7.0). A
+message with more than `MaxPublisherMetadataBytes` (16 KiB) of topic,
+properties and User Properties, about 128 bytes counted for each User Property
+besides its strings, has the publisher `IdentityFailed` there, with
+`ErrMetadataTooLarge`, and `ResolveIdentity` is not asked: keep what identifies
+a publisher small, and refuse every publisher whose `Result` is not
+`IdentityResolved`; an authorizer that refuses only known names lets such a
+message pass, as its publisher has no name.
+
 `OnMessage` and `ResolveIdentity` never run on the goroutine that delivers the
 messages to the runtime's handlers (since mqtt5/v0.3.0): the messages wait for
 `OnMessage` in one queue of the transport, in order, bounded by
@@ -60,6 +70,12 @@ goes to `OnMessage` on another goroutine, beside it. While
 `MaxAbandonedObservations` (4) such calls run, over all the connections of the
 transport, the messages are not observed, and counted. A panic or a
 `runtime.Goexit` in either is logged and changes nothing else.
+
+`OnMessage` is an ordinary observation, lossy as a whole: an `IdentityErr` seen
+only there can be lost with its message. Decide on a publisher's identity in the
+runtimes' `AuthorizeCommand` or `AuthorizeNode`, whose outcome is reported as a
+security-relevant fact, with a queue and a count of losses of its own
+([OBSERVABILITY.md](../OBSERVABILITY.md#security-event-capacity)).
 
 The end of a connection is reported to `ConnectOpts.OnConnectionLost` first;
 the `Logger`'s entry for it is written afterwards, on a goroutine of the

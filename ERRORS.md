@@ -73,6 +73,7 @@ The module `github.com/otfabric/go-sparkplugb/mqtt5` has its own
 | `mqtt5.ErrCleanSessionRequired` | `Connect` with `CleanSession` false |
 | `mqtt5.ErrUnsupportedTrust` | Not returned by a call: the `IdentityErr` of a message whose resolved identity claims more trust than its claims support |
 | `mqtt5.ErrResolverPanicked` | Not returned by a call: wrapped by the `IdentityErr` of a message whose identity resolver panicked |
+| `mqtt5.ErrMetadataTooLarge` | Not returned by a call: the `Err` of the `sparkplugb.PublisherIdentity` a runtime receives for a message with more metadata than `mqtt5.MaxPublisherMetadataBytes` (since mqtt5/v0.7.0) |
 
 ## payload
 

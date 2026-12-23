@@ -185,7 +185,7 @@ type CommandReport struct {
 	Err            error
 	// Publisher is the identity the node resolved for the publisher of the
 	// command, as Command.Publisher has it. Without a decision it is
-	// resolved for the report, on the delivery worker, within the
+	// resolved for the report, on a delivery worker, within the
 	// DecisionTimeout and the budget of abandoned decisions:
 	// sparkplugb.IdentityFailed when it was not resolved in time. It is
 	// unresolved for a command that did not decode, arrived after its
@@ -234,7 +234,7 @@ type HostStateReport struct {
 	Outcome    HostStateOutcome
 	Err        error
 	// Publisher is the resolved identity of the publisher of the STATE,
-	// resolved for the report, on the delivery worker, as
+	// resolved for the report, on the worker of the facts, as
 	// CommandReport.Publisher is without a decision (since v0.13.0 the node
 	// acts on the STATE first); unresolved for a malformed STATE, or with a transport that cannot tell
 	// (mqtt.IdentitySubscriber). The node acts on a STATE whatever its
@@ -321,19 +321,24 @@ func (n *Node) processCommand(t topic.Topic, data []byte, resolve mqtt.ResolveFu
 			n.reportCommand(rep)
 		} else if n.cfg.OnCommand != nil {
 			queued := rep // a copy the closure holds: rep itself stays on the stack
-			n.report("Config.OnCommand", func() {
+			n.report("Config.OnCommand", reportSize(rep)+resolverSize(t, data), func() {
 				queued.Publisher = n.resolvePublisher(resolve)
 				n.callReport(queued)
-			}, false)
+			})
 		}
 		return
 	}
-	// The handler and the report run on the delivery worker, in the order
-	// the commands arrived; the transport's goroutine goes on. Without a
-	// decision, the publisher is resolved there, for the report.
+	// The handler runs on the delivery worker, in the order the commands
+	// arrived, and hands its report to the worker of the facts once it has
+	// returned; the transport's goroutine goes on. Without a decision, the
+	// publisher is resolved before the handler, for the report.
+	push := n.worker.PushSized
+	if n.cfg.OnCommand != nil {
+		push = n.worker.PushReporting
+	}
 	if !decided && n.cfg.OnCommand != nil && resolve != nil {
 		queued := rep
-		if n.worker.PushSized(name, len(data), func() {
+		if push(name, len(data)+resolverSize(t, data), func() {
 			queued.Publisher = n.resolvePublisher(resolve)
 			n.runHandler(name, handler, t.DeviceID, metrics, queued)
 		}) {
@@ -341,13 +346,13 @@ func (n *Node) processCommand(t topic.Topic, data []byte, resolve mqtt.ResolveFu
 		}
 	} else {
 		queued := rep
-		if n.worker.PushSized(name, len(data), func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
+		if push(name, len(data), func() { n.runHandler(name, handler, t.DeviceID, metrics, queued) }) {
 			return
 		}
 	}
 	rep.Outcome = CommandDropped
 	n.cfg.Logger.Warnf("%s %d dropped: the delivery worker is full", t.Type, rep.ID)
-	n.reportDropped(rep)
+	n.reportCommand(rep)
 }
 
 // handlerOf returns the handler of commands of t's type and its name.
@@ -361,7 +366,7 @@ func (n *Node) handlerOf(t topic.Topic) (string, CommandHandler) {
 // resolvePublisher returns the identity that resolve gives, asked as a
 // decision is, within Config.DecisionTimeout and the budget of abandoned
 // decisions, with the context of the current connection: one that did not
-// return in time, or was not asked, gives sparkplugb.IdentityFailed. On the
+// return in time, or was not asked, gives sparkplugb.IdentityFailed. On a
 // delivery worker, never on the transport's goroutine.
 func (n *Node) resolvePublisher(resolve mqtt.ResolveFunc) sparkplugb.PublisherIdentity {
 	if resolve == nil {
@@ -392,14 +397,15 @@ func decisionErr(name string, derr error) error {
 }
 
 // runHandler calls handler, the command handler name, with deviceID and
-// metrics, and reports rep with the outcome. On the delivery worker.
+// metrics, and reports rep with the outcome (reportHandled). On the delivery
+// worker.
 func (n *Node) runHandler(name string, handler CommandHandler, deviceID string, metrics []*pb.Payload_Metric, rep CommandReport) {
 	returned := false
 	defer func() {
 		if !returned { // the handler ended this goroutine (runtime.Goexit)
 			rep.Outcome = CommandHandlerFailed
 			rep.Err = fmt.Errorf("sparkplugb: %s: %w", name, sparkplugb.ErrCallbackExited)
-			n.callReport(rep)
+			n.reportHandled(rep)
 		}
 	}()
 	fail := callback.Try(name, func() { handler(deviceID, metrics) })
@@ -409,7 +415,7 @@ func (n *Node) runHandler(name string, handler CommandHandler, deviceID string, 
 	if fail != nil {
 		rep.Outcome, rep.Err = CommandHandlerFailed, fail
 	}
-	n.callReport(rep)
+	n.reportHandled(rep)
 }
 
 // authorize resolves the publisher of cmd and asks Config.AuthorizeCommand
@@ -507,43 +513,53 @@ func (n *Node) describe(connGen uint64, t topic.Topic, p *pb.Payload, rep *Comma
 	return cmd
 }
 
-// reportCommand has the delivery worker call Config.OnCommand with rep, in
-// order with the handlers.
+// reportCommand queues rep for Config.OnCommand (report).
 func (n *Node) reportCommand(rep CommandReport) {
 	if n.cfg.OnCommand != nil {
-		n.report("Config.OnCommand", func() { n.callReport(rep) }, false)
+		n.report("Config.OnCommand", reportSize(rep), func() { n.callReport(rep) })
 	}
 }
 
-// reportDropped is reportCommand for the report of a command whose handler
-// did not fit.
-func (n *Node) reportDropped(rep CommandReport) {
-	if n.cfg.OnCommand != nil {
-		n.report("Config.OnCommand", func() { n.callReport(rep) }, true)
+// reportHandled is reportCommand for a command whose handler has returned.
+// When Close left that handler running and has stopped the worker of the
+// facts since, the report is part of the call left running: it is made here.
+func (n *Node) reportHandled(rep CommandReport) {
+	if n.cfg.OnCommand != nil && n.facts.Stopped() {
+		callback.Run(n.cfg.Logger, "Config.OnCommand", func() { n.callReport(rep) })
+		return
 	}
+	n.reportCommand(rep)
 }
 
-// report queues f, the report name, for the delivery worker, unless dropped
-// says that the worker is full already. A report that does not fit is
-// queued as one of what was dropped, within the worker's bound for those
-// (deliver.Worker.PushReport); beyond it, it is counted only. Once Close has
-// stopped the worker, it is counted only too: it is never called on the
-// transport's goroutine.
-func (n *Node) report(name string, f func(), dropped bool) {
-	if !dropped {
-		if n.worker.Push(name, f) || n.worker.Stopped() { // Push counted it
-			return
-		}
+// reportSize is the size of rep for report: the text of its error is counted
+// for a payload that did not decode, which the publisher chose; that of an
+// error of the application is application code, not called here.
+func reportSize(rep CommandReport) int {
+	size := deliver.FactSize(rep.DeviceID, rep.Publisher.Identity.Name)
+	if rep.Outcome == CommandMalformed {
+		size += len(rep.Err.Error())
 	}
-	n.worker.PushReport(name, f)
+	return size
 }
 
-// callReport calls Config.OnCommand with rep. On the delivery worker.
-func (n *Node) callReport(rep CommandReport) {
-	if n.cfg.OnCommand != nil {
-		callback.Run(n.cfg.Logger, "Config.OnCommand", func() { n.cfg.OnCommand(rep) })
-	}
+// resolverSize is what a notification holds more that keeps the
+// mqtt.ResolveFunc of the message of topic t with payload data until it is
+// called. The runtime cannot see what that keeps, and takes it to be the
+// message, as it is for a transport whose resolver reads the message it
+// received.
+func resolverSize(t topic.Topic, data []byte) int {
+	return len(t.GroupID) + len(t.EdgeNodeID) + len(t.DeviceID) + len(data)
 }
+
+// report queues f, which calls the report name and holds about size bytes,
+// for the worker of the facts. One that does not fit, or comes once Close
+// has stopped the worker, is dropped and counted (SecurityEventsDropped): it
+// is never called on the goroutine that found it.
+func (n *Node) report(name string, size int, f func()) { n.facts.PushSized(name, size, f) }
+
+// callReport calls Config.OnCommand with rep. On the worker of the facts,
+// which guards it.
+func (n *Node) callReport(rep CommandReport) { n.cfg.OnCommand(rep) }
 
 type statePayload struct {
 	Online    bool  `json:"online"`
@@ -597,18 +613,23 @@ func (n *Node) handleState(connGen uint64, data []byte, resolve mqtt.ResolveFunc
 	// The transport's goroutine: OnState is the delivery worker's.
 	n.stateDrain.Kick()
 	if n.cfg.OnHostState != nil {
-		// The publisher is resolved for the report, on the delivery worker.
-		n.report("Config.OnHostState", func() {
+		// The publisher is resolved for the report, on the worker of the
+		// facts, and keeps the message until then (resolverSize).
+		size := deliver.FactSize()
+		if resolve != nil {
+			size += len(n.cfg.PrimaryHostID) + len(data)
+		}
+		n.report("Config.OnHostState", size, func() {
 			rep.Publisher = n.resolvePublisher(resolve)
 			n.cfg.OnHostState(rep)
-		}, false)
+		})
 	}
 }
 
-// reportHostState has the delivery worker call Config.OnHostState with rep,
-// after the transitions queued before it (report).
+// reportHostState queues rep, of a STATE that did not decode, for
+// Config.OnHostState (report).
 func (n *Node) reportHostState(rep HostStateReport) {
 	if n.cfg.OnHostState != nil {
-		n.report("Config.OnHostState", func() { n.cfg.OnHostState(rep) }, false)
+		n.report("Config.OnHostState", deliver.FactSize(rep.Err.Error()), func() { n.cfg.OnHostState(rep) })
 	}
 }

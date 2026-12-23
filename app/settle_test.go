@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/otfabric/go-sparkplugb/internal/deliver"
 )
 
 // The tests deliver a message and look at what its callbacks did: the
@@ -94,10 +96,10 @@ func leftConnected() []string {
 }
 
 // settle waits until the lanes of a have applied their messages
-// (admission.go) and its delivery worker has delivered what is queued.
+// (admission.go) and its delivery workers have delivered what is queued.
 func (a *Application) settle() {
 	a.waitLanes()
-	a.worker.WaitIdle()
+	deliver.WaitAllIdle(a.worker, a.facts)
 }
 
 func (m *mockTransport) AddSettle(f func()) {

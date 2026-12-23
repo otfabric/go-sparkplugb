@@ -65,7 +65,8 @@ func main() {
 			}
 			return nil
 		},
-		// Called on the host's delivery worker, in order: count, or hand to
+		// Called on the host's worker of the facts, in order, at the same
+		// time as the callbacks of the messages: count, or hand to
 		// a queue of the application's own, and return.
 		OnNodeEvent: func(e sparkplugb.NodeEvent) {
 			if e.Kind == sparkplugb.EventNodeRefused {

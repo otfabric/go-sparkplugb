@@ -242,7 +242,7 @@ type CommandReport struct {
 	Err            error
 	// Publisher is the identity the node resolved for the publisher of the
 	// command, as Command.Publisher has it. Without a decision it is
-	// resolved for the report, on the delivery worker, within the
+	// resolved for the report, on a delivery worker, within the
 	// DecisionTimeout and the budget of abandoned decisions:
 	// sparkplugb.IdentityFailed when it was not resolved in time. It is
 	// unresolved for a command that did not decode, arrived after its
@@ -330,14 +330,19 @@ type Config struct {
 	DecisionTimeout time.Duration
 	// OnCommand, if set, is called with the report of every NCMD and DCMD the
 	// node received on the connection of its session, once the node is done
-	// with it: on the node's delivery worker, with none of the node's locks
-	// held, after the handler returned. It may call the node. What it does
-	// changes nothing the node does.
+	// with it: after the handler returned, on the node's worker of the facts,
+	// with none of the node's locks held. It may run at the same time as the
+	// handlers, OnState, the Metrics and the Logger, and the report of a
+	// command that has no handler to wait for may come before the report of
+	// an earlier one (since v0.17.0; before, on the delivery worker, in the
+	// order of the commands). It may call the node. What it does changes
+	// nothing the node does.
 	OnCommand func(CommandReport)
 	// OnHostState, if set, is called with the report of every STATE of the
 	// primary host the node received, after the node acted on it: on the
-	// node's delivery worker, with none of the node's locks held, after the
-	// transitions it made were delivered to OnState. It may call the node.
+	// node's worker of the facts, as OnCommand is. The transitions the STATE
+	// made may be delivered to OnState after it (since v0.17.0; before, they
+	// were delivered first). It may call the node.
 	OnHostState func(HostStateReport)
 
 	BdSeqStore BdSeqStore
@@ -404,7 +409,7 @@ type HostStateReport struct {
 	Outcome    HostStateOutcome
 	Err        error
 	// Publisher is the resolved identity of the publisher of the STATE,
-	// resolved for the report, on the delivery worker, as
+	// resolved for the report, on the worker of the facts, as
 	// CommandReport.Publisher is without a decision (since v0.13.0 the node
 	// acts on the STATE first); unresolved for a malformed STATE, or with a transport that cannot tell
 	// (mqtt.IdentitySubscriber). The node acts on a STATE whatever its
@@ -419,6 +424,8 @@ HostStateReport is the fact of a STATE of the primary host that the node receive
 
 ```go
 type Metrics interface {
+	// OnConnect is called for each connect of a walk to another server, not
+	// for a Connect of the program, which has its error.
 	OnConnect(brokerURL string, d time.Duration, err error)
 	// OnPublish is called for each message the node hands to the transport,
 	// the NDEATH of Disconnect and Close included, once the transport's
@@ -432,7 +439,7 @@ type Metrics interface {
 }
 ```
 
-Metrics receives the events of an edge node, to count and time them: set it as Config.Metrics. Each method is called on the node's delivery worker, in order, or on the goroutine of a call of the node (Connect, Disconnect, Close, a publish) for what that call does (since v0.11.0): they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
+Metrics receives the events of an edge node, to count and time them: set it as Config.Metrics. Each method is called on the node's delivery worker, in order (OnConnect on the worker of the facts, beside it: since v0.17.0), or on the goroutine of a call of the node (Connect, Disconnect, Close, a publish) for what that call does (since v0.11.0): they must be safe for concurrent use and quick. Embed NopMetrics to implement only some.
 
 ### type Node
 
@@ -462,6 +469,8 @@ type Node struct {
 	// to another server.
 
 	// state transitions not yet delivered (notify)
+	// transitionsDropped counts the transitions not delivered: the queue
+	// held sparkplugb.MaxQueuedTransitions (setState), or Close dropped them.
 
 	// Birth state for auto-rebirth
 
@@ -507,12 +516,14 @@ type Node struct {
 	// at a time per node, also once a Connect abandoned it (bdseq.go).
 	// storeAbandoned counts the calls a Connect stopped waiting for.
 
-	// The delivery worker (policy 1.8, internal/deliver): the handlers of
-	// the commands, the reports, the transitions the transport's goroutine
-	// and the node's own goroutines make, Metrics, and the Logger's entries
-	// (logq, nil without a Logger), run on it. AuthorizeCommand and the
+	// The delivery workers (internal/deliver). worker (policy 1.8): the
+	// handlers of the commands, the transitions the transport's goroutine
+	// and the node's own goroutines make, the ordinary Metrics, and the
+	// Logger's entries (logq, nil without a Logger), run on it. facts
+	// (policy 1.11): the security-relevant facts, for OnCommand, OnHostState
+	// and the Metrics.OnConnect of a walk, run on it. AuthorizeCommand and the
 	// publisher's resolution run on decider, within decisionTimeout, asked
-	// by the command lane (lane.go) or the delivery worker.
+	// by the command lane (lane.go) or a delivery worker.
 
 	// RetryPolicy.ShouldRetry (retry.go)
 	// RetryPolicy calls that panicked or exited
@@ -546,7 +557,7 @@ A publish on its way to the transport when Close is called ends with it: the con
 
 Close returns once the work of the node on the goroutines it started has ended: a rebirth an NCMD asked for, whose publishes end with Close, and a walk to another server, which publishes its NDEATH first. It does not wait for the application's code those goroutines run (Metrics.OnPublish, OnState, Metrics.OnConnect, a RetryPolicy, the Logger, a BdSeqStore call): a goroutine in such a call when Close is ready to return is left running and counted (DeliveryStats.CallbacksAbandoned, CallbacksLeftRunning; since v0.15.0), and once the call returns it changes nothing of the closed node and ends (since v0.11.0; before, Close waited for it). So Close called from such a callback, directly or through another goroutine, does not wait for itself. When ctx ends before the node's own work, Close stops waiting and returns an error that matches ctx's.
 
-Close calls no callback on its caller's goroutine. The delivery worker calls what was queued before Close (the command handlers, OnCommand, OnHostState) and what Close makes (OnState and Metrics.OnStateChange with Disconnected and Closed, Metrics.OnPublish of the NDEATH, the Logger's entries), in order, and Close waits for it for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from the delivery worker that calls Close is not waited for. What is still queued then is dropped and counted (DeliveryStats), and a callback still running is left running and counted (DeliveryStats.CallbacksAbandoned). A callback called from the delivery worker of another runtime that calls Close is not told apart from this runtime's: while this one's worker delivers, Close does not wait for it either, and counts what that leaves. Once Close has returned, neither the node's goroutines nor the transport's call a callback, but one left running: a command the transport delivers after that is reported to no one, and counted (since v0.12.0; before, Close called those callbacks on its caller's goroutine and waited for them without bound, and dropped what was queued, and a late command's OnCommand was called on the transport's goroutine).
+Close calls no callback on its caller's goroutine. The delivery workers call what was queued before Close and what Close makes, each in order: one the command handlers, the transitions (OnState and Metrics.OnStateChange with Disconnected and Closed), the ordinary Metrics, Metrics.OnPublish of the NDEATH among them, and the Logger's entries, the other the security-relevant facts (OnCommand, OnHostState, the Metrics.OnConnect of a walk). Close waits for both, together for up to sparkplugb.MaxCloseDrain, within ctx; a callback called from one of them that calls Close is not waited for, and what the other one has queued is delivered (since v0.17.0; before, there was one worker for both). What is still queued then is dropped and counted (DeliveryStats), and a callback still running is left running and counted (DeliveryStats.CallbacksAbandoned), one of each worker at most. A callback called from a delivery worker of another runtime that calls Close is not told apart from one of this runtime's worker of the same kind: while that one delivers, Close does not wait for it either, and counts what that leaves. Once Close has returned, neither the node's goroutines nor the transport's call a callback, but one left running: a command the transport delivers after that is reported to no one, and counted (since v0.12.0; before, Close called those callbacks on its caller's goroutine and waited for them without bound, and dropped what was queued, and a late command's OnCommand was called on the transport's goroutine).
 
 Close is safe to call more than once and from several goroutines: the first call closes the node, the others return nil at once.
 

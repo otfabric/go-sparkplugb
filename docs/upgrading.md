@@ -4,6 +4,21 @@ What to check before an upgrade. [RELEASE.md](../RELEASE.md) has every change; t
 
 The module is on v0: a minor release can change behaviour, and says so under "Breaking".
 
+## To v0.17.0
+
+| Change | What to do |
+|---|---|
+| The security-relevant facts (`edge.Config.OnCommand`, `OnHostState`, the `Metrics.OnConnect` of a walk; `OnNodeEvent`, `OnSessionDrop`, `OnHeldDrop` of `host` and `app`) run on a goroutine of their own, at the same time as the callbacks of the messages, `OnState`, the other `Metrics` methods and the `Logger`. Before, one goroutine called all of them, one at a time | Guard what a fact's callback shares with the others with a mutex or an atomic; run the program's tests with `-race` |
+| `edge`: `OnHostState` can be called before `OnState` with the transitions that STATE made; the report of a command with no handler to wait for (refused, malformed) can come before the report of an earlier command whose handler still runs | Use `State()` or `OnState` for the state; join the reports by `Connection` and `ID`, not by their order |
+| `DeliveryStats().NotificationsDropped` no longer counts the facts lost; the new `SecurityEventsDropped` does, `NodeEventsDropped()` included, each once | Watch `SecurityEventsDropped` as well |
+| At most `sparkplugb.MaxQueuedTransitions` (1024) state transitions wait for `OnState`; beyond it the oldest is dropped, counted in `StateTransitionsDropped` | Nothing, if `OnState` returns. Read the state from its `new` argument or `State()`, not by counting transitions |
+| The facts that wait are bounded at `sparkplugb.MaxQueuedFactBytes` (4 MiB) too | Nothing, if the callbacks return quickly |
+| `edge`, with a transport that resolves publishers: a report or command that waits with its publisher still to resolve counts its payload in the byte bounds | Nothing, if the callbacks return quickly |
+| mqtt5/v0.7.0: a runtime gets the publisher `IdentityFailed` (`mqtt5.ErrMetadataTooLarge`), without a call of `ResolveIdentity`, for a message with more than `mqtt5.MaxPublisherMetadataBytes` (16 KiB) of topic, properties and User Properties | Keep what identifies a publisher small; a certificate chain does not fit in a User Property. Refuse every publisher whose `Result` is not `IdentityResolved`, or use `Require`; an authorizer that refuses only known names lets such a message pass |
+| mqtt5/v0.7.0: each User Property counts 128 bytes more in `mqtt5.MaxQueuedObservationBytes` | Nothing, if `OnMessage` returns quickly |
+| `host`, `app`: `Metrics.OnConnect` is called, once for each `Connect`, on its caller's goroutine. Before, it was never called | Check that the method is ready to be called, and drop an own count of the program's connects that would now count twice |
+| `Close` can leave two callbacks running, one of each worker, and `CallbacksAbandoned` counts both. The wait is still one `MaxCloseDrain` | Nothing, unless the program expects 1 |
+
 ## To v0.16.0
 
 | Change | What to do |

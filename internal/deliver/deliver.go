@@ -15,6 +15,12 @@
 // Drain (the delivery of a runtime's own bounded queue: its transitions, its
 // facts, its log entries) is queued once until it runs, whatever the bound.
 //
+// A runtime has two workers, each with a queue and a goroutine of its own
+// (policy 1.11, OBS-R03): one for the callbacks of the messages, the
+// transitions, the ordinary metrics and the log entries (New), and one for
+// the security-relevant facts (NewFacts). So neither takes the other's
+// places, and a call that blocks one does not hold the other.
+//
 // The worker's goroutine is started with the first delivery. While the
 // runtime keeps it (Keep: the runtime has a connection) it waits for the
 // next, so that a delivery does not start a goroutine; otherwise it ends
@@ -43,18 +49,20 @@ type Worker struct {
 	guard    func(name string, f func()) // calls a notification f, named name
 	run      func(*routine.Run)          // w.deliver, bound once
 	wake     chan struct{}               // a token: there is something to deliver, or Stop
+	facts    bool                        // the worker of the facts: calls through appframe.CallFact
 
 	mu         sync.Mutex
 	queue      []entry
 	head       int  // the next entry of queue
 	items      int  // notifications in queue (Push)
 	bytes      int  // the sizes of the notifications in queue (PushSized)
-	reports    int  // reports in queue (PushReport)
 	started    bool // the worker's goroutine runs
 	delivering bool // and calls f of an entry
 	stopped    bool
 	keep       bool // the goroutine waits for the next delivery (Keep)
 	dropped    uint64
+	reports    uint64        // of the dropped ones, those with a report (PushReporting) that Stop dropped
+	pushes     uint64        // entries ever queued (WaitAllIdle)
 	idle       sync.Cond     // broadcast once nothing is queued or delivered (WaitIdle)
 	idled      chan struct{} // closed, and cleared, once nothing is queued or delivered (Settle)
 }
@@ -64,7 +72,7 @@ type entry struct {
 	size   int    // the bytes of the message it holds (PushSized)
 	f      func()
 	d      *Drain
-	report bool
+	report bool // f ends with a report of its own (PushReporting)
 }
 
 // New returns a worker that runs on a goroutine of g and holds at most max
@@ -75,6 +83,13 @@ func New(g *routine.Group, max, maxBytes int, guard func(name string, f func()))
 	w := &Worker{g: g, max: max, maxBytes: maxBytes, guard: guard, wake: make(chan struct{}, 1)}
 	w.run = w.deliver
 	w.idle.L = &w.mu
+	return w
+}
+
+// NewFacts is New for the worker of a runtime's security-relevant facts.
+func NewFacts(g *routine.Group, max, maxBytes int, guard func(name string, f func())) *Worker {
+	w := New(g, max, maxBytes, guard)
+	w.facts = true
 	return w
 }
 
@@ -91,34 +106,45 @@ func (w *Worker) Push(name string, f func()) bool {
 // is queued, so that a message larger than maxBytes on its own is delivered
 // when the worker has nothing else.
 func (w *Worker) PushSized(name string, size int, f func()) bool {
+	return w.push(entry{name: name, f: f, size: size})
+}
+
+// PushReporting is PushSized for an f that ends with a report of its own, a
+// security-relevant fact (the handler of a command, whose report says that it
+// returned): when Stop drops it, that report is lost too (ReportsLost).
+func (w *Worker) PushReporting(name string, size int, f func()) bool {
+	return w.push(entry{name: name, f: f, size: size, report: true})
+}
+
+func (w *Worker) push(e entry) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stopped || w.items >= w.max || w.maxBytes > 0 && w.items > 0 && w.bytes+size > w.maxBytes {
+	if w.stopped || w.items >= w.max || w.maxBytes > 0 && w.items > 0 && w.bytes+e.size > w.maxBytes {
 		w.dropped++
 		return false
 	}
 	w.items++
-	w.bytes += size
-	w.queue = append(w.queue, entry{name: name, f: f, size: size})
+	w.bytes += e.size
+	w.pushes++
+	w.appendLocked(e)
 	w.wakeLocked()
 	return true
 }
 
-// PushReport queues f, the report of a notification that Push did not
-// queue, as Push does, within a bound of max reports of its own: a runtime
-// that reports what it dropped can, while its notifications are at their
-// bound. A report that is not queued is counted (Dropped).
-func (w *Worker) PushReport(name string, f func()) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.stopped || w.reports >= w.max {
-		w.dropped++
-		return false
+// maxIdleQueue is how many entries an empty queue keeps room for, so that
+// one delivery at a time allocates none.
+const maxIdleQueue = 64
+
+// appendLocked appends e. A full slice whose delivered half is at least as
+// long as what waits is compacted instead of grown: the room of a queue that
+// never empties follows what waits, not what was ever delivered.
+func (w *Worker) appendLocked(e entry) {
+	if len(w.queue) == cap(w.queue) && w.head > 0 && w.head >= len(w.queue)/2 {
+		n := copy(w.queue, w.queue[w.head:])
+		clear(w.queue[n:])
+		w.queue, w.head = w.queue[:n], 0
 	}
-	w.reports++
-	w.queue = append(w.queue, entry{name: name, f: f, report: true})
-	w.wakeLocked()
-	return true
+	w.queue = append(w.queue, e)
 }
 
 // Drain is a delivery that is queued at most once at a time: a runtime's
@@ -143,7 +169,8 @@ func (d *Drain) Kick() bool {
 	}
 	if !d.queued {
 		d.queued = true
-		w.queue = append(w.queue, entry{d: d})
+		w.pushes++
+		w.appendLocked(entry{d: d})
 		w.wakeLocked()
 	}
 	return true
@@ -207,24 +234,43 @@ func (w *Worker) deliver(r *routine.Run) {
 		w.head++
 		if w.head == len(w.queue) {
 			w.queue, w.head = w.queue[:0], 0
+			if cap(w.queue) > maxIdleQueue {
+				w.queue = nil // the room a burst took is given back
+			}
 		}
 		switch {
 		case e.d != nil:
 			e.d.queued = false
-		case e.report:
-			w.reports--
 		default:
 			w.items--
 			w.bytes -= e.size
 		}
 		w.delivering = true
 		w.mu.Unlock()
-		if e.d != nil {
-			r.App(func() { appframe.Call(e.d.f) })
+		if w.facts {
+			r.App(func() { appframe.CallFact(func() { w.do(e) }) })
 		} else {
-			r.App(func() { appframe.Call(func() { w.guard(e.name, e.f) }) })
+			r.App(func() { appframe.Call(func() { w.do(e) }) })
 		}
 	}
+}
+
+// do makes the call of e.
+func (w *Worker) do(e entry) {
+	if e.d != nil {
+		e.d.f()
+		return
+	}
+	w.guard(e.name, e.f)
+}
+
+// fromCall reports whether its caller is in a call that a worker of w's kind
+// makes: this one, or that of another runtime.
+func (w *Worker) fromCall() bool {
+	if w.facts {
+		return appframe.OnFact()
+	}
+	return appframe.On()
 }
 
 func (w *Worker) idleLocked() {
@@ -237,9 +283,9 @@ func (w *Worker) idleLocked() {
 
 // Settle waits until nothing is queued or being delivered, and reports
 // whether that came: false when ctx ended first, and at once, without
-// waiting, when it is called from a call that a delivery worker makes
-// (appframe.On: a callback that called the runtime's Close) while this
-// worker delivers, since that call may be this worker's, which cannot
+// waiting, when it is called from a call that a delivery worker of its kind
+// makes (appframe.On, or OnFact for the facts: a callback that called the
+// runtime's Close) while this worker delivers, since that call may be this worker's, which cannot
 // deliver while it waits. The call may be another runtime's worker's: then
 // too Settle does not wait, and what this worker has not delivered when
 // the runtime stops it is dropped and counted (Stop, Dropped), the call
@@ -247,7 +293,7 @@ func (w *Worker) idleLocked() {
 // calls Close through another goroutine is not recognised: Settle waits
 // for its own worker until ctx ends.
 func (w *Worker) Settle(ctx context.Context) bool {
-	fromCall := appframe.On()
+	fromCall := w.fromCall()
 	w.mu.Lock()
 	for {
 		if w.stopped || !w.delivering && w.head == len(w.queue) {
@@ -282,13 +328,16 @@ func (w *Worker) Stop() {
 		return
 	}
 	w.stopped = true
-	w.dropped += uint64(w.items + w.reports)
+	w.dropped += uint64(w.items)
 	for _, e := range w.queue[w.head:] {
 		if e.d != nil {
 			e.d.queued = false
 		}
+		if e.report {
+			w.reports++
+		}
 	}
-	w.queue, w.head, w.items, w.reports, w.bytes = nil, 0, 0, 0, 0
+	w.queue, w.head, w.items, w.bytes = nil, 0, 0, 0
 	if w.started {
 		w.wakeLocked()
 	}
@@ -351,6 +400,36 @@ func (w *Worker) WaitIdle() {
 	for w.delivering || w.head != len(w.queue) {
 		w.idle.Wait()
 	}
+}
+
+// WaitAllIdle returns once nothing is queued or being delivered on any of
+// ws, whose calls may queue on one another. For the tests of a runtime.
+func WaitAllIdle(ws ...*Worker) {
+	pushes := func() (n uint64) {
+		for _, w := range ws {
+			w.mu.Lock()
+			n += w.pushes
+			w.mu.Unlock()
+		}
+		return n
+	}
+	for {
+		before := pushes()
+		for _, w := range ws {
+			w.WaitIdle()
+		}
+		if pushes() == before {
+			return
+		}
+	}
+}
+
+// ReportsLost returns the number of notifications with a report of their
+// own (PushReporting) that Stop dropped. They are in Dropped too.
+func (w *Worker) ReportsLost() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reports
 }
 
 // Dropped returns the number of notifications not delivered: those that did

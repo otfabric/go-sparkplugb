@@ -63,7 +63,6 @@ func TestWorkerOrder(t *testing.T) {
 
 // While a notification blocks the worker, the next are queued up to the
 // bound and the rest dropped and counted; the caller never waits (C1, C5).
-// PushReport has a bound of its own.
 func TestWorkerBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g routine.Group
@@ -78,17 +77,12 @@ func TestWorkerBound(t *testing.T) {
 				t.Errorf("Push %d: %v", i, ok)
 			}
 		}
-		for i := range 3 {
-			if ok := w.PushReport("r", func() { r.add(fmt.Sprint("r", i)) }); ok != (i < 2) {
-				t.Errorf("PushReport %d: %v", i, ok)
-			}
-		}
-		if got := w.Dropped(); got != 3 {
-			t.Errorf("Dropped %d, want 3", got)
+		if got := w.Dropped(); got != 2 {
+			t.Errorf("Dropped %d, want 2", got)
 		}
 		close(release)
 		w.WaitIdle()
-		if got, want := r.get(), []string{"n0", "n1", "r0", "r1"}; !slices.Equal(got, want) {
+		if got, want := r.get(), []string{"n0", "n1"}; !slices.Equal(got, want) {
 			t.Errorf("delivered %v, want %v", got, want)
 		}
 		w.Stop()
@@ -501,4 +495,144 @@ func TestWorkerByteBound(t *testing.T) {
 		w.Stop()
 		synctest.Wait()
 	})
+}
+
+// The report of a notification that Stop drops is lost with it, and counted
+// apart; one whose call has run is not.
+func TestReportsLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, 0, guard)
+		entered, release := make(chan struct{}), make(chan struct{})
+		w.PushReporting("runs", 0, func() { close(entered); <-release })
+		<-entered
+		w.PushReporting("dropped", 0, func() {})
+		w.Push("plain", func() {})
+		w.Stop()
+		if w.ReportsLost() != 1 || w.Dropped() != 2 {
+			t.Errorf("ReportsLost %d, Dropped %d, want 1, 2", w.ReportsLost(), w.Dropped())
+		}
+		close(release)
+	})
+}
+
+// A Logger slower than its entries come does not keep the worker from the
+// rest of its queue: it goes on after maxLogBatch entries.
+func TestLoggerBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w := New(&g, 4, 0, guard)
+		l := &logRecorder{block: make(chan struct{})}
+		q := NewLogger(w, l, 100)
+		q.Infof("first") // the worker blocks in it
+		synctest.Wait()
+		for i := range 40 {
+			q.Debugf("%d", i)
+		}
+		var before int
+		w.Push("callback", func() { before = len(l.get()) })
+		close(l.block)
+		w.WaitIdle()
+		// The drain queued by the entries added while the first was written
+		// is ahead of the callback: two batches at most.
+		if before == 0 || before > 2*maxLogBatch {
+			t.Errorf("%d entries written before the callback, want at most %d", before, 2*maxLogBatch)
+		}
+		if got := l.get(); len(got) != 41 || got[0] != "I first" || got[40] != "D 39" {
+			t.Errorf("%d entries written, want 41 in order", len(got))
+		}
+	})
+}
+
+// Settle of the worker of the facts, called by a callback of the other
+// worker, waits for the facts; called by a fact's, it does not, and the
+// other way round.
+func TestSettleTellsTheWorkersApart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g routine.Group
+		w, facts := New(&g, 4, 0, guard), NewFacts(&g, 4, 0, guard)
+		for _, c := range []struct{ from, other *Worker }{{w, facts}, {facts, w}} {
+			var self, other bool
+			var waited time.Duration
+			c.from.Push("caller", func() {
+				c.other.Push("slow", func() { time.Sleep(time.Second) })
+				start := time.Now()
+				self = c.from.Settle(context.Background())
+				other = c.other.Settle(context.Background())
+				waited = time.Since(start)
+			})
+			WaitAllIdle(w, facts)
+			if self || !other || waited != time.Second {
+				t.Errorf("Settle of its own worker %v, of the other %v after %v; want false, true, 1s", self, other, waited)
+			}
+		}
+	})
+}
+
+// EventSize counts the strings of a fact, and the text of an error only
+// when the library made it.
+func TestEventSize(t *testing.T) {
+	err := errors.New("0123456789")
+	e := sparkplugb.NodeEvent{Kind: sparkplugb.EventMalformed, GroupID: "g", EdgeNodeID: "nn", DeviceID: "ddd", Err: err}
+	if got := EventSize(e); got != factBase+6+10 {
+		t.Errorf("malformed: %d", got)
+	}
+	e.Kind = sparkplugb.EventNodeRefused
+	if got := EventSize(e); got != factBase+6 {
+		t.Errorf("refused: %d", got)
+	}
+}
+
+// A queue that never empties takes room for what waits, not for what was
+// ever delivered, and gives the room of a burst back once it is empty.
+func TestQueueRoomIsBounded(t *testing.T) {
+	const bound = 256
+	for name, newWorker := range map[string]func(*routine.Group, int, int, func(string, func())) *Worker{"New": New, "NewFacts": NewFacts} {
+		t.Run(name, func(t *testing.T) {
+			var g routine.Group
+			w := newWorker(&g, bound, 0, func(_ string, f func()) { f() })
+			w.Keep(true)
+			step := make(chan struct{})
+			f := func() { <-step }
+			w.Push("x", f)
+			w.Drain(func() {}).Kick()
+			room, waited := 0, bound
+			for range 100 * bound {
+				for w.Push("x", f) {
+				}
+				w.mu.Lock()
+				room, waited = max(room, cap(w.queue)), min(waited, len(w.queue)-w.head)
+				w.mu.Unlock()
+				step <- struct{}{}
+			}
+			if room > 4*bound || waited == 0 {
+				t.Errorf("room for %d entries, of at most %d that wait (at least %d waited)", room, bound, waited)
+			}
+			close(step)
+			w.WaitIdle()
+			w.mu.Lock()
+			if c := cap(w.queue); c > maxIdleQueue {
+				t.Errorf("the empty queue keeps room for %d entries", c)
+			}
+			w.mu.Unlock()
+			w.Stop()
+		})
+	}
+}
+
+// The entries of a Logger that never catches up take room for what waits.
+func TestLoggerRoomIsBounded(t *testing.T) {
+	const bound = 64
+	q := &Logger{max: bound}
+	var g routine.Group
+	q.drain = New(&g, 1, 0, func(_ string, f func()) { f() }).Drain(func() {}) // writes nothing
+	for range 100 * bound {
+		q.add(levelInfo, "x", nil)
+		if len(q.entries) == bound {
+			q.entries = q.entries[1:] // as write does
+		}
+		if c := cap(q.entries); c > 4*bound {
+			t.Fatalf("room for %d entries, of at most %d", c, bound)
+		}
+	}
 }
